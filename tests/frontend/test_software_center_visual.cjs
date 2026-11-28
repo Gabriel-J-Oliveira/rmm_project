@@ -137,9 +137,17 @@ const {chromium} = require('playwright');
         await exeProfileForm.locator('input[name="detection_registry_value_name"]').fill('DisplayVersion');
         await exeProfileForm.locator('input[name="expected_version"]').fill('2.0.0');
         await exeProfileForm.locator('input[name="reason"]').fill('Perfil EXE específico do fornecedor para fixture visual');
+        const profileRevisionBeforeSave = await drawer.getAttribute('data-package-revision');
         const exeProfileResponse = page.waitForResponse(response => response.url().endsWith('/profile/') && response.request().method() === 'POST');
         await exeProfileForm.getByRole('button', {name: 'Salvar perfil como rascunho'}).click();
-        assert.equal((await exeProfileResponse).status(), 200);
+        const savedExeProfileResponse = await exeProfileResponse;
+        assert.equal(savedExeProfileResponse.status(), 200);
+        const profilePayload = await savedExeProfileResponse.json();
+        assert.ok(profilePayload.item && profilePayload.item.revision > Number(profileRevisionBeforeSave), 'Saving an execution profile must advance the package revision');
+        await page.waitForFunction(expectedRevision => {
+            const currentDrawer = document.querySelector('[data-software-drawer]');
+            return currentDrawer && currentDrawer.dataset.packageRevision === String(expectedRevision);
+        }, profilePayload.item.revision);
         await drawer.locator('[data-profile-state="draft"]').waitFor();
         assert.equal(await exeProfileForm.locator('input[name="update_enabled"]').isChecked(), false,
             'The EXE profile allows install without requiring update configuration');

@@ -533,16 +533,24 @@
         return loadPackages().then(function () { return showPackageDetails(id); });
     }
 
+    function setPackageMutationPending(pending) {
+        if (pending) drawer.dataset.packageMutationPending = 'true';
+        else delete drawer.dataset.packageMutationPending;
+    }
+
     function handlePackageForm(event) {
         var form = event.target.closest('[data-package-form]');
         if (!form) return;
         event.preventDefault();
+        if (drawer.dataset.packageMutationPending === 'true') return;
+        setPackageMutationPending(true);
         var kind = form.dataset.packageForm;
         var submit = form.querySelector('[type=submit]');
         var fileInput = form.querySelector('input[type=file]');
         var max = Number(root.dataset.packageMaxUploadBytes || 0);
         if (fileInput && fileInput.files[0] && fileInput.files[0].size > max) {
             setFormMessage(form, 'O arquivo excede o limite de ' + size(max) + '.', 'error');
+            setPackageMutationPending(false);
             return;
         }
         if (submit) submit.disabled = true;
@@ -560,6 +568,7 @@
             } catch (error) {
                 setFormMessage(form, error.message, 'error');
                 if (submit) submit.disabled = false;
+                setPackageMutationPending(false);
                 return;
             }
         } else {
@@ -574,7 +583,10 @@
             });
         }).catch(function (error) {
             setFormMessage(form, error.message, 'error');
-        }).finally(function () { if (submit && submit.isConnected) submit.disabled = false; });
+        }).finally(function () {
+            setPackageMutationPending(false);
+            if (submit && submit.isConnected) submit.disabled = false;
+        });
     }
 
     function handlePackageAction(event) {
@@ -584,6 +596,10 @@
         var id = drawer.dataset.packageId;
         var revision = Number(drawer.dataset.packageRevision);
         var message = root.querySelector('[data-package-action-message]');
+        if (drawer.dataset.packageMutationPending === 'true') {
+            if (message) { message.textContent = 'Aguarde a atualização atual do cadastro antes de iniciar outra ação.'; message.dataset.state = 'info'; }
+            return;
+        }
         if (!id || !Number.isInteger(revision) || revision < 1) {
             if (message) { message.textContent = 'Não foi possível confirmar a revisão atual do cadastro. Reabra o drawer antes de tentar novamente.'; message.dataset.state = 'error'; }
             return;
@@ -592,6 +608,7 @@
         var reason = (root.querySelector('[data-package-reason]') || {}).value || '';
         if (!reason.trim()) { if (message) { message.textContent = 'Informe o motivo antes de continuar.'; message.dataset.state = 'error'; } return; }
         button.disabled = true;
+        setPackageMutationPending(true);
         var payload = { revision: revision, reason: reason.trim() };
         var url = action === 'approve-profile' ? packageProfileUrl(id, true) : packageUrl(id, action === 'delete' ? 'delete/' : action + '/');
         requestJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).then(function () {
@@ -600,6 +617,8 @@
         }).catch(function (error) {
             if (message) { message.textContent = error.message; message.dataset.state = 'error'; }
             button.disabled = false;
+        }).finally(function () {
+            setPackageMutationPending(false);
         });
     }
 
