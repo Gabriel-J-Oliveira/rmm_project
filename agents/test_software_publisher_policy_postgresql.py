@@ -28,8 +28,7 @@ class PublisherPolicyPostgreSQLConcurrencyTests(TransactionTestCase):
         def sync_once():
             close_old_connections()
             try:
-                with patch('agents.internal_jobs.internal_capability', return_value=True):
-                    return create_policy_sync_job(machine.pk, reason='concurrency-test').pk
+                return create_policy_sync_job(machine.pk, reason='concurrency-test').pk
             finally:
                 close_old_connections()
 
@@ -40,8 +39,12 @@ class PublisherPolicyPostgreSQLConcurrencyTests(TransactionTestCase):
             NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_VALID_HOURS=24,
             NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_RENEW_HOURS=6,
         ):
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                first, second = list(pool.map(lambda _: sync_once(), range(2)))
+            # Keep one stable process-wide mock for both workers. Patching this
+            # global independently inside each thread races on mock restoration,
+            # allowing one worker to call the real capability check.
+            with patch('agents.internal_jobs.internal_capability', return_value=True):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first, second = list(pool.map(lambda _: sync_once(), range(2)))
 
         self.assertEqual(first, second)
         self.assertEqual(SoftwarePublisherPolicyRevision.objects.filter(endpoint_uuid_snapshot=machine.pk).count(), 1)
