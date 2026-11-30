@@ -16,10 +16,12 @@ from django.contrib.auth import get_user_model
 from .internal_jobs import validate_internal_payload
 from .models import (AgentMachine, AgentJob, AuditEvent, InventorySnapshot,
                      SoftwarePublisherGrant, SoftwarePublisherPolicyRevision,
-                     SoftwarePublisherRecord)
+                     SoftwarePublisherRecord, SoftwarePublisherPolicyReconciliationState)
 from .software_publisher_policy import (POLICY_PURPOSE, build_policy_payload,
     canonical_json, endpoint_policy_sync_status, operation_policy_snapshot,
-    sign_policy_payload, verify_policy_signature, PublisherPolicyError)
+    operation_policy_snapshot_still_authorized, reconcile_publisher_policy_sync,
+    reconcile_policy_sync_heartbeat, sign_policy_payload, verify_policy_signature,
+    PublisherPolicyError)
 
 
 class PublisherPolicyContractTests(TestCase):
@@ -77,7 +79,8 @@ class PublisherPolicyContractTests(TestCase):
     def test_sync_capability_indicator_requires_recent_identity_and_version_matched_heartbeat(self):
         now = timezone.now()
         self.machine.agent_version = '1.2.3'
-        self.machine.save(update_fields=['agent_version'])
+        self.machine.status = AgentMachine.STATUS_ONLINE
+        self.machine.save(update_fields=['agent_version', 'status'])
         fresh = InventorySnapshot.objects.create(
             machine=self.machine, collected_at=now, received_at=now, hostname=self.machine.hostname,
             raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.machine.machine_id,
@@ -92,6 +95,9 @@ class PublisherPolicyContractTests(TestCase):
 
     def test_old_agent_legacy_pin_mode_and_revocation_are_distinct(self):
         now = timezone.now()
+        self.machine.status = AgentMachine.STATUS_ONLINE
+        self.machine.agent_version = 'central-policy-agent'
+        self.machine.save(update_fields=['status', 'agent_version'])
         InventorySnapshot.objects.create(
             machine=self.machine, collected_at=now, hostname=self.machine.hostname,
             raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.machine.machine_id,
@@ -117,7 +123,9 @@ class PublisherPolicyContractTests(TestCase):
         InventorySnapshot.objects.create(
             machine=self.machine, collected_at=now, hostname=self.machine.hostname,
             raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.machine.machine_id,
-                         'agent': {'software_publisher_policy': {
+                         'agent_version': self.machine.agent_version,
+                         'agent': {'capabilities': ['software_publisher_policy_sync:1'],
+                                   'software_publisher_policy': {'state': 'current',
                              'endpoint_uuid': str(self.machine.pk), 'sequence': 1,
                              'policy_sha256': revision.policy_sha256,
                              'expires_at': revision.expires_at.isoformat()}}})
@@ -141,6 +149,239 @@ class PublisherPolicyContractTests(TestCase):
             status=SoftwarePublisherGrant.STATUS_REVOKED)
         with self.assertRaisesRegex(PublisherPolicyError, 'publisher_policy_not_current'):
             operation_policy_snapshot(self.machine, 'msi', 'install')
+
+    @override_settings(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED=True,
+                       NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_VALIDITY_HOURS=24,
+                       NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_RENEWAL_HOURS=6)
+    def test_reconciliation_renews_six_hours_after_issue_not_six_hours_before_expiry(self):
+        from unittest.mock import patch
+        now = timezone.now()
+        self.machine.status = AgentMachine.STATUS_ONLINE
+        self.machine.save(update_fields=['status'])
+        publisher = SoftwarePublisherRecord.objects.create(
+            friendly_name='Renewal signer', certificate_pem='public-only', fingerprint_sha256='e' * 64,
+            subject='CN=Renewal', issuer='CN=Renewal CA', serial_number='03',
+            not_before=now - timedelta(days=1), not_after=now + timedelta(days=30),
+            status=SoftwarePublisherRecord.STATUS_APPROVED)
+        SoftwarePublisherGrant.objects.create(
+            publisher=publisher, scope=SoftwarePublisherGrant.SCOPE_GLOBAL,
+            operation_scopes=['msi:install'], status=SoftwarePublisherGrant.STATUS_APPROVED)
+        issued = now - timedelta(hours=5, minutes=59)
+        revision = SoftwarePublisherPolicyRevision.objects.create(
+            endpoint=self.machine, endpoint_uuid_snapshot=self.machine.pk,
+            machine_id_snapshot=self.machine.machine_id, sequence=1,
+            envelope={'payload': {'publishers': [{'certificate_sha256': 'e' * 64,
+                                                   'operations': ['msi:install']}]}},
+            policy_sha256='f' * 64, signature_b64='signature', signing_key_id='test',
+            issued_at=issued, expires_at=issued + timedelta(hours=24),
+            status=SoftwarePublisherPolicyRevision.STATUS_APPLIED, applied_sha256='f' * 64)
+
+        with patch('agents.internal_jobs.internal_capability', return_value=True), \
+                patch('agents.software_publisher_policy.create_policy_sync_job', return_value=revision) as create:
+            early = reconcile_publisher_policy_sync(limit=1, now=now)
+            self.assertEqual(early['queued'], 0)
+            create.assert_not_called()
+            renewal_time = issued + timedelta(hours=6)
+            due = reconcile_publisher_policy_sync(limit=1, now=renewal_time)
+        self.assertEqual(due['queued'], 1)
+        create.assert_called_once_with(self.machine.pk, reason='scheduled_policy_reconciliation', force=False)
+
+    @override_settings(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED=True)
+    def test_dry_run_reports_candidates_without_advancing_cursor_or_creating_jobs(self):
+        from unittest.mock import patch
+        now = timezone.now()
+        self.machine.status = AgentMachine.STATUS_ONLINE
+        self.machine.save(update_fields=['status'])
+        publisher = SoftwarePublisherRecord.objects.create(
+            friendly_name='Dry-run signer', certificate_pem='public-only', fingerprint_sha256='9' * 64,
+            subject='CN=Dry-run', issuer='CN=Dry-run CA', serial_number='06',
+            not_before=now - timedelta(days=1), not_after=now + timedelta(days=30),
+            status=SoftwarePublisherRecord.STATUS_APPROVED)
+        SoftwarePublisherGrant.objects.create(publisher=publisher, scope=SoftwarePublisherGrant.SCOPE_GLOBAL,
+            operation_scopes=['msi:install'], status=SoftwarePublisherGrant.STATUS_APPROVED)
+        with patch('agents.internal_jobs.internal_capability', return_value=True), \
+                patch('agents.software_publisher_policy.create_policy_sync_job') as create:
+            result = reconcile_publisher_policy_sync(limit=1, now=now, dry_run=True)
+        self.assertEqual(result['queued'], 1)
+        self.assertTrue(result['dry_run'])
+        create.assert_not_called()
+        self.assertFalse(SoftwarePublisherPolicyReconciliationState.objects.exists())
+        self.assertFalse(SoftwarePublisherPolicyRevision.objects.exists())
+        self.assertFalse(AgentJob.objects.filter(job_type=AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY).exists())
+
+    @override_settings(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED=True,
+                       NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SIGNING_KEY_ID='publisher-supersession-test')
+    def test_superseding_sync_cancels_old_job_and_revision(self):
+        from unittest.mock import patch
+        from .software_publisher_policy import create_policy_sync_job
+        with patch('agents.internal_jobs.internal_capability', return_value=True), \
+                override_settings(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PEM=self.private_pem):
+            initial = create_policy_sync_job(self.machine.pk, reason='supersession-test')
+            replacement = create_policy_sync_job(self.machine.pk, reason='supersession-test', force=True)
+        initial.refresh_from_db()
+        initial.job.refresh_from_db()
+        self.assertEqual(initial.status, SoftwarePublisherPolicyRevision.STATUS_CANCELLED)
+        self.assertEqual(initial.job.status, AgentJob.STATUS_CANCELLED)
+        self.assertEqual(replacement.sequence, initial.sequence + 1)
+
+    @override_settings(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED=True)
+    def test_round_robin_reaches_endpoint_after_one_thousand_blocked_endpoints(self):
+        from unittest.mock import patch
+        now = timezone.now()
+        global_publisher = SoftwarePublisherRecord.objects.create(
+            friendly_name='Fairness signer', certificate_pem='public-only', fingerprint_sha256='a' * 64,
+            subject='CN=Fairness', issuer='CN=Fairness CA', serial_number='04',
+            not_before=now - timedelta(days=1), not_after=now + timedelta(days=30),
+            status=SoftwarePublisherRecord.STATUS_APPROVED)
+        SoftwarePublisherGrant.objects.create(
+            publisher=global_publisher, scope=SoftwarePublisherGrant.SCOPE_GLOBAL,
+            operation_scopes=['msi:install'], status=SoftwarePublisherGrant.STATUS_APPROVED)
+
+        highest = max(AgentMachine.objects.values_list('pk', flat=True))
+        previous = highest.int
+        ordered_ids = [uuid.UUID(int=previous + index + 1) for index in range(1001)]
+        endpoints = []
+        self.machine.status = AgentMachine.STATUS_OFFLINE
+        self.machine.save(update_fields=['status'])
+        for index, endpoint_id in enumerate(ordered_ids):
+            machine_id = f'fairness-{index:04d}'
+            endpoints.append(AgentMachine(
+                id=endpoint_id, machine_id=machine_id, hostname=f'FAIRNESS-{index:04d}',
+                agent_token_hash=f'{index + 10000:064x}',
+                status=AgentMachine.STATUS_ONLINE if index == 1000 else AgentMachine.STATUS_OFFLINE,
+            ))
+        AgentMachine.objects.bulk_create(endpoints)
+        expected = ordered_ids[-1]
+
+        def queue(endpoint_id, **kwargs):
+            self.assertEqual(endpoint_id, expected)
+            return object()
+
+        with patch('agents.internal_jobs.internal_capability', return_value=True), \
+                patch('agents.software_publisher_policy.create_policy_sync_job', side_effect=queue) as create:
+            rounds = [reconcile_publisher_policy_sync(limit=200, now=now) for _ in range(6)]
+        self.assertEqual([item['examined'] for item in rounds], [200, 200, 200, 200, 200, 2])
+        self.assertEqual([item['queued'] for item in rounds], [0, 0, 0, 0, 0, 1])
+        self.assertTrue(all(item['examined'] <= 200 for item in rounds))
+        create.assert_called_once()
+        self.assertEqual(SoftwarePublisherPolicyReconciliationState.objects.get(key='fleet').last_endpoint_uuid,
+                         None)
+
+    def test_invalid_agent_policy_state_is_not_current_even_when_revision_metadata_matches(self):
+        now = timezone.now()
+        self.machine.agent_version = 'policy-agent-1'
+        self.machine.save(update_fields=['agent_version'])
+        revision = SoftwarePublisherPolicyRevision.objects.create(
+            endpoint=self.machine, endpoint_uuid_snapshot=self.machine.pk,
+            machine_id_snapshot=self.machine.machine_id, sequence=4,
+            envelope={'payload': {'publishers': []}}, policy_sha256='c' * 64,
+            signature_b64='signature', signing_key_id='test', issued_at=now - timedelta(hours=1),
+            expires_at=now + timedelta(hours=23), status=SoftwarePublisherPolicyRevision.STATUS_APPLIED,
+            applied_sha256='c' * 64)
+        heartbeat = InventorySnapshot.objects.create(
+            machine=self.machine, collected_at=now, received_at=now, hostname=self.machine.hostname,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.machine.machine_id,
+                         'agent_version': self.machine.agent_version,
+                         'agent': {'capabilities': ['software_publisher_policy_sync:1'],
+                                   'software_publisher_policy': {'state': 'invalid',
+                                       'endpoint_uuid': str(self.machine.pk), 'sequence': 4,
+                                       'policy_sha256': revision.policy_sha256,
+                                       'expires_at': revision.expires_at.isoformat()}}})
+        self.assertEqual(endpoint_policy_sync_status(self.machine, heartbeat=heartbeat, now=now)['state'], 'invalid')
+
+    def test_authenticated_heartbeat_reconciles_lost_ack_for_exact_revision(self):
+        now = timezone.now()
+        self.machine.agent_version = 'policy-agent-2'
+        self.machine.save(update_fields=['agent_version'])
+        job = AgentJob.objects.create(endpoint=self.machine,
+            job_type=AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY,
+            payload={'schema_version': 1}, timeout_seconds=180, created_by='test', status=AgentJob.STATUS_SENT)
+        revision = SoftwarePublisherPolicyRevision.objects.create(
+            endpoint=self.machine, endpoint_uuid_snapshot=self.machine.pk,
+            machine_id_snapshot=self.machine.machine_id, sequence=7,
+            envelope={'payload': {'publishers': []}}, policy_sha256='d' * 64,
+            signature_b64='signature', signing_key_id='test', issued_at=now - timedelta(hours=1),
+            expires_at=now + timedelta(hours=23), status=SoftwarePublisherPolicyRevision.STATUS_SENT, job=job)
+        snapshot = InventorySnapshot.objects.create(
+            machine=self.machine, collected_at=now, received_at=now, hostname=self.machine.hostname,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.machine.machine_id,
+                         'agent_version': self.machine.agent_version,
+                         'agent': {'capabilities': ['software_publisher_policy_sync:1'],
+                                   'software_publisher_policy': {'state': 'current',
+                                       'endpoint_uuid': str(self.machine.pk), 'sequence': revision.sequence,
+                                       'policy_sha256': revision.policy_sha256,
+                                       'expires_at': revision.expires_at.isoformat()}}})
+        self.assertTrue(reconcile_policy_sync_heartbeat(self.machine.pk, snapshot.pk))
+        revision.refresh_from_db()
+        job.refresh_from_db()
+        self.assertEqual(revision.status, SoftwarePublisherPolicyRevision.STATUS_APPLIED)
+        self.assertEqual(revision.applied_sha256, revision.policy_sha256)
+        self.assertEqual(job.status, AgentJob.STATUS_COMPLETED)
+        self.assertTrue(job.result['reconciled_from_heartbeat'])
+
+    @override_settings(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED=True)
+    def test_terminal_job_states_reconcile_revision_after_cancel_timeout_and_expiry(self):
+        now = timezone.now()
+        for index, job_status, expected in (
+            (1, AgentJob.STATUS_CANCELLED, SoftwarePublisherPolicyRevision.STATUS_CANCELLED),
+            (2, AgentJob.STATUS_TIMED_OUT, SoftwarePublisherPolicyRevision.STATUS_EXPIRED),
+            (3, AgentJob.STATUS_EXPIRED, SoftwarePublisherPolicyRevision.STATUS_EXPIRED),
+        ):
+            job = AgentJob.objects.create(endpoint=self.machine,
+                job_type=AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY, payload={'schema_version': 1},
+                timeout_seconds=180, created_by='test', status=job_status)
+            SoftwarePublisherPolicyRevision.objects.create(
+                endpoint=self.machine, endpoint_uuid_snapshot=self.machine.pk,
+                machine_id_snapshot=self.machine.machine_id, sequence=index,
+                envelope={'payload': {'publishers': []}}, policy_sha256=f'{index:064x}',
+                signature_b64='signature', signing_key_id='test', issued_at=now - timedelta(hours=1),
+                expires_at=now + timedelta(hours=23), status=SoftwarePublisherPolicyRevision.STATUS_QUEUED,
+                job=job)
+        rounds = [reconcile_publisher_policy_sync(limit=1, now=now) for _ in range(3)]
+        statuses = dict(SoftwarePublisherPolicyRevision.objects.order_by('sequence').values_list('sequence', 'status'))
+        self.assertEqual(statuses, {1: 'cancelled', 2: 'expired', 3: 'expired'})
+        self.assertEqual([round_result['terminal_reconciled'] for round_result in rounds], [1, 1, 1])
+
+    def test_unchanged_publisher_pins_remain_authorized_across_policy_renewal(self):
+        now = timezone.now()
+        self.machine.agent_version = 'policy-agent-3'
+        self.machine.save(update_fields=['agent_version'])
+        publisher = SoftwarePublisherRecord.objects.create(
+            friendly_name='Renewal pin', certificate_pem='public-only', fingerprint_sha256='b' * 64,
+            subject='CN=Renewal pin', issuer='CN=Renewal CA', serial_number='05',
+            not_before=now - timedelta(days=1), not_after=now + timedelta(days=30),
+            status=SoftwarePublisherRecord.STATUS_APPROVED)
+        SoftwarePublisherGrant.objects.create(publisher=publisher, scope=SoftwarePublisherGrant.SCOPE_GLOBAL,
+            operation_scopes=['msi:install'], status=SoftwarePublisherGrant.STATUS_APPROVED)
+        old = SoftwarePublisherPolicyRevision.objects.create(
+            endpoint=self.machine, endpoint_uuid_snapshot=self.machine.pk,
+            machine_id_snapshot=self.machine.machine_id, sequence=1,
+            envelope={'payload': {'publishers': [{'certificate_sha256': 'b' * 64,
+                                                   'operations': ['msi:install']}]}},
+            policy_sha256='1' * 64, signature_b64='signature', signing_key_id='test',
+            issued_at=now - timedelta(hours=7), expires_at=now + timedelta(hours=17),
+            status=SoftwarePublisherPolicyRevision.STATUS_APPLIED, applied_sha256='1' * 64)
+        newer = SoftwarePublisherPolicyRevision.objects.create(
+            endpoint=self.machine, endpoint_uuid_snapshot=self.machine.pk,
+            machine_id_snapshot=self.machine.machine_id, sequence=2,
+            envelope=old.envelope, policy_sha256='2' * 64, signature_b64='signature', signing_key_id='test',
+            issued_at=now, expires_at=now + timedelta(hours=24), status=SoftwarePublisherPolicyRevision.STATUS_QUEUED)
+        heartbeat = InventorySnapshot.objects.create(machine=self.machine, collected_at=now, received_at=now,
+            hostname=self.machine.hostname, raw_payload={'snapshot_source': 'heartbeat',
+                'machine_id': self.machine.machine_id, 'agent_version': self.machine.agent_version,
+                'agent': {'capabilities': ['software_publisher_policy_sync:1'],
+                    'software_publisher_policy': {'state': 'current', 'endpoint_uuid': str(self.machine.pk),
+                        'sequence': 1, 'policy_sha256': old.policy_sha256,
+                        'expires_at': old.expires_at.isoformat()}}})
+        snapshot = {'mode': 'central', 'sequence': 1, 'policy_sha256': old.policy_sha256,
+                    'publisher_sha256': ['b' * 64]}
+        self.assertEqual(endpoint_policy_sync_status(self.machine, now=now, heartbeat=heartbeat)['state'], 'current')
+        self.assertTrue(operation_policy_snapshot_still_authorized(self.machine, snapshot, 'msi', 'install'))
+        self.assertEqual(newer.status, SoftwarePublisherPolicyRevision.STATUS_QUEUED)
+        grant = SoftwarePublisherGrant.objects.get(publisher=publisher)
+        grant.status = SoftwarePublisherGrant.STATUS_REVOKED
+        grant.save(update_fields=['status'])
+        self.assertFalse(operation_policy_snapshot_still_authorized(self.machine, snapshot, 'msi', 'install'))
 
 
 class PublisherCertificateTests(TestCase):
@@ -219,7 +460,7 @@ class PublisherCertificateTests(TestCase):
 class PublisherManagementApiTests(TestCase):
     def setUp(self):
         self.admin = get_user_model().objects.create_superuser('publisher-admin')
-        self.machine, _ = AgentMachine.create_with_token(
+        self.machine, self.agent_token = AgentMachine.create_with_token(
             hostname='SYNTHETIC-PUBLISHER-API', machine_id=str(uuid.uuid4()))
         self.client = Client()
         self.client.force_login(self.admin)
@@ -333,3 +574,36 @@ class PublisherManagementApiTests(TestCase):
         job = revision.job
         self.assertEqual(job.job_type, AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY)
         self.assertEqual(job.status, AgentJob.STATUS_QUEUED)
+
+    @override_settings(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED=True,
+                       NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SIGNING_KEY_ID='publisher-pull-revocation-test')
+    def test_pull_revocation_cancels_job_and_revision_together(self):
+        from unittest.mock import patch
+        from .software_publisher_policy import create_policy_sync_job
+
+        now = timezone.now()
+        publisher = SoftwarePublisherRecord.objects.create(
+            friendly_name='Pull revocation signer', certificate_pem='public-only-test-data',
+            fingerprint_sha256='8' * 64, subject='CN=Pull revoke', issuer='CN=Pull revoke CA', serial_number='08',
+            not_before=now - timedelta(days=1), not_after=now + timedelta(days=30),
+            status=SoftwarePublisherRecord.STATUS_APPROVED)
+        grant = SoftwarePublisherGrant.objects.create(publisher=publisher,
+            scope=SoftwarePublisherGrant.SCOPE_GLOBAL, operation_scopes=['msi:install'],
+            status=SoftwarePublisherGrant.STATUS_APPROVED)
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        private_pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                        serialization.NoEncryption()).decode()
+        with override_settings(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PEM=private_pem), \
+                patch('agents.internal_jobs.internal_capability', return_value=True):
+            revision = create_policy_sync_job(self.machine.pk, reason='pull-revocation-test')
+            grant.status = SoftwarePublisherGrant.STATUS_REVOKED
+            grant.save(update_fields=['status'])
+            agent = Client(HTTP_AUTHORIZATION=f'Bearer {self.agent_token}')
+            response = agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+
+        revision.refresh_from_db()
+        revision.job.refresh_from_db()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertNotIn(str(revision.job.pk), [item.get('id') for item in response.json().get('jobs', [])])
+        self.assertEqual(revision.job.status, AgentJob.STATUS_CANCELLED)
+        self.assertEqual(revision.status, SoftwarePublisherPolicyRevision.STATUS_CANCELLED)

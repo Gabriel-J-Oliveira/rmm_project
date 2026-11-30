@@ -141,6 +141,17 @@ internal sealed class SoftwareInstallation
                 .Where(item => SoftwarePublisherPolicyStore.IsUsableFor(config, "exe", item.Item1)).Select(item => item.Item2)
             : Array.Empty<string>();
 
+    private string? FindTrustedSignerPin(AgentConfig config, string packageType, string operation, string path)
+    {
+        foreach (string pin in SoftwarePublisherPolicyStore.EffectivePins(config, packageType, operation))
+        {
+            if (pin is not null && Regex.IsMatch(pin, "^[0-9a-fA-F]{64}$")
+                && _authentic(path, pin.ToUpperInvariant()))
+                return pin;
+        }
+        return null;
+    }
+
     internal async Task<JobExecutionResult> ExecuteV2Async(AgentConfig config, AgentJobRequest job,
         ISoftwareOperationTransport transport, DateTimeOffset started, CancellationToken ct, CancellationToken hostCt)
     {
@@ -189,21 +200,17 @@ internal sealed class SoftwareInstallation
             string journalPath = Path.Combine(operationDirectory, "operation.json");
             WriteJournal(journalPath, job.Id, envelope, "profile_validated");
             string msi = Path.Combine(operationDirectory, "artifact.msi");
-            if (envelope.Operation is "install" or "update")
-            {
-                phase = "download";
-                WriteJournal(journalPath, job.Id, envelope, "downloading");
-                (long Size, string Sha256) downloaded = await transport.DownloadArtifactAsync(config, job.Id,
-                    envelope.ArtifactSha256, envelope.ArtifactRevision, profile.SizeBytes,
-                    Math.Min(config.SoftwareMsiMaxArtifactBytes, MaximumArtifactBytes), msi, ct);
-                if (downloaded.Size != profile.SizeBytes || !downloaded.Sha256.Equals(envelope.ArtifactSha256, StringComparison.OrdinalIgnoreCase))
-                    throw new SoftwareOperationException("SOFTWARE_ARTIFACT_HASH_INVALID");
-                phase = "signature";
-                bool trusted = SoftwarePublisherPolicyStore.EffectivePins(config, "msi", envelope.Operation)
-                    .Any(pin => _authentic(msi, pin.ToUpperInvariant()));
-                if (!trusted) throw new SoftwareOperationException("SOFTWARE_SIGNATURE_UNTRUSTED");
-                WriteJournal(journalPath, job.Id, envelope, "artifact_verified");
-            }
+            phase = "download";
+            WriteJournal(journalPath, job.Id, envelope, "downloading");
+            (long Size, string Sha256) downloaded = await transport.DownloadArtifactAsync(config, job.Id,
+                envelope.ArtifactSha256, envelope.ArtifactRevision, profile.SizeBytes,
+                Math.Min(config.SoftwareMsiMaxArtifactBytes, MaximumArtifactBytes), msi, ct);
+            if (downloaded.Size != profile.SizeBytes || !downloaded.Sha256.Equals(envelope.ArtifactSha256, StringComparison.OrdinalIgnoreCase))
+                throw new SoftwareOperationException("SOFTWARE_ARTIFACT_HASH_INVALID");
+            phase = "signature";
+            string? trustedSignerPin = FindTrustedSignerPin(config, "msi", envelope.Operation, msi);
+            if (trustedSignerPin is null) throw new SoftwareOperationException("SOFTWARE_SIGNATURE_UNTRUSTED");
+            WriteJournal(journalPath, job.Id, envelope, "artifact_verified");
 
             phase = "precondition";
             (bool? Installed, string Version) before = _detect(productCode);
@@ -216,6 +223,12 @@ internal sealed class SoftwareInstallation
                 return BuildVerifiedResult(job, started, watch, envelope, profile, 0, false, false, before.Version);
 
             phase = "msiexec";
+            // Re-read the signed local policy after download and detection. A
+            // revocation/expiry already received must stop a process not yet started.
+            if (!SoftwarePublisherPolicyStore.EffectivePins(config, "msi", envelope.Operation)
+                    .Contains(trustedSignerPin, StringComparer.OrdinalIgnoreCase)
+                || !_authentic(msi, trustedSignerPin.ToUpperInvariant()))
+                throw new SoftwareOperationException("SOFTWARE_PUBLISHER_AUTHORIZATION_REVOKED");
             WriteJournal(journalPath, job.Id, envelope, "process_started");
             string executable = Path.Combine(Environment.SystemDirectory, "msiexec.exe");
             string arguments = envelope.Operation == "uninstall"
@@ -305,6 +318,7 @@ internal sealed class SoftwareInstallation
         string? operationDirectory = null;
         bool preserveForRecovery = false;
         bool processMayHaveStarted = false;
+        string? trustedSignerPin = null;
         try
         {
             if (!config.SoftwareExeOperationsEnabled
@@ -360,14 +374,12 @@ internal sealed class SoftwareInstallation
                 string configuredPath = ValidateConfiguredExecutablePath(op.GetProperty("executable_path").GetString() ?? "");
                 string configuredExecutable = _resolveConfiguredExecutable(configuredPath);
                 // Verify the configured uninstaller against the same explicit local publisher pins as the package.
-                bool trustedUninstaller = SoftwarePublisherPolicyStore.EffectivePins(config, "exe", envelope.Operation)
-                    .Any(pin => _authentic(configuredExecutable, pin.ToUpperInvariant()));
-                if (!trustedUninstaller) throw new SoftwareOperationException("SOFTWARE_UNINSTALL_SIGNATURE_UNTRUSTED");
+                trustedSignerPin = FindTrustedSignerPin(config, "exe", envelope.Operation, configuredExecutable);
+                if (trustedSignerPin is null) throw new SoftwareOperationException("SOFTWARE_UNINSTALL_SIGNATURE_UNTRUSTED");
                 executable = Path.Combine(directory, "approved-uninstaller.exe");
                 File.Copy(configuredExecutable, executable, overwrite: false);
                 EnsureNoReparsePath(executable);
-                if (!SoftwarePublisherPolicyStore.EffectivePins(config, "exe", envelope.Operation)
-                    .Any(pin => _authentic(executable, pin.ToUpperInvariant())))
+                if (!_authentic(executable, trustedSignerPin.ToUpperInvariant()))
                     throw new SoftwareOperationException("SOFTWARE_UNINSTALL_SIGNATURE_UNTRUSTED");
             }
             else
@@ -382,8 +394,8 @@ internal sealed class SoftwareInstallation
                     || !downloaded.Sha256.Equals(envelope.ArtifactSha256, StringComparison.OrdinalIgnoreCase))
                     throw new SoftwareOperationException("SOFTWARE_ARTIFACT_HASH_INVALID");
                 phase = "signature";
-                if (!SoftwarePublisherPolicyStore.EffectivePins(config, "exe", envelope.Operation)
-                    .Any(pin => _authentic(artifact, pin.ToUpperInvariant())))
+                trustedSignerPin = FindTrustedSignerPin(config, "exe", envelope.Operation, artifact);
+                if (trustedSignerPin is null)
                     throw new SoftwareOperationException("SOFTWARE_SIGNATURE_UNTRUSTED");
                 executable = artifact;
                 WriteExeJournal(journal, job.Id, envelope, "artifact_verified");
@@ -392,6 +404,13 @@ internal sealed class SoftwareInstallation
             int[] accepted = IntArray(op.GetProperty("accepted_exit_codes"), required: true);
             int[] reboot = IntArray(op.GetProperty("reboot_exit_codes"), required: false);
             phase = "exe";
+            // Detection can take time. Revalidate the current signed policy and
+            // staged executable at the final boundary before process creation.
+            if (trustedSignerPin is null
+                || !SoftwarePublisherPolicyStore.EffectivePins(config, "exe", envelope.Operation)
+                    .Contains(trustedSignerPin, StringComparer.OrdinalIgnoreCase)
+                || !_authentic(executable, trustedSignerPin.ToUpperInvariant()))
+                throw new SoftwareOperationException("SOFTWARE_PUBLISHER_AUTHORIZATION_REVOKED");
             WriteExeJournal(journal, job.Id, envelope, "process_started");
             processMayHaveStarted = true;
             exitCode = await _runExe(executable, arguments, ct);

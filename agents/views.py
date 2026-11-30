@@ -1169,6 +1169,10 @@ class AgentHeartbeatView(APIView):
                     raw_payload=request.data,
                 )
                 machine.refresh_from_db(fields=['machine_id'])
+                from .software_publisher_policy import reconcile_policy_sync_heartbeat
+                transaction.on_commit(
+                    lambda: reconcile_policy_sync_heartbeat(machine.pk, snapshot.pk), robust=True,
+                )
                 transaction.on_commit(lambda: reconcile_pending_deployment_heartbeat(machine, snapshot), robust=True)
                 from dashboard.remote_install import reconcile_remote_install_heartbeat
                 transaction.on_commit(lambda: reconcile_remote_install_heartbeat(machine, snapshot), robust=True)
@@ -1398,6 +1402,9 @@ class AgentJobsPullView(APIView):
             job.finished_at = now
             job.error_message = 'Job expirou antes do pull do agente.'
             job.save(update_fields=['status', 'finished_at', 'error_message', 'updated_at'])
+            if job.job_type == AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY:
+                from .software_publisher_policy import _policy_revision_status_for_job
+                _policy_revision_status_for_job(job)
             if job.job_type == AgentJob.TYPE_UNINSTALL_AGENT:
                 uninstall_request = getattr(job, 'uninstall_request', None)
                 if uninstall_request and uninstall_request.status in {
@@ -1644,6 +1651,8 @@ class AgentJobsPullView(APIView):
                     job.error_code = 'PUBLISHER_POLICY_AUTHORIZATION_REVOKED'
                     job.finished_at = now
                     job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
+                    from .software_publisher_policy import _policy_revision_status_for_job
+                    _policy_revision_status_for_job(job)
                     create_audit_event(event_type='software_publisher.sync_blocked',
                         title='Sincronização de confiança bloqueada',
                         description='Identidade, capability, revisão ou escopo deixou de ser válido antes do pull.',

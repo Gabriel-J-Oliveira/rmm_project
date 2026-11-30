@@ -16,6 +16,7 @@ internal static class SoftwareMsiV2Tests
         await InstallAndRebootEvidence();
         await UpdateUsesApprovedUpgradeProfile();
         await UninstallAbsenceEvidence();
+        await PublisherRevocationAfterDetectionBlocksMsiLaunch();
         await FailClosedAndRecovery();
         await RejectsProfileForDifferentMachine();
         await AuthenticatedStreamingTransport();
@@ -103,11 +104,35 @@ internal static class SoftwareMsiV2Tests
             JobExecutionResult result = await executor.ExecuteV2Async(config, job, transport,
                 DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
             using JsonDocument data = JsonDocument.Parse(JsonSerializer.Serialize(result.Result));
-            Check(result.Status == "completed" && runs == 1 && transport.Downloads == 0,
-                "MSI uninstall unexpectedly downloaded an artifact or did not run once.");
+            Check(result.Status == "completed" && runs == 1 && transport.Downloads == 1,
+                "MSI uninstall did not verify the approved artifact before the ProductCode operation.");
             Check(!data.RootElement.GetProperty("evidence").GetProperty("installed").GetBoolean()
                 && data.RootElement.GetProperty("evidence").GetProperty("version").GetString() == "",
                 "Uninstall completion did not prove absence.");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private static async Task PublisherRevocationAfterDetectionBlocksMsiLaunch()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "nightowl-msi-v2-revocation-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            byte[] artifact = "synthetic MSI bytes"u8.ToArray();
+            AgentConfig config = ReadyConfig(root);
+            Guid product = Guid.NewGuid();
+            AgentJobRequest job = Job("install", product, artifact);
+            FakeTransport transport = new(job, config, product, artifact);
+            int runs = 0;
+            SoftwareInstallation executor = new(authentic: (_, _) => true,
+                run: (_, _, _) => { runs++; return Task.FromResult(0); },
+                detect: _ => { config.SoftwareMsiTrustedPublisherSha256.Clear(); return (false, ""); });
+            JobExecutionResult result = await executor.ExecuteV2Async(config, job, transport,
+                DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
+            Check(result.Status == "failed" && ErrorCode(result) == "SOFTWARE_PUBLISHER_AUTHORIZATION_REVOKED"
+                && transport.Downloads == 1 && runs == 0,
+                "A trust revocation received during precondition detection reached msiexec.");
         }
         finally { Directory.Delete(root, true); }
     }
@@ -179,11 +204,12 @@ internal static class SoftwareMsiV2Tests
                 "Recovery retried a prior operation or removed a directory it did not create.");
 
             AgentConfig noTrust = ReadyConfig(root);
+            noTrust.MachineId = config.MachineId;
             noTrust.SoftwareMsiTrustedPublisherSha256.Clear();
             JobExecutionResult blocked = await badSignature.ExecuteV2Async(noTrust, job, transport,
                 DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
             Check(blocked.Status == "failed" && ErrorCode(blocked) == "SOFTWARE_LOCAL_TRUST_POLICY_UNAVAILABLE" && runs == 0,
-                "Missing local trust policy did not fail closed.");
+                "Missing local trust policy did not fail closed: status=" + blocked.Status + ", code=" + ErrorCode(blocked) + ".");
 
             AgentJobRequest timeoutJob = Job("install", product, artifact);
             FakeTransport cancelling = new(timeoutJob, config, product, artifact, cancelDownload: true);
@@ -340,7 +366,10 @@ internal static class SoftwareMsiV2Tests
     private static AgentConfig ReadyConfig(string root)
     {
         Directory.CreateDirectory(root);
+        string jobsPath = Path.Combine(root, "jobs");
+        Directory.CreateDirectory(jobsPath);
         AgentConfig config = new() { MachineId = Guid.NewGuid().ToString("D"), StatePath = Path.Combine(root, "state.json"),
+            JobsPath = jobsPath,
             SoftwareMsiOperationsEnabled = true, SoftwareMsiTrustedPublisherSha256 = new() { new string('A', 64) } };
         config.AllowedJobTypes.Add("install_software");
         return config;

@@ -307,11 +307,14 @@ def validate_software_operation_dispatch(job, *, endpoint=None):
 
     package = record.package
     try:
-        from .software_publisher_policy import operation_policy_snapshot
-        current_publisher_policy = operation_policy_snapshot(target, package.package_type, record.operation)
+        from .software_publisher_policy import operation_policy_snapshot_still_authorized
+        publisher_policy_still_authorized = operation_policy_snapshot_still_authorized(
+            target, snapshot.get('publisher_policy', {'mode': 'legacy'}),
+            package.package_type, record.operation,
+        )
     except ValueError as exc:
         raise SoftwareOperationBlocked(getattr(exc, 'code', str(exc))) from None
-    if snapshot.get('publisher_policy', {'mode': 'legacy'}) != current_publisher_policy:
+    if not publisher_policy_still_authorized:
         raise SoftwareOperationBlocked('publisher_policy_changed')
     if (package.approval_status != SoftwarePackageRecord.STATUS_APPROVED
             or not package.approved_at or not package.approved_by_id

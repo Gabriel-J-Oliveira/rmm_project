@@ -191,3 +191,14 @@ class SoftwarePublisherPolicyRevision(models.Model):
             if any(getattr(previous, name) != getattr(self, name) for name in immutable):
                 raise ValueError('software_publisher_policy_revision_immutable')
         super().save(*args, **kwargs)
+
+
+class SoftwarePublisherPolicyReconciliationState(models.Model):
+    """Durable round-robin cursor for bounded fleet reconciliation."""
+    key = models.CharField(max_length=40, primary_key=True, default='fleet')
+    last_endpoint_uuid = models.UUIDField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=models.Q(key='fleet'),
+                                              name='publisher_policy_cursor_singleton')]

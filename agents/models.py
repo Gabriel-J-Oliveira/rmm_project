@@ -2627,4 +2627,5 @@ class MaintenanceTaskResult(models.Model):
 
 
 from .rollout_models import AgentRolloutAttempt, AgentRolloutCampaign, AgentRolloutCoverageRound, AgentRolloutWave, AgentRolloutTarget
-from .software_publisher_models import SoftwarePublisherGrant, SoftwarePublisherPolicyRevision, SoftwarePublisherRecord
+from .software_publisher_models import (SoftwarePublisherGrant, SoftwarePublisherPolicyReconciliationState,
+                                        SoftwarePublisherPolicyRevision, SoftwarePublisherRecord)

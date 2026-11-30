@@ -17,7 +17,8 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .models import (AgentJob, AgentMachine, AuditEvent, InventorySnapshot,
-                     SoftwarePublisherGrant, SoftwarePublisherPolicyRevision,
+                     SoftwarePublisherGrant, SoftwarePublisherPolicyReconciliationState,
+                     SoftwarePublisherPolicyRevision,
                      SoftwarePublisherRecord)
 
 
@@ -70,8 +71,10 @@ def certificate_from_bytes(data):
 
 
 def _policy_clock():
-    validity = int(getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_VALID_HOURS', 24))
-    renewal = int(getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_RENEW_HOURS', 6))
+    validity = int(getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_VALIDITY_HOURS',
+                           getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_VALID_HOURS', 24)))
+    renewal = int(getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_RENEWAL_HOURS',
+                          getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_RENEW_HOURS', 6)))
     if not (1 <= validity <= 24 and 1 <= renewal <= 12 and renewal < validity):
         raise PublisherPolicyError('publisher_policy_timing_invalid')
     return timedelta(hours=validity), timedelta(hours=renewal)
@@ -203,35 +206,55 @@ def endpoint_policy_sync_status(endpoint, now=None, *, heartbeat=None, latest=No
         and isinstance(agent.get('capabilities'), list) and SYNC_CAPABILITY in agent['capabilities']
     )
     expiry = None
-    if (not report.get('endpoint_uuid') and not report.get('sequence') and not report.get('policy_sha256')
-            and report.get('state') in (None, 'not_managed')):
+    fields_empty = (not report.get('endpoint_uuid') and not report.get('sequence')
+                    and not report.get('policy_sha256'))
+    if fields_empty and report.get('state') == 'not_managed':
         state = 'not_managed'
+    elif report.get('state') == 'expired':
+        state = 'expired'
+    elif report.get('state') != 'current':
+        # Matching sequence/hash metadata is not proof that the agent considers
+        # its stored signature and watermark valid. Honor its explicit status.
+        state = 'invalid'
     elif (report.get('endpoint_uuid') != str(endpoint.pk)
             or type(report.get('sequence')) is not int or report.get('sequence', 0) < 1
             or not re.fullmatch(r'[0-9a-f]{64}', str(report.get('policy_sha256', '')))):
         state = 'invalid'
-    elif report.get('expires_at'):
+    else:
         try:
             from django.utils.dateparse import parse_datetime
-            expiry = parse_datetime(report['expires_at'])
-            state = 'current' if expiry and expiry > now else 'expired'
-        except (TypeError, ValueError):
+            expiry = parse_datetime(report.get('expires_at', ''))
+            if not expiry or expiry <= now:
+                state = 'expired'
+            elif not sync_capability_confirmed:
+                state = 'invalid'
+            else:
+                applied = SoftwarePublisherPolicyRevision.objects.filter(
+                    endpoint_uuid_snapshot=endpoint.pk, machine_id_snapshot=endpoint.machine_id,
+                    sequence=report['sequence'], policy_sha256=report['policy_sha256'],
+                    status=SoftwarePublisherPolicyRevision.STATUS_APPLIED,
+                    applied_sha256=report['policy_sha256'], expires_at=expiry,
+                ).first()
+                if not applied:
+                    state = 'pending'
+                else:
+                    signed_payload = applied.envelope.get('payload', {}) if isinstance(applied.envelope, dict) else {}
+                    if _publisher_entries(endpoint, now=now) != signed_payload.get('publishers'):
+                        # A grant change/revocation blocks dispatch immediately,
+                        # even before the replacement snapshot reaches the agent.
+                        state = 'pending'
+                    else:
+                        # A newer queued renewal with identical trust does not
+                        # invalidate the still-valid policy already applied.
+                        state = 'current'
+        except (TypeError, ValueError, OverflowError):
             state = 'invalid'
-    else:
-        state = 'invalid'
-    if latest:
-        if (report.get('sequence') != latest.sequence or report.get('policy_sha256') != latest.policy_sha256
-                or latest.status != SoftwarePublisherPolicyRevision.STATUS_APPLIED
-                or latest.applied_sha256 != latest.policy_sha256
-                or not expiry or expiry != latest.expires_at):
-            state = 'pending'
-        elif state == 'current' and _publisher_entries(endpoint, now=now) != (
-                latest.envelope.get('payload', {}).get('publishers') if isinstance(latest.envelope, dict) else None):
-            # Dispatch is blocked as soon as a live grant changes; status also
-            # reports that the endpoint still needs the replacement snapshot.
-            state = 'pending'
-    elif state == 'current':
-        state = 'invalid'
+    if state == 'not_managed' and latest:
+        state = 'pending'
+    if state == 'current' and latest is None:
+        latest = SoftwarePublisherPolicyRevision.objects.filter(
+            endpoint_uuid_snapshot=endpoint.pk,
+        ).order_by('-sequence').first()
     return {'state': state, 'sequence': report.get('sequence'), 'policy_sha256': report.get('policy_sha256'),
             'expires_at': report.get('expires_at'), 'last_heartbeat_at': heartbeat.received_at.isoformat(),
             'sync_capability_confirmed': sync_capability_confirmed}
@@ -316,6 +339,30 @@ def operation_policy_snapshot(endpoint, package_type, operation):
             'publisher_sha256': pins}
 
 
+def operation_policy_snapshot_still_authorized(endpoint, snapshot, package_type, operation):
+    """Allow harmless signed renewal while refusing removed or newly unauthorized pins."""
+    if not isinstance(snapshot, dict):
+        return False
+    try:
+        current = operation_policy_snapshot(endpoint, package_type, operation)
+    except PublisherPolicyError:
+        return False
+    if snapshot.get('mode') == current.get('mode') == 'legacy':
+        return True
+    if snapshot.get('mode') != 'central' or current.get('mode') != 'central':
+        return False
+    old_pins = snapshot.get('publisher_sha256')
+    current_pins = current.get('publisher_sha256')
+    if (not isinstance(old_pins, list) or not old_pins
+            or any(not re.fullmatch(r'[0-9a-f]{64}', str(pin)) for pin in old_pins)
+            or not isinstance(current_pins, list)):
+        return False
+    # Sequence/hash change when a same-content policy is renewed. The applied
+    # live policy and current grants are checked above; every pin captured by
+    # the immutable operation must remain approved for this exact operation.
+    return set(old_pins).issubset(set(current_pins))
+
+
 def _policy_scope_targets():
     if SoftwarePublisherGrant.objects.filter(scope=SoftwarePublisherGrant.SCOPE_GLOBAL,
             status=SoftwarePublisherGrant.STATUS_APPROVED,
@@ -326,6 +373,44 @@ def _policy_scope_targets():
         publisher__status=SoftwarePublisherRecord.STATUS_APPROVED).values_list('endpoint_uuid_snapshot', flat=True)
     previously_managed = SoftwarePublisherPolicyRevision.objects.values_list('endpoint_uuid_snapshot', flat=True)
     return AgentMachine.objects.filter(Q(pk__in=assigned) | Q(pk__in=previously_managed), is_active=True).order_by('pk')
+
+
+def _policy_revision_status_for_job(job):
+    """Keep the revision state aligned when pull/result processing terminates a job."""
+    revision = getattr(job, 'software_publisher_policy_revision', None)
+    if revision is None:
+        revision = SoftwarePublisherPolicyRevision.objects.filter(job=job).first()
+    if revision is None or revision.status == SoftwarePublisherPolicyRevision.STATUS_APPLIED:
+        return
+    target = {
+        AgentJob.STATUS_QUEUED: SoftwarePublisherPolicyRevision.STATUS_QUEUED,
+        AgentJob.STATUS_SENT: SoftwarePublisherPolicyRevision.STATUS_SENT,
+        AgentJob.STATUS_RUNNING: SoftwarePublisherPolicyRevision.STATUS_SENT,
+        AgentJob.STATUS_CANCELLED: SoftwarePublisherPolicyRevision.STATUS_CANCELLED,
+        AgentJob.STATUS_EXPIRED: SoftwarePublisherPolicyRevision.STATUS_EXPIRED,
+        AgentJob.STATUS_TIMED_OUT: SoftwarePublisherPolicyRevision.STATUS_EXPIRED,
+    }.get(job.status, SoftwarePublisherPolicyRevision.STATUS_FAILED)
+    revision.status = target
+    if target in {SoftwarePublisherPolicyRevision.STATUS_FAILED,
+                  SoftwarePublisherPolicyRevision.STATUS_EXPIRED,
+                  SoftwarePublisherPolicyRevision.STATUS_CANCELLED}:
+        revision.failure_code = str(job.error_code or f'job_{job.status}')[:80]
+    revision.save(update_fields=['status', 'failure_code'])
+
+
+def _reconcile_terminal_policy_jobs(limit=200):
+    terminal_jobs = SoftwarePublisherPolicyRevision.objects.filter(
+        status__in=[SoftwarePublisherPolicyRevision.STATUS_QUEUED,
+                    SoftwarePublisherPolicyRevision.STATUS_SENT],
+        job__status__in=[AgentJob.STATUS_CANCELLED, AgentJob.STATUS_EXPIRED, AgentJob.STATUS_TIMED_OUT,
+                         AgentJob.STATUS_FAILED, AgentJob.STATUS_UNSUPPORTED,
+                         AgentJob.STATUS_INVALID_PARAMETERS, AgentJob.STATUS_INTERRUPTED],
+    ).select_related('job').order_by('created_at')[:max(1, min(int(limit), 5000))]
+    reconciled = 0
+    for revision in terminal_jobs:
+        _policy_revision_status_for_job(revision.job)
+        reconciled += 1
+    return reconciled
 
 
 @transaction.atomic
@@ -380,29 +465,70 @@ def create_policy_sync_job(endpoint_id, *, actor=None, reason='policy_sync', for
     return revision
 
 
+@transaction.atomic
 def reconcile_publisher_policy_sync(limit=200, now=None, dry_run=False):
-    """Called from existing maintenance; no dedicated timer or scheduler is added."""
+    """Called from existing maintenance; durable round-robin avoids blocked-row starvation."""
     if not getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED', False):
         return {'enabled': False, 'queued': 0, 'skipped': 0, 'failed': 0}
     now = now or timezone.now()
     _validity, renewal = _policy_clock()
-    targets = _policy_scope_targets()[:max(1, min(int(limit), 1000))]
+    limit = max(1, min(int(limit), 1000))
+    reconciled_terminal = 0
+    if not dry_run:
+        # Bound terminal catch-up independently; a large backlog must not turn
+        # one maintenance invocation into an unbounded database sweep.
+        reconciled_terminal = _reconcile_terminal_policy_jobs(limit=limit)
+    cursor_state = None
+    cursor = None
+    if not dry_run:
+        cursor_state, _ = SoftwarePublisherPolicyReconciliationState.objects.get_or_create(key='fleet')
+        cursor_state = SoftwarePublisherPolicyReconciliationState.objects.select_for_update().get(key='fleet')
+        cursor = cursor_state.last_endpoint_uuid
+    targets = _policy_scope_targets()
+    page = targets.filter(pk__gt=cursor).order_by('pk') if cursor else targets.order_by('pk')
+    candidates = list(page[:limit + 1])
+    # If the cursor reached the end in a previous round, begin a new pass now.
+    if cursor and not candidates:
+        cursor = None
+        candidates = list(targets.order_by('pk')[:limit + 1])
+    has_more = len(candidates) > limit
+    candidates = candidates[:limit]
     queued = skipped = failed = 0
-    for endpoint in targets:
-        if endpoint.status != AgentMachine.STATUS_ONLINE:
+    examined = 0
+    last_examined = cursor
+    for endpoint in candidates:
+        if examined >= limit or queued + failed >= limit:
+            break
+        examined += 1
+        last_examined = endpoint.pk
+        try:
+            if endpoint.status != AgentMachine.STATUS_ONLINE:
+                skipped += 1
+                continue
+            _endpoint_identity(endpoint)
+            from .internal_jobs import internal_capability
+            if not internal_capability(endpoint, SYNC_CAPABILITY):
+                skipped += 1
+                continue
+        except (PublisherPolicyError, AgentMachine.DoesNotExist):
             skipped += 1
             continue
+
         latest = SoftwarePublisherPolicyRevision.objects.filter(
-            endpoint_uuid_snapshot=endpoint.pk, machine_id_snapshot=endpoint.machine_id,
+            endpoint_uuid_snapshot=endpoint.pk,
         ).order_by('-sequence').first()
         desired = _publisher_entries(endpoint, now=now)
-        applied_publishers = (latest.envelope.get('payload', {}).get('publishers')
-                              if latest and isinstance(latest.envelope, dict) else None)
-        material_change = latest is not None and applied_publishers != desired
-        if latest and latest.status == SoftwarePublisherPolicyRevision.STATUS_APPLIED and not material_change and latest.expires_at - now > renewal:
+        latest_publishers = (latest.envelope.get('payload', {}).get('publishers')
+                             if latest and isinstance(latest.envelope, dict) else None)
+        material_change = latest is not None and latest_publishers != desired
+        renewal_due = not latest or latest.issued_at + renewal <= now
+        if latest and latest.status == SoftwarePublisherPolicyRevision.STATUS_APPLIED \
+                and not material_change and not renewal_due and latest.expires_at > now:
             skipped += 1
             continue
-        if latest and latest.status in {SoftwarePublisherPolicyRevision.STATUS_QUEUED, SoftwarePublisherPolicyRevision.STATUS_SENT} and not material_change and latest.expires_at - now > renewal:
+        if latest and latest.status in {SoftwarePublisherPolicyRevision.STATUS_QUEUED,
+                                        SoftwarePublisherPolicyRevision.STATUS_SENT} \
+                and not material_change and latest.expires_at > now:
             skipped += 1
             continue
         if latest and latest.status == SoftwarePublisherPolicyRevision.STATUS_FAILED and latest.job_id:
@@ -419,7 +545,12 @@ def reconcile_publisher_policy_sync(limit=200, now=None, dry_run=False):
             queued += 1
         except (PublisherPolicyError, AgentMachine.DoesNotExist):
             failed += 1
-    return {'enabled': True, 'dry_run': bool(dry_run), 'queued': queued, 'skipped': skipped, 'failed': failed}
+    if cursor_state is not None and (last_examined is not None or cursor_state.last_endpoint_uuid is not None):
+        cursor_state.last_endpoint_uuid = last_examined if has_more and last_examined is not None else None
+        cursor_state.save(update_fields=['last_endpoint_uuid', 'updated_at'])
+    return {'enabled': True, 'dry_run': bool(dry_run), 'queued': queued, 'skipped': skipped,
+            'failed': failed, 'examined': examined, 'terminal_reconciled': reconciled_terminal,
+            'cursor': str(last_examined) if last_examined else None}
 
 
 def validate_policy_job_for_dispatch(job, endpoint):
@@ -448,6 +579,8 @@ def validate_policy_job_for_dispatch(job, endpoint):
 
 def record_policy_sync_result(job, result):
     revision = getattr(job, 'software_publisher_policy_revision', None)
+    if revision is None:
+        revision = SoftwarePublisherPolicyRevision.objects.filter(job=job).first()
     if not revision:
         return
     payload = result.get('result') if isinstance(result, dict) else None
@@ -457,6 +590,7 @@ def record_policy_sync_result(job, result):
             and output.get('status') == 'applied'
             and output.get('sequence') == revision.sequence
             and output.get('policy_sha256') == revision.policy_sha256
+            and output.get('endpoint_uuid') == str(revision.endpoint_uuid_snapshot)
             and output.get('machine_id') == revision.machine_id_snapshot):
         revision.status = SoftwarePublisherPolicyRevision.STATUS_APPLIED
         revision.applied_at = timezone.now()
@@ -464,6 +598,77 @@ def record_policy_sync_result(job, result):
         revision.failure_code = ''
         revision.save(update_fields=['status', 'applied_at', 'applied_sha256', 'failure_code'])
     else:
-        revision.status = SoftwarePublisherPolicyRevision.STATUS_FAILED
-        revision.failure_code = str(job.error_code or 'publisher_policy_sync_failed')[:80]
-        revision.save(update_fields=['status', 'failure_code'])
+        _policy_revision_status_for_job(job)
+
+
+@transaction.atomic
+def reconcile_policy_sync_heartbeat(endpoint_id, snapshot_id):
+    """Treat a fresh, authenticated agent heartbeat as proof when the job ACK was lost."""
+    endpoint = AgentMachine.objects.filter(pk=endpoint_id).first()
+    snapshot = InventorySnapshot.objects.filter(
+        pk=snapshot_id, machine_id=endpoint_id, raw_payload__snapshot_source='heartbeat',
+    ).first()
+    if not endpoint or not snapshot or snapshot.received_at < timezone.now() - timedelta(minutes=15):
+        return False
+    raw = snapshot.raw_payload if isinstance(snapshot.raw_payload, dict) else {}
+    agent = raw.get('agent') if isinstance(raw.get('agent'), dict) else {}
+    report = agent.get('software_publisher_policy') if isinstance(agent, dict) else None
+    report = report if isinstance(report, dict) else {}
+    capabilities = agent.get('capabilities') if isinstance(agent, dict) else None
+    if (not endpoint.is_active or endpoint.has_terminal_lifecycle
+            or raw.get('machine_id') != endpoint.machine_id
+            or raw.get('agent_version') != endpoint.agent_version
+            or not isinstance(capabilities, list) or SYNC_CAPABILITY not in capabilities
+            or report.get('state') != 'current'
+            or report.get('endpoint_uuid') != str(endpoint.pk)
+            or type(report.get('sequence')) is not int
+            or not re.fullmatch(r'[0-9a-f]{64}', str(report.get('policy_sha256', '')))):
+        return False
+    from django.utils.dateparse import parse_datetime
+    expiry = parse_datetime(report.get('expires_at', ''))
+    if not expiry or expiry <= timezone.now():
+        return False
+    revision = SoftwarePublisherPolicyRevision.objects.filter(
+        endpoint_uuid_snapshot=endpoint.pk, machine_id_snapshot=endpoint.machine_id,
+        sequence=report['sequence'], policy_sha256=report['policy_sha256'], expires_at=expiry,
+    ).first()
+    if not revision:
+        return False
+    job = AgentJob.objects.select_for_update().filter(pk=revision.job_id).first() if revision.job_id else None
+    revision = SoftwarePublisherPolicyRevision.objects.select_for_update().get(pk=revision.pk)
+    if revision.status == SoftwarePublisherPolicyRevision.STATUS_APPLIED \
+            and revision.applied_sha256 == revision.policy_sha256:
+        return True
+    now = timezone.now()
+    revision.status = SoftwarePublisherPolicyRevision.STATUS_APPLIED
+    revision.applied_at = now
+    revision.applied_sha256 = revision.policy_sha256
+    revision.failure_code = ''
+    revision.save(update_fields=['status', 'applied_at', 'applied_sha256', 'failure_code'])
+    if job and job.status != AgentJob.STATUS_COMPLETED:
+        output = {'status': 'applied', 'endpoint_uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id,
+                  'sequence': revision.sequence, 'policy_sha256': revision.policy_sha256,
+                  'expires_at': revision.expires_at.isoformat(), 'source': 'authenticated_heartbeat'}
+        job.status = AgentJob.STATUS_COMPLETED
+        job.started_at = job.started_at or job.dispatched_at or job.created_at
+        job.finished_at = now
+        job.result_received_at = now
+        job.duration_seconds = max(0.0, (now - job.started_at).total_seconds()) if job.started_at else 0.0
+        job.exit_code = 0
+        job.error_code = ''
+        job.error_message = ''
+        job.result = {'output': output, 'reconciled_from_heartbeat': True}
+        job.save(update_fields=['status', 'started_at', 'finished_at', 'result_received_at',
+                                'duration_seconds', 'exit_code', 'error_code', 'error_message',
+                                'result', 'updated_at'])
+    AuditEvent.objects.create(
+        event_type='software_publisher.sync_confirmed_by_heartbeat',
+        title='Política de publishers confirmada pelo heartbeat',
+        description='O heartbeat autenticado confirmou a revisão aplicada após ausência de ACK.',
+        severity=AuditEvent.SEVERITY_INFO,
+        actor_type=AuditEvent.ACTOR_AGENT, actor_name='NightOwlAgent', endpoint=endpoint,
+        metadata={'revision_id': str(revision.pk), 'job_id': str(job.pk) if job else '',
+                  'sequence': revision.sequence, 'policy_sha256': revision.policy_sha256,
+                  'machine_id': endpoint.machine_id},
+    )
+    return True
