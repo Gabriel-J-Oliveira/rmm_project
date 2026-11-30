@@ -72,6 +72,23 @@ class PublisherPolicyContractTests(TestCase):
     def test_new_agents_and_missing_roots_remain_fail_closed_by_default(self):
         self.assertFalse(settings.NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED)
         self.assertEqual(endpoint_policy_sync_status(self.machine)['state'], 'offline')
+        self.assertFalse(endpoint_policy_sync_status(self.machine).get('sync_capability_confirmed', False))
+
+    def test_sync_capability_indicator_requires_recent_identity_and_version_matched_heartbeat(self):
+        now = timezone.now()
+        self.machine.agent_version = '1.2.3'
+        self.machine.save(update_fields=['agent_version'])
+        fresh = InventorySnapshot.objects.create(
+            machine=self.machine, collected_at=now, received_at=now, hostname=self.machine.hostname,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.machine.machine_id,
+                         'agent_version': self.machine.agent_version,
+                         'agent': {'capabilities': ['software_publisher_policy_sync:1'],
+                                   'software_publisher_policy': {'state': 'not_managed'}}})
+        self.assertTrue(endpoint_policy_sync_status(self.machine, now=now, heartbeat=fresh)['sync_capability_confirmed'])
+        self.assertFalse(endpoint_policy_sync_status(
+            self.machine, now=now + timedelta(minutes=16), heartbeat=fresh).get('sync_capability_confirmed', False))
+        fresh.raw_payload['machine_id'] = str(uuid.uuid4())
+        self.assertFalse(endpoint_policy_sync_status(self.machine, now=now, heartbeat=fresh)['sync_capability_confirmed'])
 
     def test_old_agent_legacy_pin_mode_and_revocation_are_distinct(self):
         now = timezone.now()

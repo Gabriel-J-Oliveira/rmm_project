@@ -171,12 +171,15 @@ def verify_policy_signature(envelope, public_key_pem):
 
 def endpoint_policy_sync_status(endpoint, now=None, *, heartbeat=None, latest=None):
     now = now or timezone.now()
+    heartbeat_cutoff = now - timedelta(minutes=15)
     if heartbeat is None:
         heartbeat = InventorySnapshot.objects.filter(
             machine=endpoint, raw_payload__snapshot_source='heartbeat',
-            received_at__gte=now - timedelta(minutes=15),
+            received_at__gte=heartbeat_cutoff,
             raw_payload__machine_id=endpoint.machine_id,
         ).order_by('-received_at').first()
+    elif heartbeat.received_at < heartbeat_cutoff:
+        heartbeat = None
     agent = (heartbeat.raw_payload.get('agent') if heartbeat and isinstance(heartbeat.raw_payload, dict) else {})
     agent = agent if isinstance(agent, dict) else {}
     report = agent.get('software_publisher_policy')
@@ -193,7 +196,12 @@ def endpoint_policy_sync_status(endpoint, now=None, *, heartbeat=None, latest=No
     if heartbeat_payload.get('machine_id') != endpoint.machine_id:
         return {'state': 'invalid', 'sequence': report.get('sequence'),
                 'policy_sha256': report.get('policy_sha256'), 'expires_at': report.get('expires_at'),
-                'last_heartbeat_at': heartbeat.received_at.isoformat()}
+                'last_heartbeat_at': heartbeat.received_at.isoformat(), 'sync_capability_confirmed': False}
+    sync_capability_confirmed = bool(
+        endpoint.is_active and not endpoint.has_terminal_lifecycle
+        and heartbeat_payload.get('agent_version') == endpoint.agent_version
+        and isinstance(agent.get('capabilities'), list) and SYNC_CAPABILITY in agent['capabilities']
+    )
     expiry = None
     if (not report.get('endpoint_uuid') and not report.get('sequence') and not report.get('policy_sha256')
             and report.get('state') in (None, 'not_managed')):
@@ -225,7 +233,8 @@ def endpoint_policy_sync_status(endpoint, now=None, *, heartbeat=None, latest=No
     elif state == 'current':
         state = 'invalid'
     return {'state': state, 'sequence': report.get('sequence'), 'policy_sha256': report.get('policy_sha256'),
-            'expires_at': report.get('expires_at'), 'last_heartbeat_at': heartbeat.received_at.isoformat()}
+            'expires_at': report.get('expires_at'), 'last_heartbeat_at': heartbeat.received_at.isoformat(),
+            'sync_capability_confirmed': sync_capability_confirmed}
 
 
 def publisher_authorized_for_operation(endpoint, fingerprint_sha256, package_type, operation):
