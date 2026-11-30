@@ -25,21 +25,30 @@ def dispatch_rollout_campaign(campaign, *, now):
         if wave is None:
             raise PolicyContractError('wave_not_running', status=409)
         list(AgentRolloutTarget.objects.select_for_update().filter(campaign=campaign, wave=wave).order_by('pk'))
-        # Lock all approved endpoints, not just candidates, to freeze occupancy too.
-        lock_lifecycle_endpoints(campaign.targets.filter(eligibility_at_selection=True).values('endpoint_id'))
         AgentRelease.objects.select_for_update().get(pk=campaign.release_id)
-        if campaign.release_snapshot.get('stable_coverage_origin_id'):
+        stable_profile = bool(campaign.release_snapshot.get('stable_desktop_profile'))
+        if stable_profile:
             from .stable_coverage import latest_stable_release_id
             if latest_stable_release_id() != campaign.release_id:
-                raise PolicyContractError('stable_catch_up_release_no_longer_applicable', status=409)
+                raise PolicyContractError('stable_release_superseded', status=409)
         list(AgentReleaseSigningKey.objects.select_for_update().filter(key_id=campaign.release.signature_key_id))
+        if stable_profile:
+            locked_attempts = list(AgentRolloutAttempt.objects.select_for_update(of=('self',)).filter(
+                target__campaign=campaign, target__wave=wave).order_by('target_id', 'ordinal'))
+            # Serialize final-result/receipt reconciliation against the exact
+            # jobs authorizing a retry. Result ingestion locks AgentJob before
+            # AgentMachine, so acquire those jobs before endpoint locks too.
+            retry_job_ids = {attempt.job_id for attempt in locked_attempts if attempt.job_id}
+            list(AgentJob.objects.select_for_update().filter(pk__in=retry_job_ids).order_by('pk'))
+        # Lock all approved endpoints after retry jobs, matching result ingestion's
+        # Job -> Endpoint order while still freezing occupancy before planning.
+        lock_lifecycle_endpoints(campaign.targets.filter(eligibility_at_selection=True).values('endpoint_id'))
         plan = build_rollout_dispatch_plan(campaign, now=now, wave_id=wave.pk)
         selected = plan['selected_for_dispatch']
         targets = {str(t.pk): t for t in campaign.targets.filter(pk__in=selected).select_related('endpoint')}
         release = AgentRelease.objects.get(pk=campaign.release_id)
         jobs, changed = [], []
         previous_attempts = {}
-        stable_profile = bool(campaign.release_snapshot.get('stable_desktop_profile'))
         if stable_profile:
             for attempt in AgentRolloutAttempt.objects.filter(target_id__in=selected).order_by('ordinal'):
                 previous_attempts[attempt.target_id] = attempt

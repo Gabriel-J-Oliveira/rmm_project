@@ -12,10 +12,12 @@ from django.db.models import Count
 from django.db.models.functions import Lower
 from django.utils import timezone
 
-from .models import AgentJob, AgentMachine, AgentReleaseSigningKey, AgentRolloutAttempt, AgentRolloutCampaign, AgentRolloutTarget
+from .models import (AgentJob, AgentJobResultReceipt, AgentMachine, AgentReleaseSigningKey,
+                     AgentRolloutAttempt, AgentRolloutCampaign, AgentRolloutTarget)
 from .services import _is_now_inside_window, _release_domain_allowed, update_agent_requires_bootstrap
 from .versioning import compare_versions
 from .stable_rollout import classification_reason, enabled as stable_enabled
+from .stable_retry import retry_evidence_valid
 
 
 MATERIAL_RELEASE_FIELDS = ('version', 'channel', 'source_channel', 'sha256', 'size', 'manifest_sha256',
@@ -91,14 +93,28 @@ def build_rollout_planning_context(campaign, *, wave_id=None):
                       and all(w.state == 'completed' for w in waves if w.sequence < wave.sequence)
                       and (not campaign.current_wave_id or campaign.current_wave_id == wave.pk)
                       and (wave.state != 'running' or campaign.current_wave_id == wave.pk))
-    targets = list(AgentRolloutTarget.objects.filter(campaign=campaign, wave=wave).select_related('endpoint')
+    targets = list(AgentRolloutTarget.objects.filter(campaign=campaign, wave=wave).select_related('endpoint', 'campaign__release', 'wave')
                    .defer('endpoint__agent_token_hash').prefetch_related('endpoint__rollout_groups')) if wave else []
     attempts = {}
+    retry_evidence = {}
     if campaign.release_snapshot.get('stable_desktop_profile'):
-        for attempt in AgentRolloutAttempt.objects.filter(
+        attempt_rows = list(AgentRolloutAttempt.objects.filter(
             target_id__in=[target.pk for target in targets]
-        ).select_related('job').order_by('ordinal'):
+        ).select_related('job').order_by('ordinal'))
+        receipts_by_job = defaultdict(list)
+        for receipt in AgentJobResultReceipt.objects.filter(
+            job_id__in=[row.job_id for row in attempt_rows if row.job_id]
+        ).order_by('received_at'):
+            receipts_by_job[receipt.job_id].append(receipt)
+        target_by_id = {target.pk: target for target in targets}
+        for attempt in attempt_rows:
             attempts[attempt.target_id] = attempt
+            if attempt.job_id:
+                receipt_rows = receipts_by_job.get(attempt.job_id, [])
+                receipt = next((row for row in receipt_rows if row.result_id == attempt.job.result_id), None)
+                retry_evidence[attempt.target_id] = retry_evidence_valid(
+                    target_by_id[attempt.target_id], attempt.job, receipt,
+                    receipt_conflicts=sum(row.conflict_count for row in receipt_rows))
     jobs = list(AgentJob.objects.filter(endpoint_id__in=campaign.targets.filter(eligibility_at_selection=True).values('endpoint_id'),
                    job_type__in=LIFECYCLE_JOB_TYPES, status__in=['queued', 'sent', 'running'])
                    .only('id', 'endpoint_id', 'created_at', 'expires_at'))
@@ -112,7 +128,8 @@ def build_rollout_planning_context(campaign, *, wave_id=None):
     allowed = list(release.allowed_groups.values_list('pk', flat=True))
     return {'campaign': campaign, 'wave': wave, 'wave_valid': wave_valid, 'targets': targets,
             'jobs': by_endpoint, 'occupied_endpoints': len(by_endpoint), 'duplicates': duplicates,
-            'key': key, 'allowed_groups': allowed, 'attempts': attempts}
+            'key': key, 'allowed_groups': allowed, 'attempts': attempts,
+            'retry_evidence': retry_evidence}
 
 
 def evaluate_rollout_target_dispatch_safety(campaign, target, *, now, context=None):
@@ -141,11 +158,17 @@ def evaluate_rollout_target_dispatch_safety(campaign, target, *, now, context=No
         return blocked('campaign_not_running')
     if target.campaign_id != campaign.pk or not wave or target.wave_id != wave.pk or not context['wave_valid']:
         return blocked('wave_not_dispatchable')
-    if target.state in {'succeeded', 'failed', 'rolled_back', 'cancelled'}:
+    if campaign.release_snapshot.get('stable_desktop_profile'):
+        from .stable_coverage import latest_stable_release_id
+        if latest_stable_release_id() != release.pk:
+            return blocked('stable_release_superseded')
+    if target.state in {'succeeded', 'already_current', 'failed', 'rolled_back', 'cancelled'}:
         return blocked('target_runtime_terminal')
     retry_ready = bool(latest_attempt and latest_attempt.outcome == 'retry_ready'
-                       and latest_attempt.retry_after and latest_attempt.retry_after <= now
-                       and latest_attempt.ordinal < 4)
+                       and latest_attempt.ordinal < 4
+                       and context.get('retry_evidence', {}).get(target.pk, False))
+    if latest_attempt and latest_attempt.outcome == 'retry_ready' and not retry_ready:
+        return blocked('retry_evidence_invalid')
     if (target.agent_job_id and not retry_ready) or (target.state in {'queued', 'running'} and not retry_ready):
         return blocked('target_already_dispatched')
     if (target.state != 'eligible' and not retry_ready) or not target.eligibility_at_selection:

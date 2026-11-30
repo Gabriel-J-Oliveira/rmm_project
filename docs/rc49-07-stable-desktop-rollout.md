@@ -37,9 +37,15 @@ herdam esse mesmo recorte.
 
 Execução Stable registra cada AgentJob como uma tentativa imutável no ledger
 `AgentRolloutAttempt`; o vínculo histórico `AgentRolloutTarget.agent_job` não é
-reescrito. A evidência retryável atual é o erro explícito do updater
-`UPDATE_DOWNLOAD_FAILED` em resultado final recebido; falhas genéricas de rede
-não provam que a execução não começou e não são reenviadas automaticamente.
+reescrito. A evidência de retry é um recibo final vinculado ao AgentJob, alvo,
+endpoint e contrato de rollout exatos, sem recibos conflitantes. Somente o erro
+pré-execução explícito `UPDATE_DOWNLOAD_FAILED` autoriza retry de download;
+resultados de espaço insuficiente entram em `awaiting_condition` e exigem
+inventário recente que comprove espaço livre no volume de sistema usado pelo
+updater. Falhas genéricas de rede não provam que a execução não começou e não
+são reenviadas automaticamente. Erros de assinatura/identidade, binding
+inválido, conflitos tardios de recibo e rollback prevalecem sobre retry
+previamente agendado.
 O limite é uma tentativa inicial e três adicionais, com delays configuráveis em
 `NIGHTOWL_STABLE_ROLLOUT_RETRY_DELAYS_SECONDS` (padrão 900, 3600 e 14400
 segundos). Timeout, ACK perdido, binding/identidade inválida, conflito de
@@ -50,17 +56,27 @@ auto-pause.
 
 Enquanto aguarda backoff ou recuperação comprovada de espaço, o target permanece
 não terminal, a wave não pode concluir, e métricas expõem separadamente o histórico
-das tentativas e a falha terminal. O runner só reabilita retry de campanha Stable
-que continua `running`; pausas manuais/segurança e abortos bloqueiam o despacho.
-Cada retry cria outro job/ledger attempt sob os locks do runner/campanha/target;
-revalidação normal de release, endpoint, política e lote continua obrigatória.
+das tentativas e a falha terminal. `retry_ready` só é despachável enquanto o
+recibo de suporte continuar válido; depois do backoff ou recuperação da condição,
+não depende de `retry_after`. O runner só reabilita retry de campanha Stable que
+continua `running`; pausas manuais/segurança e abortos bloqueiam o despacho.
+Campanhas originais e complementares revalidam que a release ainda é a Stable
+aplicável. Cada retry cria outro job/ledger attempt sob os locks do
+runner/campanha/target; revalidação normal de release, endpoint, política e lote
+continua obrigatória.
+
+Se um target anteriormente selecionado alcançar a versão esperada por outro
+caminho, a reconciliação registra `already_current` somente quando heartbeat
+recente, identidade online, lifecycle instalado, versão correspondente e saúde
+operacional confirmada concordarem. Isso satisfaz a cobertura, mas não atribui a
+instalação à campanha nem altera o AgentJob histórico.
 
 Se uma release Stable for publicada sem desktops elegíveis, `start_on_publication`
 cria uma campanha-âncora vazia, completed e aprovada/auditada pelo publicador com
 permissão de campanhas. Não há wave nem despacho; endpoints elegíveis posteriores
 entram por rodadas complementares sob essa autorização. Abortos nunca são
 recriados; campanhas não concluídas bloqueiam rodadas complementares.
-**Escopo desta entrega:** campanhas com conjunto fixo de alvos. A cobertura contínua dos desktops cadastrados ou tornados elegíveis após a publicação é um incremento complementar. O retorno de um alvo offline já incluído na campanha não depende desse incremento.
+**Escopo histórico da PR #75 (07A):** campanhas com conjunto fixo de alvos. A cobertura contínua foi implementada em 07B-2 por rodadas complementares; o texto acima sobre campanha-âncora e seleção posterior descreve o código integrado mais recente.
 
 ## Atualização de desenvolvimento 07B — 27/11/2026
 
@@ -68,7 +84,7 @@ A seção inicial acima documenta a **PR #75 (07A)** com alvos fixos. Não inter
 
 - **07B-1 integrada, PR #79:** `AgentRolloutCoverageRound` e migration `agents.0059_stable_coverage_round` preservam o cohort/snapshot original, sem reabrir campanhas concluídas ou abortadas.
 - **07B-2 integrada, PR #83:** merge `97a5f61518edf9d686f21dc84a23488f7dcb4770`, migration 0063.
-- **07B-3 em desenvolvimento:** ledger imutável de jobs/tentativas, retry conservador 15m/1h/4h, limite de três retries; ambiguidades não são reenviadas e a governança continua aplicada. Requer CI final antes de revisão.
+- **07B-3 em revisão final, PR #87:** ledger imutável de jobs/tentativas, retry conservador 15m/1h/4h, limite de três retries; recibos exatos sem conflito, hard stops prevalecem sobre retries agendados, recuperação de espaço revalidada no volume de sistema e `already_current` exige saúde confirmada. A conclusão depende do CI atualizado.
 - **07B-4 futura:** interface/observabilidade agregada das rodadas, tentativas e exclusões.
 - Stable continua opt-in com `NIGHTOWL_STABLE_DESKTOP_ROLLOUT_ENABLED=False` por padrão, restrito a desktops físicos Windows elegíveis no `stable-desktops`. 100% significa cobertura ao longo do tempo dos **elegíveis**, não instalação simultânea nem inclusão de VMs/servidores. Despacho, publicação em massa e mudanças em endpoints ainda não autorizados por este documento.
 

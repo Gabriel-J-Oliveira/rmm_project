@@ -142,7 +142,7 @@ class AgentRolloutWave(models.Model):
 
 
 class AgentRolloutTarget(models.Model):
-    STATES = ('excluded', 'eligible', 'queued', 'running', 'succeeded', 'failed', 'rolled_back', 'cancelled')
+    STATES = ('excluded', 'eligible', 'queued', 'running', 'succeeded', 'already_current', 'failed', 'rolled_back', 'cancelled')
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     campaign = models.ForeignKey(AgentRolloutCampaign, on_delete=models.PROTECT, related_name='targets')
     wave = models.ForeignKey(AgentRolloutWave, null=True, on_delete=models.PROTECT, related_name='targets')
@@ -178,6 +178,9 @@ class AgentRolloutTarget(models.Model):
                 | (models.Q(eligibility_at_selection=True, wave__isnull=False, agent_job__isnull=False, started_at__isnull=False)
                    & (models.Q(state__in=['queued', 'running'], completed_at__isnull=True)
                       | models.Q(state__in=['succeeded', 'failed', 'rolled_back', 'cancelled'], completed_at__isnull=False)))
+                | (models.Q(state='already_current', eligibility_at_selection=True, wave__isnull=False, completed_at__isnull=False)
+                   & (models.Q(agent_job__isnull=True, started_at__isnull=True)
+                      | models.Q(agent_job__isnull=False, started_at__isnull=False)))
             ), name='rollout_target_runtime'),
         ]
 

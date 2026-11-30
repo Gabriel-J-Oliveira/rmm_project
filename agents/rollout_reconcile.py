@@ -20,10 +20,10 @@ from .models import (
     AuditEvent,
 )
 from .versioning import compare_versions
-from .stable_retry import classify_retry_evidence, retry_delay
+from .stable_retry import classify_retry_evidence, job_binding_valid, retry_delay, retry_evidence_valid
 
 
-TERMINAL_TARGET_STATES = {'succeeded', 'failed', 'rolled_back', 'cancelled'}
+TERMINAL_TARGET_STATES = {'succeeded', 'already_current', 'failed', 'rolled_back', 'cancelled'}
 FAILED_JOB_STATUSES = {
     AgentJob.STATUS_FAILED,
     AgentJob.STATUS_UNSUPPORTED,
@@ -53,27 +53,30 @@ def _health_confirmed(job, operational_status):
 
 
 def _binding_valid(target, job):
-    if not job:
+    return job_binding_valid(target, job)
+
+
+def _external_current_confirmed(target, operational_status, *, now, active_job_exists):
+    endpoint = target.endpoint
+    status = operational_status
+    expected = target.campaign.release.version
+    if (not target.campaign.release_snapshot.get('stable_desktop_profile') or active_job_exists
+            or not status or status.health_indicator not in {'healthy', 'attention'}
+            or not status.installed_version or compare_versions(status.installed_version, expected) != 0
+            or not status.last_heartbeat_at or status.last_heartbeat_at > now
+            or (now - status.last_heartbeat_at).total_seconds() > target.campaign.freshness_seconds
+            or not endpoint.last_seen_at or endpoint.last_seen_at > now
+            or (now - endpoint.last_seen_at).total_seconds() > target.campaign.freshness_seconds
+            or endpoint.status != endpoint.STATUS_ONLINE or not endpoint.is_active
+            or endpoint.agent_lifecycle_status != 'installed'
+            or compare_versions(endpoint.agent_version, expected) != 0
+            or endpoint.machine_id != target.endpoint_machine_id_snapshot):
         return False
-    metadata = _dict(_dict(job.payload).get('rollout_metadata'))
-    expected = {
-        'campaign_id': str(target.campaign_id),
-        'wave_id': str(target.wave_id),
-        'target_id': str(target.pk),
-        'cohort_hash': target.campaign.cohort_hash,
-    }
-    return (
-        job.job_type == AgentJob.TYPE_UPDATE_AGENT
-        and job.endpoint_id == target.endpoint_id
-        and job.agent_release_id == target.campaign.release_id
-        and job.correlation_id == str(target.pk)
-        and all(str(metadata.get(key, '')) == value for key, value in expected.items())
-        and metadata.get('cohort_schema') == target.campaign.cohort_schema
-        and metadata.get('wave_sequence') == target.wave.sequence
-    )
+    return True
 
 
-def evaluate_rollout_target(target, *, receipt=None, operational_status=None, attempt=None, now=None):
+def evaluate_rollout_target(target, *, receipt=None, receipt_conflicts=0, operational_status=None,
+                            active_job_exists=False, attempt=None, now=None):
     """Purely classify already-loaded evidence for one frozen rollout target."""
     now = now or timezone.now()
     job = attempt.job if attempt and attempt.job_id else target.agent_job
@@ -90,15 +93,24 @@ def evaluate_rollout_target(target, *, receipt=None, operational_status=None, at
         receipt and job and job.result_id and receipt.result_id == job.result_id
         and receipt.job_id == job.pk and receipt.endpoint_id == target.endpoint_id
     )
-    receipt_conflict = bool(receipt_present and receipt.conflict_count)
+    receipt_conflict_count = max(int(receipt_conflicts or 0), receipt.conflict_count if receipt_present else 0)
+    receipt_conflict = receipt_conflict_count > 0
     binding_valid = _binding_valid(target, job)
     terminal = False
     desired_state = target.state
     classification = 'not_dispatched'
     reason = 'target_has_no_job'
 
+    hard_stop = False
     if not binding_valid and target.agent_job_id:
         classification, reason = 'binding_invalid', 'rollout_job_binding_invalid'
+        desired_state, hard_stop = 'running', True
+    elif job and job.status in {AgentJob.STATUS_ROLLED_BACK, AgentJob.STATUS_ROLLBACK_FAILED}:
+        desired_state = 'rolled_back' if job.status == AgentJob.STATUS_ROLLED_BACK else 'failed'
+        classification = 'rolled_back' if job.status == AgentJob.STATUS_ROLLED_BACK else 'rollback_failed'
+        reason, terminal, hard_stop = f'job_{job.status}', True, True
+    elif receipt_conflict:
+        desired_state, classification, reason, hard_stop = 'running', 'receipt_conflict', 'result_receipt_conflict', True
     elif job:
         if job.status in {AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT}:
             desired_state = 'queued'
@@ -119,8 +131,6 @@ def evaluate_rollout_target(target, *, receipt=None, operational_status=None, at
             endpoint_version_matches = bool(target_version and target.endpoint.agent_version and compare_versions(target.endpoint.agent_version, target_version) == 0)
             if job.exit_code not in (None, 0):
                 desired_state, classification, reason, terminal = 'failed', 'failed', 'completed_with_nonzero_exit', True
-            elif receipt_conflict:
-                desired_state, classification, reason = 'running', 'receipt_conflict', 'result_receipt_conflict'
             elif not job.result_received_at or not job.result_id or not receipt_present:
                 desired_state, classification, reason = 'running', 'waiting_result_receipt', 'completed_without_final_receipt'
             elif job.exit_code is None:
@@ -134,16 +144,29 @@ def evaluate_rollout_target(target, *, receipt=None, operational_status=None, at
         else:
             desired_state, classification, reason = 'running', 'running', f'job_{job.status}'
 
-    inconclusive_unresolved = bool(
-        attempt and attempt.outcome == 'inconclusive' and job
-        and (job.status in {AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_EXPIRED, AgentJob.STATUS_INTERRUPTED}
-             or not job.result_received_at)
-    )
+    retry_is_valid = retry_evidence_valid(
+        target, job, receipt, receipt_conflicts=receipt_conflicts) if receipt else False
+    if (target.campaign.release_snapshot.get('stable_desktop_profile')
+            and job and job.status in FAILED_JOB_STATUSES and classification not in {
+        'receipt_conflict', 'binding_invalid', 'rollback_failed', 'rolled_back',
+    }):
+        failure_class, failure_reason = classify_retry_evidence(
+            job, valid_retry_receipt=retry_is_valid,
+            receipt_conflict=receipt_conflict, binding_valid=binding_valid)
+        if failure_class == 'permanent_failure':
+            classification, reason = 'permanent_failure', failure_reason
+            desired_state, terminal, hard_stop = 'failed', True, True
+        elif failure_class == 'inconclusive':
+            # A previously scheduled retry is not authorization to dispatch
+            # after its receipt/result evidence becomes incomplete or stale.
+            classification, reason = 'retry_evidence_invalid', failure_reason
+            desired_state, terminal, hard_stop = 'running', False, True
+
     keep_target_open = bool(attempt and (
         attempt.outcome in {'retry_scheduled', 'retry_ready', 'awaiting_condition'}
-        or inconclusive_unresolved
+        or attempt.outcome == 'inconclusive'
     ))
-    if keep_target_open and target.state not in TERMINAL_TARGET_STATES:
+    if keep_target_open and not hard_stop and classification != 'already_current' and target.state not in TERMINAL_TARGET_STATES:
         classification = {
             'retry_scheduled': 'retry_waiting',
             'retry_ready': 'retry_ready',
@@ -151,6 +174,11 @@ def evaluate_rollout_target(target, *, receipt=None, operational_status=None, at
             'inconclusive': 'awaiting_reconciliation',
         }.get(attempt.outcome, 'awaiting_reconciliation')
         desired_state, reason, terminal = 'running', attempt.reason_code or 'recoverable_failure_backoff', False
+
+    if (not hard_stop and classification != 'succeeded' and target.state not in TERMINAL_TARGET_STATES
+            and _external_current_confirmed(target, operational_status, now=now,
+                                            active_job_exists=active_job_exists)):
+        classification, reason, desired_state, terminal = 'already_current', 'healthy_version_installed_externally', 'already_current', True
 
     evidence_conflict = target.state in TERMINAL_TARGET_STATES and desired_state != target.state
     if target.state in TERMINAL_TARGET_STATES:
@@ -169,11 +197,13 @@ def evaluate_rollout_target(target, *, receipt=None, operational_status=None, at
         'job_stage': job_stage(job) if job else None, 'classification': classification,
         'terminal': terminal, 'desired_state': desired_state,
         'target_version': target_version, 'installed_version': installed_version,
-        'receipt_present': receipt_present, 'receipt_conflict_count': receipt.conflict_count if receipt_present else 0,
+        'receipt_present': receipt_present, 'receipt_conflict_count': receipt_conflict_count,
         'health_confirmed': health_confirmed, 'health_source': health_source,
         'endpoint_online': endpoint_online, 'offline_post_update': offline_post_update,
         'is_stale': stale['is_stale'], 'stale_reason': stale['stale_reason'],
-        'reason_code': reason, 'binding_valid': binding_valid, 'evidence_conflict': evidence_conflict,
+        'reason_code': reason, 'binding_valid': binding_valid, 'hard_stop': hard_stop,
+        'retry_evidence_valid': retry_is_valid,
+        'evidence_conflict': evidence_conflict,
     }
 
 
@@ -198,12 +228,22 @@ def _load_campaign_evaluations(campaign, *, now=None, lock=False, include_attemp
     for receipt in AgentJobResultReceipt.objects.filter(job_id__in=job_ids).order_by('received_at'):
         receipts[receipt.job_id].append(receipt)
     statuses = {status.endpoint_id: status for status in AgentOperationalStatus.objects.filter(endpoint_id__in=endpoint_ids)}
+    active_job_endpoints = set()
+    if campaign.release_snapshot.get('stable_desktop_profile'):
+        active_job_endpoints = set(AgentJob.objects.filter(
+            endpoint_id__in=endpoint_ids, job_type__in=('update_agent', 'repair_agent', 'uninstall_agent'),
+            status__in=(AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING),
+        ).values_list('endpoint_id', flat=True))
     evaluations = []
     for target in targets:
         attempt = attempts.get(target.pk)
         job = attempt.job if attempt and attempt.job_id else target.agent_job
-        receipt = next((item for item in receipts.get(job.pk, ()) if item.result_id == job.result_id), None) if job else None
+        job_receipts = receipts.get(job.pk, ()) if job else ()
+        receipt = next((item for item in job_receipts if item.result_id == job.result_id), None) if job else None
+        conflicts = sum(item.conflict_count for item in job_receipts)
         evaluations.append((target, evaluate_rollout_target(target, receipt=receipt, operational_status=statuses.get(target.endpoint_id),
+                                                              receipt_conflicts=conflicts,
+                                                              active_job_exists=target.endpoint_id in active_job_endpoints,
                                                               attempt=attempt, now=now)))
     return (evaluations, attempt_rows) if include_attempts else evaluations
 
@@ -223,6 +263,8 @@ def _metrics(items, *, excluded=0):
     result = {
         'total': total, 'excluded': excluded, 'eligible_initial': eligible, 'dispatched': dispatched,
         'queued': counts['queued'], 'running': counts['running'], 'succeeded': counts['succeeded'],
+        'already_current': counts['already_current'],
+        'coverage_satisfied': counts['succeeded'] + counts['already_current'],
         'failed': failed, 'rolled_back': counts['rolled_back'], 'cancelled': counts['cancelled'],
         'terminal': terminal, 'in_flight': counts['queued'] + counts['running'],
         'waiting_health': classes['waiting_health'], 'stalled': sum(item['is_stale'] for item in items),
@@ -234,7 +276,7 @@ def _metrics(items, *, excluded=0):
         'success_rate': _rate(result['succeeded'], dispatched),
         # rollback_failed already contributes to the failed Target state.
         'failure_rate': _rate(failed + result['rolled_back'], dispatched),
-        'completion_rate': _rate(terminal, dispatched),
+        'completion_rate': _rate(terminal, eligible),
     })
     return result
 
@@ -260,6 +302,7 @@ def summarize_rollout_campaign(campaign, *, now=None):
         'attempts_exhausted': attempt_counts['exhausted'],
         'attempts_retry_ready': attempt_counts['retry_ready'],
         'attempts_retry_consumed': attempt_counts['retry_consumed'],
+        'attempts_already_current': attempt_counts['already_current'],
     })
     return {
         'campaign_id': str(campaign.pk), 'metrics': metrics,
@@ -281,61 +324,124 @@ def reconcile_rollout_campaign(campaign, *, now=None):
                 attempt = AgentRolloutAttempt.objects.select_for_update(of=('self',)).filter(
                     target=target,
                 ).order_by('-ordinal').first()
-            inconclusive_still_unresolved = bool(
-                attempt and attempt.outcome == 'inconclusive' and attempt.job
-                and (attempt.job.status in {AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_EXPIRED, AgentJob.STATUS_INTERRUPTED}
-                     or not attempt.job.result_received_at)
-            )
-            can_reconcile_attempt = bool(
-                attempt and (attempt.outcome == 'dispatched'
-                             or attempt.outcome == 'inconclusive' and not inconclusive_still_unresolved)
-            )
-            if can_reconcile_attempt and evaluation['terminal']:
-                if evaluation['desired_state'] == 'succeeded':
+            open_attempt_outcomes = {'dispatched', 'inconclusive', 'retry_scheduled', 'retry_ready', 'awaiting_condition'}
+            attempt_changed = False
+            if attempt and attempt.outcome in open_attempt_outcomes:
+                previous = (attempt.outcome, attempt.failure_class, attempt.reason_code, attempt.retry_after)
+                if evaluation['hard_stop']:
+                    if evaluation['classification'] == 'binding_invalid':
+                        attempt.outcome, attempt.failure_class, attempt.reason_code = (
+                            'permanent_failure', 'integrity_conflict', 'rollout_job_binding_invalid')
+                    elif evaluation['classification'] == 'receipt_conflict':
+                        attempt.outcome, attempt.failure_class, attempt.reason_code = (
+                            'inconclusive', 'integrity_conflict', 'result_receipt_conflict')
+                    elif evaluation['classification'] == 'rolled_back':
+                        attempt.outcome, attempt.failure_class, attempt.reason_code = (
+                            'rolled_back', 'operator_intervention_required', 'rollback_detected')
+                    elif evaluation['classification'] == 'rollback_failed':
+                        attempt.outcome, attempt.failure_class, attempt.reason_code = (
+                            'permanent_failure', 'operator_intervention_required', 'rollback_failed')
+                    elif evaluation['classification'] == 'permanent_failure':
+                        attempt.outcome, attempt.failure_class, attempt.reason_code = (
+                            'permanent_failure', 'permanent_failure', evaluation['reason_code'])
+                    elif evaluation['classification'] == 'retry_evidence_invalid':
+                        attempt.outcome, attempt.failure_class, attempt.reason_code = (
+                            'inconclusive', 'evidence_changed', evaluation['reason_code'])
+                    attempt.retry_after = None
+                elif evaluation['classification'] == 'already_current':
+                    attempt.outcome, attempt.failure_class, attempt.reason_code = (
+                        'already_current', 'satisfied_externally', 'healthy_version_installed_externally')
+                    attempt.retry_after = None
+                    evaluation['attempt_resolution'] = 'external_install_not_attributed_to_campaign'
+                elif evaluation['desired_state'] == 'succeeded':
                     attempt.outcome, attempt.failure_class, attempt.reason_code = 'succeeded', '', 'healthy_install_confirmed'
+                    attempt.retry_after = None
                 elif evaluation['desired_state'] == 'rolled_back':
-                    attempt.outcome, attempt.failure_class, attempt.reason_code = 'rolled_back', 'operator_intervention_required', 'rollback_detected'
-                elif attempt.job:
-                    failure_class, reason_code = classify_retry_evidence(attempt.job)
+                    attempt.outcome, attempt.failure_class, attempt.reason_code = (
+                        'rolled_back', 'operator_intervention_required', 'rollback_detected')
+                    attempt.retry_after = None
+                elif evaluation['desired_state'] == 'failed' and attempt.job:
+                    failure_class, reason_code = classify_retry_evidence(
+                        attempt.job, valid_retry_receipt=evaluation['retry_evidence_valid'],
+                        receipt_conflict=evaluation['receipt_conflict_count'] > 0,
+                        binding_valid=evaluation['binding_valid'])
                     attempt.failure_class, attempt.reason_code = failure_class, reason_code
-                    if failure_class == 'retryable' and attempt.ordinal < 4:
-                        attempt.outcome = 'retry_scheduled'
-                        attempt.retry_after = now + retry_delay(attempt.ordinal + 1)
-                    elif failure_class == 'retryable':
-                        attempt.outcome = 'exhausted'
+                    if failure_class == 'retryable':
+                        if attempt.ordinal < 4:
+                            if attempt.outcome not in {'retry_scheduled', 'retry_ready'}:
+                                attempt.outcome = 'retry_scheduled'
+                                attempt.retry_after = now + retry_delay(attempt.ordinal + 1)
+                        else:
+                            attempt.outcome, attempt.reason_code = 'exhausted', 'retry_attempts_exhausted'
+                            attempt.retry_after = None
+                    elif failure_class == 'awaiting_condition':
+                        if attempt.ordinal >= 4:
+                            attempt.outcome, attempt.failure_class, attempt.reason_code = (
+                                'exhausted', 'retry_limit', 'retry_attempts_exhausted')
+                            attempt.retry_after = None
+                        else:
+                            attempt.outcome = 'awaiting_condition'
+                            attempt.retry_after = None
+                    elif failure_class in {'inconclusive'}:
+                        attempt.outcome = 'inconclusive'
+                        attempt.retry_after = None
+                        evaluation['desired_state'], evaluation['terminal'] = 'running', False
                     else:
-                        attempt.outcome = failure_class
-                attempt.reconciled_at = now
-                attempt.evidence = {
-                    'job_status': attempt.job.status if attempt.job else '',
-                    'result_received': bool(attempt.job and attempt.job.result_received_at),
-                    'receipt_present': bool(evaluation['receipt_present']),
-                    'receipt_conflicts': evaluation['receipt_conflict_count'],
-                    'version_confirmed': bool(evaluation['desired_state'] == 'succeeded'),
-                    'health_confirmed': bool(evaluation['health_confirmed']),
-                }
-                attempt.save(update_fields=['outcome', 'failure_class', 'reason_code', 'retry_after', 'reconciled_at', 'evidence'])
-                if attempt.outcome in {'retry_scheduled', 'retry_ready', 'awaiting_condition'} or (
-                    attempt.outcome == 'inconclusive' and attempt.job and
-                    (attempt.job.status in {AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_EXPIRED, AgentJob.STATUS_INTERRUPTED}
-                     or not attempt.job.result_received_at)
-                ):
-                    evaluation['desired_state'] = 'running'
-                    evaluation['terminal'] = False
-                    evaluation['classification'] = {
-                        'retry_scheduled': 'retry_waiting',
-                        'retry_ready': 'retry_ready',
-                        'awaiting_condition': 'waiting_condition',
-                        'inconclusive': 'awaiting_reconciliation',
-                    }[attempt.outcome]
-                    evaluation['reason_code'] = attempt.reason_code or 'recoverable_failure_backoff'
-                AuditEvent.objects.create(event_type='rollout.attempt_reconciled', title='Stable rollout attempt reconciled',
-                    actor_type=AuditEvent.ACTOR_SCHEDULER, actor_name='RolloutReconciler',
-                    metadata={'campaign_id': str(campaign.pk), 'target_id': str(target.pk),
-                              'attempt_id': str(attempt.pk), 'ordinal': attempt.ordinal,
-                              'outcome': attempt.outcome, 'failure_class': attempt.failure_class,
-                              'reason_code': attempt.reason_code,
-                              'retry_after': attempt.retry_after.isoformat() if attempt.retry_after else None})
+                        attempt.outcome = 'permanent_failure'
+                        attempt.retry_after = None
+                elif attempt.outcome in {'retry_scheduled', 'retry_ready', 'awaiting_condition'}:
+                    # Never preserve a retry state if its supporting evidence has
+                    # disappeared or no longer classifies as retryable.
+                    if attempt.outcome in {'retry_scheduled', 'retry_ready'}:
+                        valid_still = bool(attempt.job and evaluation['retry_evidence_valid']
+                                           and classify_retry_evidence(attempt.job,
+                                               valid_retry_receipt=True,
+                                               receipt_conflict=False,
+                                               binding_valid=evaluation['binding_valid'])[0] == 'retryable')
+                        if not valid_still:
+                            attempt.outcome, attempt.failure_class, attempt.reason_code = (
+                                'inconclusive', 'evidence_changed', 'retry_evidence_no_longer_valid')
+                            attempt.retry_after = None
+                            evaluation['desired_state'], evaluation['terminal'] = 'running', False
+                    elif evaluation['classification'] != 'waiting_condition':
+                        attempt.outcome, attempt.failure_class, attempt.reason_code = (
+                            'inconclusive', 'condition_changed', 'condition_evidence_changed')
+                        attempt.retry_after = None
+                        evaluation['desired_state'], evaluation['terminal'] = 'running', False
+
+                current = (attempt.outcome, attempt.failure_class, attempt.reason_code, attempt.retry_after)
+                attempt_changed = current != previous
+                if attempt_changed:
+                    attempt.reconciled_at = now
+                    attempt.evidence = {
+                        'job_status': attempt.job.status if attempt.job else '',
+                        'job_error_code': attempt.job.error_code if attempt.job else '',
+                        'result_received': bool(attempt.job and attempt.job.result_received_at),
+                        'receipt_present': bool(evaluation['receipt_present']),
+                        'receipt_conflicts': evaluation['receipt_conflict_count'],
+                        'retry_evidence_valid': evaluation['retry_evidence_valid'],
+                        'binding_valid': evaluation['binding_valid'],
+                        'version_confirmed': bool(evaluation['desired_state'] in {'succeeded', 'already_current'}),
+                        'health_confirmed': bool(evaluation['health_confirmed']),
+                        'installation_attributed_to_campaign': evaluation['desired_state'] == 'succeeded',
+                    }
+                    attempt.save(update_fields=['outcome', 'failure_class', 'reason_code', 'retry_after', 'reconciled_at', 'evidence'])
+                    AuditEvent.objects.create(event_type='rollout.attempt_reconciled', title='Stable rollout attempt reconciled',
+                        actor_type=AuditEvent.ACTOR_SCHEDULER, actor_name='RolloutReconciler',
+                        metadata={'campaign_id': str(campaign.pk), 'target_id': str(target.pk),
+                                  'attempt_id': str(attempt.pk), 'ordinal': attempt.ordinal,
+                                  'outcome': attempt.outcome, 'failure_class': attempt.failure_class,
+                                  'reason_code': attempt.reason_code,
+                                  'retry_after': attempt.retry_after.isoformat() if attempt.retry_after else None,
+                                  'resolution': evaluation.get('attempt_resolution', '')})
+                if attempt.outcome in {'retry_scheduled', 'retry_ready', 'awaiting_condition', 'inconclusive'}:
+                    if evaluation['classification'] not in {'receipt_conflict', 'binding_invalid'}:
+                        evaluation['classification'] = {
+                            'retry_scheduled': 'retry_waiting', 'retry_ready': 'retry_ready',
+                            'awaiting_condition': 'waiting_condition', 'inconclusive': 'awaiting_reconciliation',
+                        }[attempt.outcome]
+                        evaluation['reason_code'] = attempt.reason_code or 'recoverable_failure_backoff'
+                    evaluation['desired_state'], evaluation['terminal'] = 'running', False
             if evaluation['evidence_conflict'] or evaluation['classification'] == 'binding_invalid':
                 issues.append({'target_id': str(target.pk), 'classification': evaluation['classification'], 'job_id': evaluation['job_id']})
             if attempt and (
