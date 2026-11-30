@@ -208,7 +208,11 @@ def endpoint_policy_sync_status(endpoint, now=None, *, heartbeat=None, latest=No
     expiry = None
     fields_empty = (not report.get('endpoint_uuid') and not report.get('sequence')
                     and not report.get('policy_sha256'))
-    if fields_empty and report.get('state') == 'not_managed':
+    # Older agents do not emit this report at all. Treat the absence of an
+    # empty report as "not managed" only; operation_policy_snapshot() still
+    # blocks the legacy path once a central grant/revision exists. An explicit
+    # invalid/unknown report remains fail-closed below.
+    if fields_empty and report.get('state') in {None, 'not_managed'}:
         state = 'not_managed'
     elif report.get('state') == 'expired':
         state = 'expired'

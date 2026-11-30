@@ -137,6 +137,30 @@ class PublisherPolicyContractTests(TestCase):
         with self.assertRaisesRegex(PublisherPolicyError, 'publisher_policy_not_current'):
             operation_policy_snapshot(self.machine, 'msi', 'install')
 
+    def test_older_heartbeat_without_policy_report_keeps_legacy_until_central_scope_is_assigned(self):
+        now = timezone.now()
+        self.machine.agent_version = 'legacy-agent-without-policy-field'
+        self.machine.status = AgentMachine.STATUS_ONLINE
+        self.machine.save(update_fields=['agent_version', 'status'])
+        InventorySnapshot.objects.create(
+            machine=self.machine, collected_at=now, received_at=now, hostname=self.machine.hostname,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.machine.machine_id,
+                         'agent_version': self.machine.agent_version, 'agent': {'capabilities': []}})
+
+        self.assertEqual(endpoint_policy_sync_status(self.machine)['state'], 'not_managed')
+        self.assertEqual(operation_policy_snapshot(self.machine, 'msi', 'install'), {'mode': 'legacy'})
+
+        SoftwarePublisherGrant.objects.create(
+            publisher=SoftwarePublisherRecord.objects.create(
+                friendly_name='Central publisher', certificate_pem='public-only',
+                fingerprint_sha256='f' * 64, subject='CN=Central', issuer='CN=CA', serial_number='04',
+                not_before=now - timedelta(days=1), not_after=now + timedelta(days=30),
+                status=SoftwarePublisherRecord.STATUS_APPROVED),
+            scope=SoftwarePublisherGrant.SCOPE_GLOBAL,
+            operation_scopes=['msi:install'], status=SoftwarePublisherGrant.STATUS_APPROVED)
+        with self.assertRaisesRegex(PublisherPolicyError, 'publisher_policy_not_current'):
+            operation_policy_snapshot(self.machine, 'msi', 'install')
+
     def test_revoked_central_scope_never_restores_legacy_pin_fallback_before_first_sync(self):
         now = timezone.now()
         SoftwarePublisherGrant.objects.create(
