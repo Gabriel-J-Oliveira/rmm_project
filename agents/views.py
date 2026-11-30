@@ -1717,6 +1717,19 @@ class AgentJobsPullView(APIView):
             if removal:
                 from .agent_removal import removal_receipt_token
                 parameters['removal_receipt_token'] = removal_receipt_token(removal)
+            job_payload = job.payload if isinstance(job.payload, dict) else {}
+            is_software_v2 = (
+                job.job_type == AgentJob.TYPE_INSTALL_SOFTWARE
+                and job_payload.get('schema_version') == 2
+            )
+            if is_software_v2:
+                # EXE stores its approved operation timeout on the job row so
+                # the immutable v2 payload remains unchanged. MSI v2 retains
+                # its historical 1800-second pull default when that column is null.
+                pull_timeout_seconds = job.timeout_seconds or job_payload.get('timeout_seconds') or 1800
+            else:
+                # Keep the legacy v1 and all other job timeout contracts intact.
+                pull_timeout_seconds = job_payload.get('timeout_seconds') or 300
             response_jobs.append({
                 'id': str(job.id),
                 'job_id': str(job.id),
@@ -1725,10 +1738,7 @@ class AgentJobsPullView(APIView):
                 'payload': parameters,
                 'parameters': parameters,
                 'created_at': job.created_at.isoformat(),
-                'timeout_seconds': job.payload.get('timeout_seconds') or (
-                    1800 if job.job_type == AgentJob.TYPE_INSTALL_SOFTWARE
-                    and isinstance(job.payload, dict) and job.payload.get('schema_version') == 2 else 300
-                ),
+                'timeout_seconds': pull_timeout_seconds,
                 'attempt': job.attempt or 1,
                 'max_attempts': job.payload.get('max_attempts') or 1,
                 'priority': job.payload.get('priority') or 0,

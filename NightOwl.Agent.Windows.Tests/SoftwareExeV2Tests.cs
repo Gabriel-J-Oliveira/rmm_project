@@ -33,6 +33,8 @@ internal static class SoftwareExeV2Tests
         await ExistingExpectedVersionIsNotReexecuted();
         await UncertainResultBlocksASecondRequest();
         await ExplicitUninstallerIsCopiedAndPublisherChecked();
+        FileDetectionDistinguishesAbsentFromInaccessible();
+        PullTimeoutDeserializesForEveryApprovedDuration();
         await UninstallAlreadyAbsentIsIdempotent();
         ArgumentQuotingAndCanonicalUnicodeDigest();
     }
@@ -180,12 +182,17 @@ internal static class SoftwareExeV2Tests
             AgentJobRequest job = Job("uninstall", Guid.NewGuid(), artifact, expectedVersion: "", out JsonElement profile);
             ExeTransport transport = new(job, config, artifact, profile);
             string? executed = null;
+            bool verifiedSource = false;
             bool verifiedStagedCopy = false;
             int detects = 0;
-            SoftwareInstallation executor = new(authentic: (path, _) =>
+            SoftwareInstallation executor = new(authentic: (path, publisherPin) =>
                 {
-                    if (path.EndsWith("approved-uninstaller.exe", StringComparison.OrdinalIgnoreCase))
+                    Check(publisherPin == new string('A', 64), "Uninstaller verification used a different approved publisher pin.");
+                    if (string.Equals(path, configured, StringComparison.OrdinalIgnoreCase))
+                        verifiedSource = File.Exists(path);
+                    else if (path.EndsWith("approved-uninstaller.exe", StringComparison.OrdinalIgnoreCase))
                         verifiedStagedCopy = File.Exists(path);
+                    else return false;
                     return true;
                 },
                 resolveConfiguredExecutable: _ => configured,
@@ -202,10 +209,53 @@ internal static class SoftwareExeV2Tests
             JobExecutionResult result = await executor.ExecuteV2Async(config, job, transport,
                 DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
             Check(result.Status == "completed" && executed is not null && executed != configured
-                && verifiedStagedCopy && transport.Downloads == 0,
+                && verifiedSource && verifiedStagedCopy && transport.Downloads == 0,
                 "The explicitly configured signed uninstaller was not copied to protected staging first.");
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static void FileDetectionDistinguishesAbsentFromInaccessible()
+    {
+        const string detectionJson = "{\"method\":\"file_version\",\"path\":\"%ProgramFiles%\\\\Vendor\\\\App\\\\app.exe\",\"version_field\":\"file_version\"}";
+        using JsonDocument detection = JsonDocument.Parse(detectionJson);
+        ExeDetectionEvidence inaccessible = SoftwareInstallation.DetectExeInstalled(
+            detection.RootElement, _ => throw new UnauthorizedAccessException());
+        Check(inaccessible.Installed is null && inaccessible.State == "unknown",
+            "File-version detection reported an access-denied file as absent.");
+        ExeDetectionEvidence absent = SoftwareInstallation.DetectExeInstalled(
+            detection.RootElement, _ => throw new FileNotFoundException());
+        Check(absent.Installed == false && absent.State == "absent",
+            "File-version detection did not distinguish a genuinely missing file.");
+    }
+
+    private static void PullTimeoutDeserializesForEveryApprovedDuration()
+    {
+        foreach (int timeout in new[] { 60, 300, 900, 1800 })
+        {
+            string jobId = Guid.NewGuid().ToString("D");
+            Dictionary<string, object?> payload = new()
+            {
+                ["schema_version"] = 2,
+                ["operation_id"] = Guid.NewGuid().ToString("D"),
+            };
+            string json = JsonSerializer.Serialize(new
+            {
+                id = jobId, job_id = jobId, type = "install_software", job_type = "install_software",
+                payload, parameters = payload,
+                created_at = DateTimeOffset.UtcNow, not_before = (DateTimeOffset?)null,
+                expires_at = DateTimeOffset.UtcNow.AddMinutes(20),
+                timeout_seconds = timeout, attempt = 1, max_attempts = 1, priority = 0,
+                correlation_id = "synthetic-timeout-contract",
+            });
+            AgentJobRequest? job = JsonSerializer.Deserialize<AgentJobRequest>(json,
+                new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            Check(job is not null && job.Id == jobId && job.Type == "install_software"
+                && job.TimeoutSeconds == timeout,
+                $"Serialized pull envelope timeout {timeout} did not reach AgentJobRequest.");
+            Check(!job!.Payload.ContainsKey("timeout_seconds"),
+                "The configured timeout was copied into the immutable software v2 payload.");
+        }
     }
 
     private static async Task UninstallAlreadyAbsentIsIdempotent()

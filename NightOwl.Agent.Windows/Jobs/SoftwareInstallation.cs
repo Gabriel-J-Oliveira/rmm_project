@@ -109,7 +109,7 @@ internal sealed class SoftwareInstallation
     {
         _download=download ?? Download; _authentic=authentic ?? Authenticode;
         _installed=installed ?? Installed; _run=run ?? OwnedProcess.RunAsync; _detect=detect ?? DetectInstalled;
-        _detectExe=detectExe ?? DetectExeInstalled; _runExe=runExe ?? OwnedProcess.RunAsync;
+        _detectExe=detectExe ?? (detection => DetectExeInstalled(detection)); _runExe=runExe ?? OwnedProcess.RunAsync;
         _resolveConfiguredExecutable=resolveConfiguredExecutable ?? ResolveConfiguredExecutable;
     }
 
@@ -548,7 +548,8 @@ internal sealed class SoftwareInstallation
         throw new SoftwareOperationException("SOFTWARE_DETECTION_METHOD_INVALID");
     }
 
-    private static ExeDetectionEvidence DetectExeInstalled(JsonElement detection)
+    internal static ExeDetectionEvidence DetectExeInstalled(JsonElement detection,
+        Func<string, FileAttributes>? getFileAttributes = null)
     {
         string method = detection.GetProperty("method").GetString() ?? "";
         string identity = ExeDetectionIdentity(detection);
@@ -570,7 +571,8 @@ internal sealed class SoftwareInstallation
             {
                 string path = ResolveConfiguredPath(detection.GetProperty("path").GetString() ?? "", allowLocalAppData: false);
                 EnsureNoReparsePath(path);
-                if (!File.Exists(path)) return new(false, "", "absent", identity);
+                FileAttributes attributes = (getFileAttributes ?? File.GetAttributes)(path);
+                if ((attributes & FileAttributes.Directory) != 0) return new(null, "", "unknown", identity);
                 string version = System.Diagnostics.FileVersionInfo.GetVersionInfo(path).FileVersion ?? "";
                 if (detection.GetProperty("version_field").GetString() == "product_version")
                     version = System.Diagnostics.FileVersionInfo.GetVersionInfo(path).ProductVersion ?? "";

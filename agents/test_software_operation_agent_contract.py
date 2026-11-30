@@ -3,7 +3,7 @@ import uuid
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -82,6 +82,128 @@ class SoftwareOperationAgentProfileTests(TestCase):
             validate_internal_payload('install_software', {**self.job_payload, 'package_id': 'extra'})
         with self.assertRaises(ValueError):
             validate_internal_payload('install_software', {'package_id': 'not-approved'})
+
+
+class SoftwareOperationPullTimeoutTests(TestCase):
+    """The pull envelope must carry the materialized operation timeout outside immutable v2 payload."""
+
+    def setUp(self):
+        self.operator = get_user_model().objects.create_superuser('software-pull-admin')
+        self.package = SoftwarePackageRecord.objects.create(
+            friendly_name='Synthetic EXE timeout', package_type=SoftwarePackageRecord.TYPE_EXE,
+            approval_status=SoftwarePackageRecord.STATUS_APPROVED,
+            approved_at=timezone.now(), approved_by=self.operator,
+            artifact_key='synthetic/exe-timeout', sha256='d' * 64, size_bytes=42,
+        )
+
+    def test_materialization_and_effective_v2_pull_preserve_each_exe_timeout(self):
+        from .software_execution_profiles import normalize_execution_profile
+
+        for timeout in (60, 300, 900, 1800):
+            with self.subTest(timeout=timeout):
+                profile = normalize_execution_profile({
+                    'schema_version': 2,
+                    'install': {
+                        'method': 'exe', 'arguments': ['/quiet'], 'timeout_seconds': timeout,
+                        'accepted_exit_codes': [0], 'reboot_exit_codes': [],
+                    },
+                    'update': None,
+                    'uninstall': None,
+                    'detection': {
+                        'method': 'registry_value', 'hive': 'HKLM', 'view': 'registry64',
+                        'key': r'SOFTWARE\Vendor\TimeoutTest', 'value_name': 'DisplayVersion',
+                    },
+                    'expected_version': '2.0.0', 'reboot_behavior': 'report_only',
+                }, 'exe')
+                self.package.execution_profile = profile
+                self.package.execution_profile_revision += 1
+                self.package.execution_profile_sha256 = execution_profile_digest(profile)
+                self.package.execution_profile_artifact_sha256 = self.package.sha256
+                self.package.execution_profile_artifact_revision = self.package.artifact_revision
+                self.package.execution_profile_status = 'approved'
+                self.package.execution_profile_approved_at = timezone.now()
+                self.package.execution_profile_approved_by = self.operator
+                self.package.save(update_fields=[
+                    'execution_profile', 'execution_profile_revision', 'execution_profile_sha256',
+                    'execution_profile_artifact_sha256', 'execution_profile_artifact_revision',
+                    'execution_profile_status', 'execution_profile_approved_at', 'execution_profile_approved_by',
+                ])
+                machine, token = AgentMachine.create_with_token(
+                    hostname=f'SYNTHETIC-SOFTWARE-TIMEOUT-{timeout}', machine_id=str(uuid.uuid4()),
+                )
+                machine.status = AgentMachine.STATUS_ONLINE
+                machine.last_seen_at = timezone.now()
+                machine.save(update_fields=['status', 'last_seen_at'])
+                request_id = str(uuid.uuid4())
+                with patch('agents.software_operation_contract.internal_capability', return_value=True), \
+                        patch('agents.software_operation_contract._artifact_matches', return_value=True):
+                    operation, created = create_software_operation_job(
+                        self.operator, machine.pk, self.package.pk, 'install', request_id,
+                    )
+                self.assertTrue(created)
+                job = operation.job
+                self.assertEqual(job.timeout_seconds, timeout)
+                self.assertNotIn('timeout_seconds', job.payload)
+                self.assertEqual(job.payload['schema_version'], 2)
+
+                with override_settings(NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True), \
+                        patch('agents.software_operation_contract.internal_capability', return_value=True), \
+                        patch('agents.internal_jobs.internal_capability', return_value=True), \
+                        patch('agents.software_operation_contract._artifact_matches', return_value=True):
+                    response = self.client_class(HTTP_AUTHORIZATION='Bearer ' + token).get(
+                        reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2',
+                    )
+                self.assertEqual(response.status_code, 200, response.content)
+                pulled = next(item for item in response.json()['jobs'] if item['id'] == str(job.pk))
+                self.assertEqual(pulled['timeout_seconds'], timeout)
+                self.assertEqual(pulled['payload'], job.payload)
+                self.assertNotIn('timeout_seconds', pulled['payload'])
+                job.refresh_from_db()
+                self.assertEqual(job.status, AgentJob.STATUS_SENT)
+
+    def test_pull_preserves_msi_v2_and_legacy_v1_timeout_defaults(self):
+        machine, token = AgentMachine.create_with_token(
+            hostname='SYNTHETIC-SOFTWARE-TIMEOUT-COMPAT', machine_id=str(uuid.uuid4()),
+        )
+        machine.status = AgentMachine.STATUS_ONLINE
+        machine.last_seen_at = timezone.now()
+        machine.save(update_fields=['status', 'last_seen_at'])
+        msi_job = AgentJob.objects.create(
+            endpoint=machine, job_type=AgentJob.TYPE_INSTALL_SOFTWARE,
+            payload={'schema_version': 2, 'operation_id': str(uuid.uuid4()), 'operation': 'install',
+                     'request_id': str(uuid.uuid4()), 'package_uuid': str(self.package.pk),
+                     'artifact_sha256': 'd' * 64, 'artifact_revision': 1,
+                     'profile_revision': 1, 'profile_sha256': 'e' * 64},
+        )
+        with override_settings(NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True), \
+                patch('agents.software_operation_contract.validate_software_operation_dispatch'), \
+                patch('agents.internal_jobs.internal_capability', return_value=True):
+            response = self.client_class(HTTP_AUTHORIZATION='Bearer ' + token).get(
+                reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2',
+            )
+        self.assertEqual(response.status_code, 200, response.content)
+        pulled_msi = {item['id']: item for item in response.json()['jobs']}
+        self.assertEqual(pulled_msi[str(msi_job.pk)]['timeout_seconds'], 1800)
+
+        legacy_machine, legacy_token = AgentMachine.create_with_token(
+            hostname='SYNTHETIC-SOFTWARE-TIMEOUT-LEGACY', machine_id=str(uuid.uuid4()),
+        )
+        legacy_machine.status = AgentMachine.STATUS_ONLINE
+        legacy_machine.last_seen_at = timezone.now()
+        legacy_machine.save(update_fields=['status', 'last_seen_at'])
+        legacy_job = AgentJob.objects.create(
+            endpoint=legacy_machine, job_type=AgentJob.TYPE_INSTALL_SOFTWARE,
+            payload={'package_id': 'legacy-timeout-test'},
+        )
+        with override_settings(NIGHTOWL_SOFTWARE_INSTALL_ENABLED=True,
+                               NIGHTOWL_APPROVED_SOFTWARE_IDS=('legacy-timeout-test',)), \
+                patch('agents.internal_jobs.internal_capability', return_value=True):
+            response = self.client_class(HTTP_AUTHORIZATION='Bearer ' + legacy_token).get(
+                reverse('agent-jobs-pull'),
+            )
+        self.assertEqual(response.status_code, 200, response.content)
+        pulled_legacy = next(item for item in response.json()['jobs'] if item['id'] == str(legacy_job.pk))
+        self.assertEqual(pulled_legacy['timeout_seconds'], 300)
 
 
 class SoftwareOperationSerializedAgentAckTests(TestCase):
