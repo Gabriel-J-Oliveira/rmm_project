@@ -8,7 +8,7 @@ import re
 from datetime import timedelta
 
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.x509 import load_der_x509_certificate, load_pem_x509_certificate
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from django.conf import settings
@@ -52,7 +52,9 @@ def certificate_from_bytes(data):
     except Exception:
         raise PublisherPolicyError('publisher_certificate_usage_missing') from None
     public_key = cert.public_key()
-    if not isinstance(public_key, rsa.RSAPublicKey) or public_key.key_size < 2048:
+    supported_key = ((isinstance(public_key, rsa.RSAPublicKey) and public_key.key_size >= 2048)
+                     or (isinstance(public_key, ec.EllipticCurvePublicKey) and public_key.key_size >= 256))
+    if not supported_key:
         raise PublisherPolicyError('publisher_certificate_key_unsupported')
     fingerprint = cert.fingerprint(hashes.SHA256()).hex()
     pem = cert.public_bytes(serialization.Encoding.PEM).decode('ascii')
@@ -456,4 +458,3 @@ def record_policy_sync_result(job, result):
         revision.status = SoftwarePublisherPolicyRevision.STATUS_FAILED
         revision.failure_code = str(job.error_code or 'publisher_policy_sync_failed')[:80]
         revision.save(update_fields=['status', 'failure_code'])
-

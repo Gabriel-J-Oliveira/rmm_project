@@ -22,7 +22,10 @@ internal static class SoftwarePublisherPolicyTests
             string machineId = Guid.NewGuid().ToString("D");
             string endpointUuid = Guid.NewGuid().ToString("D");
             AgentConfig config = new() { MachineId = machineId, JobsPath = root,
-                SoftwareMsiTrustedPublisherSha256 = new() { new string('f', 64) } };
+                SoftwareMsiTrustedPublisherSha256 = new() { new string('f', 64) },
+                AllowedJobTypes = new() { "sync_software_publisher_policy" } };
+            Check(!SoftwarePublisherPolicyStore.SyncCapability(config).Any(),
+                "An agent without a provisioned independent policy root advertised synchronization capability.");
             Check(SoftwarePublisherPolicyStore.ReadStatus(root, machineId).State == "not_managed",
                 "An untouched agent must remain in legacy mode.");
             Check(SoftwarePublisherPolicyStore.EffectivePins(config, "msi", "install", new Dictionary<string, string>()).SequenceEqual(config.SoftwareMsiTrustedPublisherSha256),

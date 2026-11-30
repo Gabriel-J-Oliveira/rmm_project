@@ -15,7 +15,7 @@ A interface mantém as abas existentes e acrescenta **Publishers confiáveis**. 
 
 ## Certificado e política assinada
 
-O cadastro aceita certificado público PEM/DER. O servidor exige EKU Code Signing e RSA de pelo menos 2048 bits e calcula o fingerprint; certificados e fingerprints duplicados são rejeitados. Isto identifica o certificado, mas não valida a assinatura Authenticode de um instalador.
+O cadastro aceita certificado público PEM/DER. O servidor exige EKU Code Signing e chave RSA de pelo menos 2048 bits ou curva elíptica de pelo menos 256 bits, e calcula o fingerprint; certificados e fingerprints duplicados são rejeitados. Isto identifica o certificado, mas não valida a assinatura Authenticode de um instalador. A chave de assinatura da política continua sendo RSA-PSS e é independente da chave pública do publisher.
 
 A extração de certificados da tabela de certificados PE é apenas descoberta de candidatos, limitada em tamanho e quantidade. Ela não valida digest Authenticode, cadeia, timestamp, revogação ou confiança. O candidato aparece como não verificado e só pode iniciar cadastro em rascunho. MSI não tem extração de candidato implementada nesta fase. Nunca são armazenadas chaves privadas dos publishers.
 

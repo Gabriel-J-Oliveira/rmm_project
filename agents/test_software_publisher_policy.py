@@ -131,7 +131,7 @@ class PublisherCertificateTests(TestCase):
         from cryptography import x509
         from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
         from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
         from .software_publisher_policy import certificate_from_bytes, PublisherPolicyError
         from datetime import datetime, timezone as dt_timezone
 
@@ -148,6 +148,14 @@ class PublisherCertificateTests(TestCase):
         self.assertEqual(metadata['serial_number'], '4d2')
         with self.assertRaises(PublisherPolicyError):
             certificate_from_bytes(b'not a certificate')
+        ec_key = ec.generate_private_key(ec.SECP256R1())
+        ec_cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(ec_key.public_key())
+                   .serial_number(1235).not_valid_before(datetime.now(dt_timezone.utc) - timedelta(days=1))
+                   .not_valid_after(datetime.now(dt_timezone.utc) + timedelta(days=30))
+                   .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CODE_SIGNING]), critical=False)
+                   .sign(ec_key, hashes.SHA256()))
+        _parsed_ec_cert, ec_metadata = certificate_from_bytes(ec_cert.public_bytes(serialization.Encoding.DER))
+        self.assertEqual(len(ec_metadata['fingerprint_sha256']), 64)
 
     def test_pe_certificate_table_returns_candidate_without_claiming_authenticode_validation(self):
         from cryptography import x509
