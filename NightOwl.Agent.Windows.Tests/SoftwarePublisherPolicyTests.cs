@@ -75,6 +75,14 @@ internal static class SoftwarePublisherPolicyTests
             Check(SoftwarePublisherPolicyStore.ReadStatus(root, machineId, roots).State == "invalid"
                 && SoftwarePublisherPolicyStore.EffectivePins(config, "msi", "install", roots).Count == 0,
                 "Corrupt local policy was trusted or fell back to legacy pins.");
+            File.WriteAllText(stateFile, "corrupt policy json");
+            ExpectReject(() => SoftwarePublisherPolicyStore.ApplyWithTrustedKeys(config,
+                Job("2", keyId, endpointUuid, machineId), roots), "PUBLISHER_POLICY_REPLAY_OR_DOWNGRADE");
+            Check(SoftwarePublisherPolicyStore.ApplyWithTrustedKeys(config, Job("3", keyId, endpointUuid, machineId), roots),
+                "A newer signed policy could not repair the corrupted state while preserving its watermark.");
+            Check(SoftwarePublisherPolicyStore.ReadStatus(root, machineId, roots).State == "current"
+                && SoftwarePublisherPolicyStore.ReadStatus(root, machineId, roots).Sequence == 3,
+                "The repaired publisher policy was not atomically usable after restart/readback.");
         }
         finally { PolicyTestKey.Current = null; try { Directory.Delete(root, true); } catch { } }
         Console.WriteLine("Publisher policy signature, scope, replay, identity, corruption and legacy tests passed.");

@@ -174,17 +174,27 @@ internal static class SoftwarePublisherPolicyStore
             string path = PolicyPath(dir);
             string marker = ManagedPath(dir);
             string watermarkPath = WatermarkPath(dir);
+            bool policyExists = ExistsStrict(path);
             StoredPolicy? current = null;
-            if (ExistsStrict(path)) current = JsonSerializer.Deserialize<StoredPolicy>(File.ReadAllText(path), JsonOptions);
+            if (policyExists)
+            {
+                try { current = JsonSerializer.Deserialize<StoredPolicy>(File.ReadAllText(path), JsonOptions); }
+                catch (JsonException) { /* A valid watermark can authorize repair by a newer signed revision. */ }
+            }
             PolicyWatermark? watermark = ExistsStrict(watermarkPath)
                 ? JsonSerializer.Deserialize<PolicyWatermark>(File.ReadAllText(watermarkPath), JsonOptions) : null;
-            if ((current is not null && (sequence <= current.Sequence
+            bool watermarkValid = watermark is not null && watermark.HighestSequence > 0
+                && Guid.TryParse(watermark.EndpointUuid, out _)
+                && string.Equals(watermark.MachineId, config.MachineId, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(watermark.EndpointUuid, endpointUuid, StringComparison.OrdinalIgnoreCase);
+            if (current is not null && !VerifyStoredEnvelope(current, trustedKeys)) current = null;
+            if ((watermark is not null && !watermarkValid)
+                || (current is null && (policyExists || ExistsStrict(marker)) && !watermarkValid)
+                || (current is not null && (sequence <= current.Sequence
                     || !string.Equals(current.MachineId, config.MachineId, StringComparison.OrdinalIgnoreCase)
                     || !string.Equals(current.EndpointUuid, endpointUuid, StringComparison.OrdinalIgnoreCase)))
-                || (watermark is not null && (sequence <= watermark.HighestSequence
-                    || !string.Equals(watermark.MachineId, config.MachineId, StringComparison.OrdinalIgnoreCase)
-                    || !string.Equals(watermark.EndpointUuid, endpointUuid, StringComparison.OrdinalIgnoreCase)))
-                || (watermark is null && (current is not null || ExistsStrict(marker))))
+                || (watermark is not null && sequence <= watermark.HighestSequence)
+                || (watermark is null && (current is not null || policyExists || ExistsStrict(marker))))
                 throw new InvalidDataException("PUBLISHER_POLICY_REPLAY_OR_DOWNGRADE");
             NightOwlFileStore.WriteAllTextDurable(watermarkPath,
                 JsonSerializer.Serialize(new PolicyWatermark(endpointUuid, config.MachineId, sequence), JsonOptions));
