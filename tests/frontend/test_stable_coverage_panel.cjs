@@ -19,7 +19,9 @@ const {chromium} = require('playwright');
     const counts = {updated: 1, already_current: 0, running: 1, awaiting_dispatch: 0, offline_before: 0,
         offline_after: 0, retry: 0, condition: 0, reconciliation: 0, failed: 0, rollback: 0, cancelled: 0, excluded: 1};
     const requests = [];
-    const browser = await chromium.launch({headless: true, ...(process.env.NIGHTOWL_BROWSER_CHANNEL ? {channel: process.env.NIGHTOWL_BROWSER_CHANNEL} : {})});
+    const browser = await chromium.launch({headless: true,
+        ...(process.env.NIGHTOWL_TEST_CHROME ? {executablePath: process.env.NIGHTOWL_TEST_CHROME} : {}),
+        ...(!process.env.NIGHTOWL_TEST_CHROME && process.env.NIGHTOWL_BROWSER_CHANNEL ? {channel: process.env.NIGHTOWL_BROWSER_CHANNEL} : {})});
     try {
         const page = await browser.newPage({viewport: {width: 1440, height: 1000}});
         const errors = []; page.on('pageerror', error => errors.push(error.message));
