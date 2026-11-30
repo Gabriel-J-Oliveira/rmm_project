@@ -72,6 +72,25 @@ public sealed class JobExecutor
 
         try
         {
+            if (job.Type == "sync_software_publisher_policy")
+            {
+                SoftwarePublisherPolicyStore.Apply(config, job);
+                stopwatch.Stop();
+                JobExecutionResult synced = new()
+                {
+                    JobId = job.Id, Status = "completed", StartedAt = started, FinishedAt = DateTimeOffset.UtcNow,
+                    DurationSeconds = Math.Round(stopwatch.Elapsed.TotalSeconds, 3), ExitCode = 0,
+                    Stdout = "policy_applied", Stderr = "",
+                    Result = new { type = job.Type, schema_version = 1, status = "applied",
+                        sequence = GetPayloadInt(job, "sequence", 0),
+                        policy_sha256 = GetPayloadString(job, "policy_sha256", ""), machine_id = config.MachineId }
+                };
+                synced = LimitResult(config, job, synced);
+                _policy.MarkFinal(config, job, synced);
+                await _logger.LogAsync("software.publisher_policy.applied", "Publisher trust policy applied.",
+                    BuildJobLog(job, synced.Status, "", synced.DurationSeconds, decision.TimeoutSeconds), ct);
+                return synced;
+            }
             if (job.Type == "install_software" && GetPayloadInt(job, "schema_version", 1) == 2)
             {
                 SoftwareInstallation installation = new();

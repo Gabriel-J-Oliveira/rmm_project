@@ -11,6 +11,9 @@
 
 {% block content %}
 <main class="software-center" data-software-root data-inventory-url="{{ inventory_api_url }}" data-packages-url="{{ packages_api_url }}"
+      data-publishers-url="{{ publishers_api_url }}" data-publisher-create-url="{{ publisher_create_url }}" data-publisher-reconcile-url="{{ publisher_reconcile_url }}"
+      data-publisher-sync-base="{% url 'software-publisher-sync-endpoint' endpoint_id='00000000-0000-0000-0000-000000000000' %}"
+      data-can-manage-publishers="{{ can_manage_publishers|yesno:'true,false' }}"
       data-package-create-url="{{ package_create_url }}" data-package-detail-base="{% url 'software-package-detail' pk='00000000-0000-0000-0000-000000000000' %}"
       data-package-profile-base="{% url 'software-package-profile' pk='00000000-0000-0000-0000-000000000000' %}"
       data-package-profile-approve-base="{% url 'software-package-profile-approve' pk='00000000-0000-0000-0000-000000000000' %}"
@@ -41,6 +44,7 @@
     <nav class="software-module-tabs" aria-label="Seções da Central de Softwares" role="tablist">
         <button class="is-active" type="button" role="tab" aria-label="Softwares coletados" aria-selected="true" data-software-tab="inventory"><i data-lucide="boxes"></i>Softwares coletados</button>
         <button type="button" role="tab" aria-label="Uploads" aria-selected="false" data-software-tab="uploads"><i data-lucide="package-open"></i>Uploads</button>
+        <button type="button" role="tab" aria-label="Publishers confiáveis" aria-selected="false" data-software-tab="publishers"><i data-lucide="badge-check"></i>Publishers confiáveis</button>
     </nav>
 
     <section class="software-tab-panel is-active" role="tabpanel" data-software-panel="inventory">
@@ -59,6 +63,26 @@
         <div class="software-upload-grid" data-software-packages></div>
     </section>
 
+    <section class="software-tab-panel" role="tabpanel" data-software-panel="publishers" hidden>
+        <div class="software-publishers-heading"><div><h2>Publishers confiáveis</h2><p>Certificados públicos, escopos aprovados e sincronização de políticas assinadas. O cadastro nunca aprova confiança automaticamente.</p></div>
+            <div class="software-form-actions"><button class="refresh-button" type="button" data-publisher-refresh><i data-lucide="refresh-cw"></i>Atualizar</button>
+            {% if can_manage_publishers %}<button class="refresh-button" type="button" data-publisher-add><i data-lucide="file-plus-2"></i>Cadastrar certificado</button>{% endif %}</div></div>
+        <div class="panel software-publisher-create-panel" data-publisher-create-panel hidden>
+            <form data-publisher-create-form enctype="multipart/form-data">
+                {% csrf_token %}
+                <label class="software-form-field"><span>Nome amigável <b>*</b></span><input name="friendly_name" maxlength="180" required></label>
+                <label class="software-form-field"><span>Certificado público de code signing (PEM/DER)</span><input name="certificate" type="file" accept=".cer,.crt,.pem,.der,application/x-pem-file"><small>Somente certificado público; chaves privadas não são aceitas.</small></label>
+                <label class="software-form-field"><span>PEM público extraído do instalador</span><textarea name="certificate_pem" rows="5" maxlength="65536" placeholder="Um certificado candidato pode ser copiado do drawer do instalador."></textarea><small>Metadados extraídos do PE não comprovam uma assinatura Authenticode válida.</small></label>
+                <label class="software-form-field"><span>Substitui publisher (UUID, opcional)</span><input name="replaces_id" inputmode="text"></label>
+                <label class="software-form-field"><span>Motivo <b>*</b></span><input name="reason" maxlength="500" required></label>
+                <div class="software-form-actions"><button class="refresh-button" type="submit">Cadastrar para revisão</button></div>
+                <p class="software-form-message" data-publisher-create-message role="status"></p>
+            </form>
+        </div>
+        <div class="software-data-state" data-publishers-state role="status">Publishers não carregados.</div>
+        <div data-publishers-list class="software-publisher-list"></div>
+    </section>
+
     <div class="event-drawer-backdrop software-drawer-backdrop" data-software-drawer-backdrop hidden></div>
     <aside class="event-drawer software-drawer" data-software-drawer aria-hidden="true" aria-label="Detalhes">
         <header><div><span data-software-drawer-kicker>Detalhes</span><h2 data-software-drawer-title></h2><p data-software-drawer-subtitle></p></div><button type="button" data-software-drawer-close aria-label="Fechar"><i data-lucide="x"></i></button></header>
@@ -67,4 +91,4 @@
 </main>
 {% endblock %}
 
-{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-03c-a-1"></script>{% endblock %}
+{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-03c-p-2"></script>{% endblock %}

@@ -29,6 +29,7 @@ from dashboard import asset_record_views
 from dashboard import capacity_views
 from dashboard import software_center_views
 from dashboard import software_package_views
+from dashboard import software_publisher_views
 from agents import software_operation_views
 from dashboard import fleet_views
 from config import views as config_views
@@ -136,6 +137,15 @@ urlpatterns = [
     path('software/packages/<uuid:pk>/revoke/', software_package_views.software_package_revoke, name='software-package-revoke'),
     path('software/packages/<uuid:pk>/delete/', software_package_views.software_package_delete, name='software-package-delete'),
     path('software/packages/<uuid:pk>/download/', software_package_views.software_package_download, name='software-package-download'),
+    path('software/data/publishers/', software_publisher_views.software_publishers_data, name='software-publishers-data'),
+    path('software/publishers/create/', software_publisher_views.software_publisher_create, name='software-publisher-create'),
+    path('software/publishers/<uuid:pk>/approve/', software_publisher_views.software_publisher_approve, name='software-publisher-approve'),
+    path('software/publishers/<uuid:pk>/revoke/', software_publisher_views.software_publisher_revoke, name='software-publisher-revoke'),
+    path('software/publishers/<uuid:pk>/grants/', software_publisher_views.software_publisher_grant_create, name='software-publisher-grant-create'),
+    path('software/publisher-grants/<uuid:pk>/approve/', software_publisher_views.software_publisher_grant_approve, name='software-publisher-grant-approve'),
+    path('software/publisher-grants/<uuid:pk>/revoke/', software_publisher_views.software_publisher_grant_revoke, name='software-publisher-grant-revoke'),
+    path('software/publishers/sync/<uuid:endpoint_id>/', software_publisher_views.software_publisher_sync_endpoint, name='software-publisher-sync-endpoint'),
+    path('software/publishers/reconcile/', software_publisher_views.software_publisher_reconcile, name='software-publisher-reconcile'),
     path('policies/alerts/', alert_policy_views.alert_policies, name='alert-policies'),
     path('policies/alerts/<slug:key>/', alert_policy_views.edit_alert_policy, name='alert-policy-edit'),
     path('software-policies/', dashboard_views.software_policies, name='software-policies'),

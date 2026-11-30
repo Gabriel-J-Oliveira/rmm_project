@@ -26,6 +26,7 @@ public sealed class JobExecutionPolicy
         "restart_agent",
         "update_agent",
         "update_trusted_release_keys",
+        "sync_software_publisher_policy",
         "repair_agent",
         "uninstall_agent",
         "configure_telemetry"
@@ -162,6 +163,7 @@ public sealed class JobExecutionPolicy
         "restart_agent" => TimeSpan.FromSeconds(60),
         "update_agent" => TimeSpan.FromSeconds(60),
         "update_trusted_release_keys" => TimeSpan.FromSeconds(180),
+        "sync_software_publisher_policy" => TimeSpan.FromSeconds(120),
         "repair_agent" => TimeSpan.FromSeconds(60),
         _ => TimeSpan.FromSeconds(120)
     };
@@ -171,6 +173,13 @@ public sealed class JobExecutionPolicy
         Dictionary<string, object?> p = job.Payload;
         switch (job.Type)
         {
+            case "sync_software_publisher_policy":
+                EnsureAllowedFields(p, "schema_version", "revision_id", "sequence", "policy_sha256", "envelope");
+                if (StrictInt(p, "schema_version", 0) != 1 || StrictInt(p, "sequence", 0) < 1
+                    || !Guid.TryParse(GetString(p, "revision_id", ""), out _)
+                    || !Regex.IsMatch(GetString(p, "policy_sha256", ""), "^[0-9a-f]{64}$"))
+                    throw new InvalidOperationException("Invalid publisher policy synchronization envelope.");
+                break;
             case "operational_action":
                 // Full envelope and local permissions were checked by OperationalActions.Validate.
                 break;

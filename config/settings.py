@@ -244,6 +244,23 @@ NIGHTOWL_SOFTWARE_PACKAGE_MAX_UPLOAD_BYTES = env.int(
 NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED = env.bool(
     'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', default=False,
 )
+# Publisher-policy jobs synchronize trust only; this switch does not authorize
+# software installation, update, or removal operations.
+NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED = env.bool(
+    'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED', default=False,
+)
+NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SIGNING_KEY_ID = env(
+    'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SIGNING_KEY_ID', default='',
+)
+NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PEM = env(
+    'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PEM', default='',
+)
+NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_VALID_HOURS = env.int(
+    'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_VALID_HOURS', default=24,
+)
+NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_RENEW_HOURS = env.int(
+    'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_RENEW_HOURS', default=6,
+)
 # Keep small multipart uploads bounded in memory; larger files are handled by
 # Django's temporary-file upload handler and copied to private staging by chunks.
 FILE_UPLOAD_MAX_MEMORY_SIZE = env.int('FILE_UPLOAD_MAX_MEMORY_SIZE', default=1024 * 1024)
