@@ -451,7 +451,11 @@ def reconcile_rollout_campaign(campaign, *, now=None):
                  or not attempt.job.result_received_at)
             ) and evaluation['desired_state'] == 'running':
                 evaluation['terminal'] = False
-            if target.state in TERMINAL_TARGET_STATES or target.state == evaluation['desired_state']:
+            # Invalid bindings are a hard stop, not a state transition. Keep
+            # the last persisted target state intact for operator review.
+            if (evaluation['classification'] == 'binding_invalid'
+                    or target.state in TERMINAL_TARGET_STATES
+                    or target.state == evaluation['desired_state']):
                 continue
             target.state = evaluation['desired_state']
             target.completed_at = now if target.state in TERMINAL_TARGET_STATES else None

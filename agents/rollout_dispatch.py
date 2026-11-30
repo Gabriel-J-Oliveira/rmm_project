@@ -25,7 +25,11 @@ def dispatch_rollout_campaign(campaign, *, now):
         if wave is None:
             raise PolicyContractError('wave_not_running', status=409)
         list(AgentRolloutTarget.objects.select_for_update().filter(campaign=campaign, wave=wave).order_by('pk'))
-        AgentRelease.objects.select_for_update().get(pk=campaign.release_id)
+        # A key-share lock is taken by FK checks when a manual update job is
+        # inserted. NO KEY UPDATE still serializes release-policy changes, but
+        # remains compatible with that FK lock while the endpoint lock is
+        # contended by the manual writer.
+        AgentRelease.objects.select_for_update(no_key=True).get(pk=campaign.release_id)
         stable_profile = bool(campaign.release_snapshot.get('stable_desktop_profile'))
         if stable_profile:
             from .stable_coverage import latest_stable_release_id

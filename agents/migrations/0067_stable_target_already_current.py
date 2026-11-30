@@ -34,7 +34,8 @@ def drop_table_guards(apps, schema_editor):
     Wave = apps.get_model('agents', 'AgentRolloutWave')
     for suffix, model in (
         ('target_freeze', Target), ('target_transition', Target), ('target_binding', Target),
-        ('target_delete', Target), ('wave_campaign', Wave),
+        ('target_insert', Target), ('target_delete', Target), ('target_wave', Target),
+        ('target_wave_update', Target), ('wave_campaign', Wave),
     ):
         name = f'rollout_guard_{suffix}'
         table = model._meta.db_table
@@ -79,6 +80,12 @@ def install_table_guards(apps, schema_editor, *, include_already_current):
         f"EXISTS (SELECT 1 FROM {campaign} WHERE id=NEW.campaign_id AND state<>'draft')) AND ({changed})"
     )
     install_target_guard(apps, schema_editor, name='rollout_guard_target_freeze', table=target, condition=frozen)
+    install_target_guard(
+        apps, schema_editor, name='rollout_guard_target_insert', table=target,
+        condition=f"EXISTS (SELECT 1 FROM {campaign} WHERE id=NEW.campaign_id AND state<>'draft')",
+        event='INSERT',
+        lock_ids='NEW.campaign_id',
+    )
 
     binding = (
         f'(OLD.agent_job_id IS NOT NULL AND '
@@ -96,6 +103,15 @@ def install_table_guards(apps, schema_editor, *, include_already_current):
     )
     install_target_guard(apps, schema_editor, name='rollout_guard_target_delete', table=target,
                          condition=deletion, event='DELETE', result='OLD', lock_ids='OLD.campaign_id')
+    target_wave = (
+        f'NEW.wave_id IS NOT NULL AND NOT EXISTS '
+        f'(SELECT 1 FROM {apps.get_model("agents", "AgentRolloutWave")._meta.db_table} '
+        'WHERE id=NEW.wave_id AND campaign_id=NEW.campaign_id)'
+    )
+    install_target_guard(apps, schema_editor, name='rollout_guard_target_wave', table=target,
+                         condition=target_wave, event='INSERT', lock_ids='NEW.campaign_id')
+    install_target_guard(apps, schema_editor, name='rollout_guard_target_wave_update', table=target,
+                         condition=target_wave)
     install_wave_campaign_guard(apps, schema_editor)
 
 

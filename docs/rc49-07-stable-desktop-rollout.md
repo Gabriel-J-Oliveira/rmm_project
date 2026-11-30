@@ -84,7 +84,7 @@ A seção inicial acima documenta a **PR #75 (07A)** com alvos fixos. Não inter
 
 - **07B-1 integrada, PR #79:** `AgentRolloutCoverageRound` e migration `agents.0059_stable_coverage_round` preservam o cohort/snapshot original, sem reabrir campanhas concluídas ou abortadas.
 - **07B-2 integrada, PR #83:** merge `97a5f61518edf9d686f21dc84a23488f7dcb4770`, migration 0063.
-- **07B-3 em revisão final, PR #87:** ledger imutável de jobs/tentativas, retry conservador 15m/1h/4h, limite de três retries; recibos exatos sem conflito, hard stops prevalecem sobre retries agendados, recuperação de espaço revalidada no volume de sistema e `already_current` exige saúde confirmada. A conclusão depende do CI atualizado.
+- **07B-3 em revisão final, PR #87:** ledger imutável de jobs/tentativas, retry conservador 15m/1h/4h, limite de três retries; recibos exatos sem conflito, hard stops prevalecem sobre retries agendados, recuperação de espaço revalidada no volume de sistema e `already_current` exige saúde confirmada. Na revisão de 30/11, a migration 0067 também foi corrigida para reinstalar os guards de target/wave após a reconstrução SQLite da tabela. O CI é reexecutado após essa correção.
 - **07B-4 futura:** interface/observabilidade agregada das rodadas, tentativas e exclusões.
 - Stable continua opt-in com `NIGHTOWL_STABLE_DESKTOP_ROLLOUT_ENABLED=False` por padrão, restrito a desktops físicos Windows elegíveis no `stable-desktops`. 100% significa cobertura ao longo do tempo dos **elegíveis**, não instalação simultânea nem inclusão de VMs/servidores. Despacho, publicação em massa e mudanças em endpoints ainda não autorizados por este documento.
 
