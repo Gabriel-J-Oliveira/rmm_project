@@ -164,6 +164,17 @@
     function publisherUrl(id, action) { return "/software/publishers/" + encodeURIComponent(id) + "/" + action + "/"; }
     function renderPublishers() {
         if (!publisherData || !publisherList) return;
+        var replacementSelect = root.querySelector('[data-publisher-replacement]');
+        if (replacementSelect) {
+            var selectedReplacement = replacementSelect.value;
+            replacementSelect.innerHTML = '<option value="">Cadastro inicial</option>' +
+                (publisherData.publishers || []).map(function (item) {
+                    return '<option value="' + esc(item.id) + '">' + esc(item.friendly_name) + ' · ' +
+                        esc(item.fingerprint_sha256) + ' · ' + esc(item.status) + '</option>';
+                }).join('');
+            if ((publisherData.publishers || []).some(function (item) { return item.id === selectedReplacement; }))
+                replacementSelect.value = selectedReplacement;
+        }
         var canApprove = publisherData.permissions.can_approve;
         var canRevoke = publisherData.permissions.can_revoke;
         var canAssign = publisherData.permissions.can_assign;

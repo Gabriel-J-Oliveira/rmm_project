@@ -14,7 +14,7 @@ from django.urls import reverse
 from django.contrib.auth import get_user_model
 
 from .internal_jobs import validate_internal_payload
-from .models import (AgentMachine, AgentJob, InventorySnapshot,
+from .models import (AgentMachine, AgentJob, AuditEvent, InventorySnapshot,
                      SoftwarePublisherGrant, SoftwarePublisherPolicyRevision,
                      SoftwarePublisherRecord)
 from .software_publisher_policy import (POLICY_PURPOSE, build_policy_payload,
@@ -227,6 +227,25 @@ class PublisherManagementApiTests(TestCase):
         denied = csrf_client.post(reverse('software-publisher-revoke', args=[response.json()['item']['id']]),
                                   data='{"reason":"no token"}', content_type='application/json')
         self.assertEqual(denied.status_code, 403)
+
+    def test_replacement_registration_is_linked_audited_and_stays_unapproved(self):
+        from .software_publisher_policy import certificate_from_bytes
+        _old_certificate, old_metadata = certificate_from_bytes(self.certificate_bytes())
+        previous = SoftwarePublisherRecord.objects.create(
+            friendly_name='Previous signer', created_by=self.admin, reason='Current production signer',
+            **old_metadata)
+        response = self.client.post(reverse('software-publisher-create'), {
+            'friendly_name': 'Renewed signer', 'reason': 'Certificate renewal',
+            'replaces_id': str(previous.pk),
+            'certificate': SimpleUploadedFile('renewed.cer', self.certificate_bytes()),
+        })
+        self.assertEqual(response.status_code, 201, response.content)
+        renewed = SoftwarePublisherRecord.objects.get(pk=response.json()['item']['id'])
+        self.assertEqual(renewed.replaces_id, previous.pk)
+        self.assertEqual(renewed.status, SoftwarePublisherRecord.STATUS_DRAFT)
+        self.assertTrue(AuditEvent.objects.filter(
+            event_type='software_publisher.created', actor_name=self.admin.get_username(),
+            metadata__replaces_id=str(previous.pk)).exists())
 
     def test_endpoint_grant_uses_uuid_and_machine_id_and_duplicate_identity_is_rejected(self):
         now = timezone.now()

@@ -73,7 +73,7 @@
                 <label class="software-form-field"><span>Nome amigável <b>*</b></span><input name="friendly_name" maxlength="180" required></label>
                 <label class="software-form-field"><span>Certificado público de code signing (PEM/DER)</span><input name="certificate" type="file" accept=".cer,.crt,.pem,.der,application/x-pem-file"><small>Somente certificado público; chaves privadas não são aceitas.</small></label>
                 <label class="software-form-field"><span>PEM público extraído do instalador</span><textarea name="certificate_pem" rows="5" maxlength="65536" placeholder="Um certificado candidato pode ser copiado do drawer do instalador."></textarea><small>Metadados extraídos do PE não comprovam uma assinatura Authenticode válida.</small></label>
-                <label class="software-form-field"><span>Substitui publisher (UUID, opcional)</span><input name="replaces_id" inputmode="text"></label>
+                <label class="software-form-field"><span>Substitui ou renova registro (opcional)</span><select name="replaces_id" data-publisher-replacement><option value="">Cadastro inicial</option></select><small>O novo certificado ficará em rascunho e precisará de aprovação independente.</small></label>
                 <label class="software-form-field"><span>Motivo <b>*</b></span><input name="reason" maxlength="500" required></label>
                 <div class="software-form-actions"><button class="refresh-button" type="submit">Cadastrar para revisão</button></div>
                 <p class="software-form-message" data-publisher-create-message role="status"></p>
@@ -91,4 +91,4 @@
 </main>
 {% endblock %}
 
-{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-03c-p-2"></script>{% endblock %}
+{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-03c-p-3"></script>{% endblock %}
