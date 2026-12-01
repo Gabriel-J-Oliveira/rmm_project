@@ -1025,3 +1025,32 @@ body.page-endpoint-detail .endpoint-winrm-local-details > div {
         width: max-content;
     }
 }
+
+body.page-endpoint-detail .endpoint-native-action-dialog {
+    width: min(520px, calc(100vw - 24px));
+    max-height: min(82vh, 720px);
+    padding: 20px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel, #10121d);
+    color: var(--text-primary);
+}
+
+body.page-endpoint-detail .endpoint-native-action-dialog::backdrop { background: rgb(5 8 16 / 64%); }
+body.page-endpoint-detail .endpoint-native-action-dialog h2 { margin: 0 0 8px; font-size: 18px; }
+body.page-endpoint-detail .endpoint-native-action-dialog > p { margin: 0 0 16px; color: var(--text-secondary); font-size: 13px; }
+body.page-endpoint-detail .endpoint-native-action-fields { display: grid; gap: 14px; }
+body.page-endpoint-detail .native-action-field { display: grid; gap: 6px; color: var(--text-primary); font-size: 13px; }
+body.page-endpoint-detail .native-action-field[hidden] { display: none; }
+body.page-endpoint-detail .native-action-field input:not([type="checkbox"]),
+body.page-endpoint-detail .native-action-field select {
+    width: 100%; min-width: 0; padding: 9px; border: 1px solid var(--border);
+    border-radius: 6px; background: var(--panel, #10121d); color: var(--text-primary); font: inherit;
+}
+body.page-endpoint-detail .native-action-field input[type="checkbox"] { justify-self: start; }
+body.page-endpoint-detail .native-action-field :is(input, select):focus-visible,
+body.page-endpoint-detail .endpoint-native-action-dialog button:focus-visible {
+    outline: 2px solid var(--soft-purple); outline-offset: 2px;
+}
+body.page-endpoint-detail .endpoint-native-action-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+body.page-endpoint-detail .endpoint-native-action-footer button { max-width: 100%; }

@@ -355,9 +355,12 @@ def create_internal_job(operator, endpoint_id, kind, payload, *, request_id=''):
         raise ValueError('capability_unconfirmed')
     if endpoint.jobs.filter(status__in=('queued','sent','running')).exists():
         raise ValueError('job_conflict')
+    from .native_actions import get_action
+    action = get_action(kind)
     job=AgentJob.objects.create(endpoint=endpoint,job_type=kind,payload=payload,
         created_by=operator.get_username(),correlation_id=request_id,
-        expires_at=timezone.now()+timedelta(minutes=15))
+        expires_at=timezone.now()+timedelta(minutes=15),
+        timeout_seconds=action.timeout_seconds if action and 'manual' in action.execution_modes else None)
     create_audit_event(event_type='job.created',title='Job interno autorizado',description=kind,
         endpoint=endpoint,actor_type=AuditEvent.ACTOR_USER,actor_name=operator.get_username(),
         metadata={'job_id':str(job.pk),'job_type':kind,'schema_version':payload.get('schema_version',1),

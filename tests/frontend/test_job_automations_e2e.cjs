@@ -14,6 +14,12 @@ let phase='initialization';
         const context=await browser.newContext({viewport:{width:1920,height:1080}});
         await context.addCookies([{name:'sessionid',value:process.env.NIGHTOWL_E2E_SESSION,url:server}]);
         const page=await context.newPage();
+        const apiFailures=[];
+        page.on('response',response=>{
+            if(response.url().includes('/jobs/automations/') && response.request().method()==='POST' && !response.ok()){
+                apiFailures.push({status:response.status(),url:new URL(response.url()).pathname});
+            }
+        });
         page.on('dialog',dialog=>dialog.accept());
         const root=path.resolve(__dirname,'../..');
         await page.route('**/*',async route=>{
@@ -31,11 +37,34 @@ let phase='initialization';
         assert.equal(await page.locator('.nav-item[href="/jobs/?tab=automations"]').evaluate(n=>n.classList.contains('active')),true);
         assert.equal(await panel.locator('table').first().locator('thead th').count(),7);
         phase='targets';
+        const rendered=await page.evaluate(()=>{
+            const container=document.createElement('div');
+            const schema={type:'object',required:['label','limit','enabled','mode','targets'],properties:{
+                label:{type:'string',title:'Label',minLength:2,default:'ok'},
+                limit:{type:'integer',title:'Limit',minimum:1,maximum:5,default:3},
+                enabled:{type:'boolean',title:'Enabled',default:true},
+                mode:{type:'enum',title:'Mode',choices:['safe','full'],default:'safe'},
+                targets:{type:'multiselect',title:'Targets',choices:['a','b'],default:['b'],minItems:1},
+                detail:{type:'string',title:'Detail',visible_when:[{field:'mode',equals:'full'}]}
+            }};
+            window.NightOwlNativeActionForm.render(container,schema);
+            const before=container.querySelector('[data-native-field="detail"]').hidden;
+            container.querySelector('[data-native-field="mode"] select').value='full';
+            container.querySelector('[data-native-field="mode"] select').dispatchEvent(new Event('change',{bubbles:true}));
+            container.querySelector('[data-native-field="detail"] input').value='conditional';
+            return {before,after:!container.querySelector('[data-native-field="detail"]').hidden,
+                values:window.NightOwlNativeActionForm.read(container,schema)};
+        });
+        assert.equal(rendered.before,true,'Conditional fields should start hidden');
+        assert.equal(rendered.after,true,'Conditional fields should appear when their condition matches');
+        assert.deepEqual(rendered.values,{label:'ok',limit:3,enabled:true,mode:'full',targets:['b'],detail:'conditional'});
         await page.waitForFunction(()=>document.querySelectorAll('[name="targets"] option').length>=2);
+        await page.waitForFunction(()=>document.querySelector('[data-native-action-select] option[value="collect_logs"]'));
         const ids=await form.locator('[name="targets"] option').evaluateAll(nodes=>nodes.slice(0,2).map(n=>n.value));
         const name='<img src=x onerror=alert(1)> Automation';
         await form.locator('[name="name"]').fill(name);
         await form.locator('[name="job_type"]').selectOption('collect_logs');
+        await form.locator('[data-native-field="max_lines"] [data-native-input]').fill('24');
         await form.locator('[name="kind"]').selectOption('once');
         await form.locator('[name="timezone"]').fill('UTC');
         await form.locator('[name="starts_at"]').fill(new Date(Date.now()+600000).toISOString().slice(0,16));
@@ -43,7 +72,11 @@ let phase='initialization';
         phase='create_future';
         await form.locator('button[type="submit"]').click();
         const row=panel.locator('[data-automation-definitions] tr').filter({hasText:name});
-        await row.waitFor();
+        try{await row.waitFor({timeout:10000});}
+        catch(error){
+            const message=await panel.locator('[data-automation-message]').textContent();
+            throw new Error(`Future policy was not rendered; UI message=${JSON.stringify(message)}; API failures=${JSON.stringify(apiFailures)}; ${error.message}`);
+        }
         assert((await row.innerText()).includes('Sem execução registrada'),'New future policy must not display a fabricated execution result');
         assert.equal(await panel.locator('img').count(),0,'Untrusted names must remain text');
         await row.getByRole('button',{name:'Pausar',exact:true}).click();

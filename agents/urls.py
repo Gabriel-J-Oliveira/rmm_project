@@ -19,6 +19,7 @@ from .telemetry_live import LiveOperatorView, LiveAgentControlView, LiveAgentPoi
 from .job_control import AgentJobSignalView, AgentJobStartedView
 from .terminal_sessions import TerminalOperatorView, TerminalCancelView, TerminalAgentPollView, TerminalOperatorStatusView, TerminalOperatorConnectView, TerminalAgentConsentView, AdminTerminalGrantView
 from .operational_actions import OperationalActionView
+from .native_actions import NativeActionCatalogView
 from .script_library import ApprovedScriptCatalogView
 from .service_manager import ServiceManagerAvailabilityView, ServiceManagerJobView, ServiceManagerActionView
 from .software_operation_views import AgentSoftwareOperationArtifactView, AgentSoftwareOperationProfileView
@@ -38,6 +39,8 @@ urlpatterns = [
     path('service-manager/<uuid:endpoint_id>/actions/', ServiceManagerActionView.as_view(), name='service-manager-action-create'),
     path('service-manager/<uuid:endpoint_id>/actions/<uuid:job_id>/', ServiceManagerActionView.as_view(), name='service-manager-action-status'),
     path('operational-actions/<uuid:endpoint_id>/', OperationalActionView.as_view(), name='operational-action-create'),
+    path('native-actions/', NativeActionCatalogView.as_view(), name='native-action-catalog'),
+    path('native-actions/<uuid:endpoint_id>/', NativeActionCatalogView.as_view(), name='native-action-catalog-endpoint'),
     path('jobs/signal/', AgentJobSignalView.as_view(), name='agent-jobs-signal'),
     path('jobs/<uuid:job_id>/started/', AgentJobStartedView.as_view(), name='agent-jobs-started'),
     path('telemetry/control/', LiveAgentControlView.as_view(), name='agent-telemetry-control'),
