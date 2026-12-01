@@ -585,7 +585,7 @@ public sealed class Worker : BackgroundService
         AgentHeartbeatPayload payload = _collector.BuildHeartbeat(config);
         // Keep the historical spelling for mixed-version capability consumers.
         payload.Agent["capabilities"] = config.AllowedJobTypes
-            .Where(type => type is "configure_telemetry" or "collect_services" || type == "install_software" && config.SoftwareInstallEnabled)
+            .Where(type => type is "configure_telemetry" or "collect_services" or "collect_printers" || type == "install_software" && config.SoftwareInstallEnabled)
             .Concat(SoftwareInstallation.Capabilities(config))
             .Concat(SoftwareInstallation.ExeCapabilities(config))
             .Concat(SoftwarePublisherPolicyStore.SyncCapability(config))
@@ -595,6 +595,8 @@ public sealed class Worker : BackgroundService
                 ? new[] { "verified_agent_removal:1" } : Array.Empty<string>())
             .Concat(config.AllowedJobTypes.Contains("collect_services", StringComparer.Ordinal)
                 ? new[] { "collect_services_paged:2", "collect_services_paged:3" } : Array.Empty<string>())
+            .Concat(config.AllowedJobTypes.Contains("collect_printers", StringComparer.Ordinal)
+                ? new[] { "collect_printer_inventory:1" } : Array.Empty<string>())
             .Concat(config.RemoteTerminalTransportEnabled ? new[] { "remote_terminal_transport:1" } : Array.Empty<string>())
             .Concat(config.RemoteTerminalTransportEnabled && config.TerminalAdministrativeAuthenticationEnabled ? new[] { "remote_terminal_admin_auth:1" } : Array.Empty<string>())
             .Concat(config.RemoteTerminalTransportEnabled && config.TerminalConPtyEnabled && TerminalIdentity.ServiceGateOpen(config) && !string.IsNullOrEmpty(config.TerminalAuthorizedUserSid) &&

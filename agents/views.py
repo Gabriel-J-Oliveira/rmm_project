@@ -937,6 +937,10 @@ def _collection_payload_has_semantic_content(job_type, collection):
         return bool({'reboot_pending', 'reboot_pending_reasons', 'pending_updates_count',
                      'installed_hotfixes', 'installed_hotfix_count',
                      'last_windows_update_check', 'last_windows_update_install'} & collection.keys())
+    if job_type == AgentJob.TYPE_COLLECT_PRINTERS:
+        return (collection.get('schema_version') == 1 and collection.get('read_only') is True
+                and collection.get('collection_status') in {'available', 'not_present', 'unavailable', 'partial', 'failed'}
+                and isinstance(collection.get('printers'), list))
     return False
 
 
@@ -1701,11 +1705,15 @@ class AgentJobsPullView(APIView):
                         actor_name='Sistema', endpoint=machine,
                         metadata={'job_id': str(job.pk), 'job_type': job.job_type})
                     continue
-            elif (job.job_type == 'collect_services'
+            elif (job.job_type in ('collect_services', AgentJob.TYPE_COLLECT_PRINTERS)
                   or (job.job_type == 'install_software'
                       and not (isinstance(job.payload, dict) and job.payload.get('schema_version') == 2))):
+                if job.job_type == AgentJob.TYPE_COLLECT_PRINTERS and not protocol_v2:
+                    continue
                 from .internal_jobs import validate_internal_payload, internal_capability, required_internal_capability
-                flag = 'NIGHTOWL_SERVICE_COLLECTION_ENABLED' if job.job_type=='collect_services' else 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED'
+                flag = ({'collect_services': 'NIGHTOWL_SERVICE_COLLECTION_ENABLED',
+                         AgentJob.TYPE_COLLECT_PRINTERS: 'NIGHTOWL_PRINTER_INVENTORY_ENABLED'}
+                        .get(job.job_type, 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED'))
                 if job.job_type == 'collect_services':
                     from .service_collection_policy import service_collection_endpoint_allowed
                     allowed, _ = service_collection_endpoint_allowed(
@@ -1907,7 +1915,7 @@ class AgentJobsResultView(APIView):
             if job is not None and job_status == AgentJob.STATUS_COMPLETED:
                 if job.job_type in {AgentJob.TYPE_FORCE_INVENTORY, AgentJob.TYPE_COLLECT_DISKS,
                                     AgentJob.TYPE_COLLECT_SOFTWARE, AgentJob.TYPE_COLLECT_SECURITY,
-                                    AgentJob.TYPE_WINDOWS_UPDATE_SCAN}:
+                                    AgentJob.TYPE_WINDOWS_UPDATE_SCAN, AgentJob.TYPE_COLLECT_PRINTERS}:
                     result = _payload_result(payload)
                     validate_runtime_identity(machine, result)
                     if isinstance(result.get('output'), dict):
@@ -2083,7 +2091,7 @@ class AgentJobsResultView(APIView):
                     validate_completion(job, _payload_result(payload))
                 except ValueError:
                     return Response({'error': 'action_confirmation_invalid'}, status=400)
-            if job.job_type in ('collect_services', 'install_software') and incoming_status == AgentJob.STATUS_COMPLETED:
+            if job.job_type in ('collect_services', AgentJob.TYPE_COLLECT_PRINTERS, 'install_software') and incoming_status == AgentJob.STATUS_COMPLETED:
                 from .internal_jobs import validate_internal_completion
                 try:
                     validate_internal_completion(job,_payload_result(payload))
@@ -2232,6 +2240,7 @@ class AgentJobsResultView(APIView):
                     AgentJob.TYPE_COLLECT_SECURITY: 'security',
                     AgentJob.TYPE_COLLECT_SOFTWARE: 'software',
                     AgentJob.TYPE_WINDOWS_UPDATE_SCAN: 'patches',
+                    AgentJob.TYPE_COLLECT_PRINTERS: 'printer_inventory',
                 }.get(job.job_type)
                 if collection_type:
                     try:

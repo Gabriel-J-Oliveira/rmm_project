@@ -97,6 +97,14 @@ def validate_internal_payload(kind, value):
             type(limit) is not int or not 1<=limit<=100 or type(details) is not bool):
             raise ValueError('invalid_service_query')
         return {'names':names,'limit':limit,'include_details':details}
+    if kind == 'collect_printers':
+        if set(value) != {'schema_version', 'endpoint_machine_id'}:
+            raise ValueError('invalid_fields')
+        if (type(value.get('schema_version')) is not int or value['schema_version'] != 1
+                or not isinstance(value.get('endpoint_machine_id'), str)
+                or not 1 <= len(value['endpoint_machine_id']) <= 255):
+            raise ValueError('invalid_printer_inventory_query')
+        return dict(value)
     if kind == 'install_software':
         if value.get('schema_version') == 2:
             allowed = {
@@ -177,6 +185,8 @@ def validate_internal_payload(kind, value):
 
 
 def required_internal_capability(kind, payload):
+    if kind == 'collect_printers':
+        return 'collect_printer_inventory:1'
     if kind == 'sync_software_publisher_policy':
         return 'software_publisher_policy_sync:1'
     if kind == 'install_software' and isinstance(payload, dict) and payload.get('schema_version') == 2:
@@ -203,7 +213,7 @@ def required_internal_capability(kind, payload):
 
 def internal_capability(endpoint,kind):
     heartbeat=InventorySnapshot.objects.filter(machine=endpoint,raw_payload__snapshot_source='heartbeat',
-        received_at__gte=timezone.now()-timedelta(minutes=15)).order_by('-received_at').first()
+        received_at__gte=timezone.now()-timedelta(minutes=15)).order_by('-received_at', '-created_at', '-pk').first()
     raw=heartbeat.raw_payload if heartbeat else {}
     agent=raw.get('agent') if isinstance(raw.get('agent'),dict) else {}
     return (not endpoint.has_terminal_lifecycle and raw.get('machine_id')==endpoint.machine_id and
@@ -315,6 +325,9 @@ def validate_internal_completion(job,result):
         elif (output.get('schema_version')!=1 or output.get('read_only') is not True or not isinstance(rows,list) or
               len(rows)>job.payload.get('limit',50) or any(not isinstance(row,dict) or not isinstance(row.get('name'),str) for row in rows)):
             raise ValueError('service_confirmation_invalid')
+    elif job.job_type == 'collect_printers':
+        from .printer_inventory_contract import validate_printer_inventory_result
+        validate_printer_inventory_result(job, output)
     elif job.job_type == 'sync_software_publisher_policy':
         payload = job.payload if isinstance(job.payload, dict) else {}
         if (output.get('schema_version') != 1 or output.get('status') != 'applied'
@@ -336,7 +349,8 @@ def validate_internal_completion(job,result):
 def create_internal_job(operator, endpoint_id, kind, payload, *, request_id=''):
     if not is_nightowl_technical_user(operator) or not operator.has_perm('agents.add_agentjob'):
         raise PermissionError('job_creation_forbidden')
-    flag = 'NIGHTOWL_SERVICE_COLLECTION_ENABLED' if kind=='collect_services' else 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED'
+    flag = {'collect_services': 'NIGHTOWL_SERVICE_COLLECTION_ENABLED',
+            'collect_printers': 'NIGHTOWL_PRINTER_INVENTORY_ENABLED'}.get(kind, 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED')
     if not getattr(settings,flag,False):
         raise ValueError('internal_job_disabled')
     endpoint=AgentMachine.objects.select_for_update().get(pk=endpoint_id)
@@ -350,6 +364,8 @@ def create_internal_job(operator, endpoint_id, kind, payload, *, request_id=''):
         raise ValueError('identity_unavailable')
     payload = validate_internal_payload(kind, payload)
     if kind == 'collect_services' and payload.get('schema_version') in {2, 3} and payload['endpoint_machine_id'] != endpoint.machine_id:
+        raise ValueError('identity_unavailable')
+    if kind == 'collect_printers' and payload['endpoint_machine_id'] != endpoint.machine_id:
         raise ValueError('identity_unavailable')
     if not internal_capability(endpoint,required_internal_capability(kind,payload)):
         raise ValueError('capability_unconfirmed')

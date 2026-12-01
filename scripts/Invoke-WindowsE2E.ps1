@@ -161,6 +161,28 @@ try {
         Remove-Item Env:NIGHTOWL_E2E_ARTIFACT_DIR -ErrorAction SilentlyContinue
         if ($serviceManagerProcess.ExitCode -ne 0) { throw "Service manager browser E2E failed with exit code $($serviceManagerProcess.ExitCode)" }
 
+        # Printer inventory uses only a synthetic, read-only browser fixture.
+        # Its refresh API is intercepted by the browser test and creates no AgentJob.
+        $printerInventoryWork = Join-Path $work 'printer-inventory-artifacts'
+        $env:NIGHTOWL_E2E_ARTIFACT_DIR = $printerInventoryWork
+        $printerInventoryArguments = @('manage.py', 'test',
+            'agents.test_printer_inventory.PrinterInventoryBrowserTests.test_endpoint_printer_inventory_responsive_real_ui',
+            '--testrunner', 'agents.ci_runner.WindowsBrowserE2ERunner', '--noinput', '--verbosity', '2')
+        $printerInventoryProcess = Start-Process -FilePath $python -ArgumentList $printerInventoryArguments -Credential $credential -LoadUserProfile `
+            -WorkingDirectory $env:GITHUB_WORKSPACE -RedirectStandardOutput $out -RedirectStandardError $err -Wait -PassThru
+        Get-Content $out
+        Get-Content $err
+        $printerInventoryImages = Join-Path $printerInventoryWork 'nightowl-printer-inventory'
+        $printerInventoryTarget = Join-Path $env:RUNNER_TEMP 'nightowl-printer-inventory'
+        New-Item -ItemType Directory -Path $printerInventoryTarget -Force | Out-Null
+        if ($printerInventoryProcess.ExitCode -eq 0) {
+            $images = @(Get-ChildItem -LiteralPath $printerInventoryImages -Filter '*.png' -File -ErrorAction Stop)
+            if ($images.Count -ne 2) { throw 'Printer inventory browser E2E did not produce both expected viewport screenshots' }
+            Copy-Item -LiteralPath $images.FullName -Destination $printerInventoryTarget -Force
+        }
+        Remove-Item Env:NIGHTOWL_E2E_ARTIFACT_DIR -ErrorAction SilentlyContinue
+        if ($printerInventoryProcess.ExitCode -ne 0) { throw "Printer inventory browser E2E failed with exit code $($printerInventoryProcess.ExitCode)" }
+
         # Asset records are exercised against a real Django live server and
         # isolated synthetic database; no real endpoint or agent is contacted.
         $assetRecordsArguments = @('manage.py', 'test',
