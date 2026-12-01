@@ -2599,9 +2599,14 @@ def build_mock_endpoint_detail_context(pk):
         'related_tickets': [],
         'patch_rows': build_endpoint_patch_rows(endpoint),
         'task_rows': build_endpoint_task_rows(endpoint),
+        'can_view_printer_inventory': False,
+        'can_request_printer_inventory': False,
+        'printer_inventory': None,
+        'printer_inventory_collected_at': None,
+        'printer_inventory_received_at': None,
+        'printer_inventory_stale': True,
+        'printer_inventory_preview': True,
     }
-
-
 def _iso_or_none(value):
     if not value:
         return None
@@ -3859,6 +3864,29 @@ def endpoint_detail(request, pk):
         'patch_rows': build_endpoint_patch_rows(endpoint),
         'task_rows': build_endpoint_task_rows(endpoint),
     }
+    printer_user = request.user
+    context['can_view_printer_inventory'] = bool(
+        printer_user.is_authenticated and printer_user.is_active
+        and is_nightowl_technical_user(printer_user)
+        and printer_user.has_perm('agents.view_agentmachine')
+        and printer_user.has_perm('agents.view_agentjob')
+    )
+    context['can_request_printer_inventory'] = bool(
+        context['can_view_printer_inventory'] and printer_user.has_perm('agents.add_agentjob')
+    )
+    context['printer_inventory'] = None
+    context['printer_inventory_collected_at'] = None
+    context['printer_inventory_received_at'] = None
+    context['printer_inventory_stale'] = True
+    context['printer_inventory_preview'] = False
+    if context['can_view_printer_inventory']:
+        from agents.printer_inventory import get_saved_printer_inventory
+        (context['printer_inventory'], context['printer_inventory_collected_at'],
+         context['printer_inventory_received_at']) = get_saved_printer_inventory(endpoint)
+        context['printer_inventory_stale'] = bool(
+            not context['printer_inventory_collected_at']
+            or context['printer_inventory_collected_at'] < timezone.now() - timedelta(days=7)
+        )
     context['winrm_recovery_available'] = bool(
         request.is_secure() and request.user.is_authenticated and request.user.is_active
         and (request.user.is_staff or request.user.is_superuser)
@@ -4420,7 +4448,9 @@ def endpoint_job_create(request, pk, *, noc_alert=None, noc_job_type=None):
         'configure_telemetry': AgentJob.TYPE_CONFIGURE_TELEMETRY,
     }
     selected_type = noc_job_type or action_map.get(action) or action_map.get(job_type) or job_type
-    allowed_types = {choice[0] for choice in AgentJob.TYPE_CHOICES} - {'collect_services', 'install_software', 'operational_action'}
+    allowed_types = {choice[0] for choice in AgentJob.TYPE_CHOICES} - {
+        'collect_services', 'collect_printers', 'install_software', 'operational_action'
+    }
     if selected_type not in allowed_types:
         return JsonResponse(
             {

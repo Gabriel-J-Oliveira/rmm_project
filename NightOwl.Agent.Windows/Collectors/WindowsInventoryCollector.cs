@@ -1162,7 +1162,7 @@ try { foreach ($path in @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Servi
         public void Dispose() { JobCancellation.Value=_previous; }
     }
 
-    private static object? RunPowerShellJson(string script, int timeoutSeconds)
+    internal static object? RunPowerShellJson(string script, int timeoutSeconds)
     {
         string command = "$ErrorActionPreference='SilentlyContinue'; " + script + " | ConvertTo-Json -Depth 8 -Compress";
         string encodedCommand = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));

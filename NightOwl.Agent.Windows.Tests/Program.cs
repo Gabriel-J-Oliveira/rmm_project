@@ -114,6 +114,7 @@ try
     if (args.Contains("--cleanup-baseline", StringComparer.Ordinal)) { CleanupPhase1Tests.Run(baseline: true); return; }
     if (args.Contains("--cleanup-only", StringComparer.Ordinal)) { CleanupPhase1Tests.Run(baseline: false); return; }
     if (args.Contains("--jobs-only", StringComparer.Ordinal)) { await JobRuntimeTests.RunAsync(); return; }
+    if (args.Contains("--printer-inventory-only", StringComparer.Ordinal)) { WindowsPrinterInventoryCollectorTests.Run(); return; }
     if (args.Contains("--jobs-e2e", StringComparer.Ordinal)) { await JobRuntimeTests.ProtocolE2E(); return; }
     if (args.Contains("--continuous-e2e", StringComparer.Ordinal)) { await ContinuousTelemetryTests.ProtocolE2E(); return; }
     if (args.Contains("--continuous-native", StringComparer.Ordinal)) { await ContinuousTelemetryTests.NativeCost(); return; }
@@ -227,6 +228,7 @@ try
     TestTelemetryCollectionCost();
     TestHardwareInventoryV2();
     TestHardwareEnrichmentIsolation();
+    WindowsPrinterInventoryCollectorTests.Run();
 
     Console.WriteLine("NightOwl agent config migration tests passed.");
 }

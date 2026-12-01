@@ -107,6 +107,7 @@ public sealed class AgentConfig
     {
         "ping",
         "collect_services",
+        "collect_printers",
         "collect_logs",
         "collect_disks",
         "collect_software",
