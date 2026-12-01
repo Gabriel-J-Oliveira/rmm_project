@@ -16,21 +16,21 @@ from django.utils import timezone
 
 from config.authz import is_nightowl_technical_user
 from .models import (
-    AgentJob, AgentMachine, AuditEvent, InventorySnapshot, SoftwareDeploymentAttempt,
+    AgentJob, AgentJobResultReceipt, AgentMachine, AuditEvent, InventorySnapshot, SoftwareDeploymentAttempt,
     SoftwareDeploymentCampaign, SoftwareDeploymentSchedulerState, SoftwareDeploymentTarget,
     SoftwarePackageOperation, SoftwarePackageRecord,
 )
 from .software_execution_profiles import operation_is_configured, package_profile_binding_matches
 from .software_operation_contract import (
     ACTIVE_STATES, SoftwareOperationBlocked, create_software_operation_job,
-    prepare_software_operation_snapshot, _artifact_matches,
+    prepare_software_operation_snapshot, software_operation_payload, _artifact_matches,
 )
 
 
 MAX_COHORT_SIZE = 5000
 MAX_REQUEST_BYTES = 1024 * 1024
 CAMPAIGN_PERMISSION = 'agents.execute_softwarepackageoperation'
-RETRYABLE_PREFLIGHT = {'endpoint_offline', 'endpoint_job_conflict'}
+RETRYABLE_PREFLIGHT = {'endpoint_offline', 'endpoint_job_conflict', 'publisher_policy_not_current'}
 SAFE_RETRY_CODES = {'SOFTWARE_DOWNLOAD_FAILED'}
 
 
@@ -53,6 +53,7 @@ class SoftwareCampaignRequest:
     concurrency_limit: int | None = None
     confirmation: bool = False
     reason: str = ''
+    preflight_snapshot_sha256: str = ''
 
 
 def campaign_limits():
@@ -82,6 +83,18 @@ def campaign_limits():
 
 def campaigns_enabled():
     return bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False))
+
+
+def _preflight_snapshot_sha256(preview):
+    # The requested schedule itself is bound by the signed input digest. These
+    # derived timestamps move for an immediate campaign between preview and
+    # confirmation and therefore are intentionally excluded from the snapshot
+    # comparison; all target, identity, eligibility, package and publisher data
+    # remains covered.
+    stable = {key: value for key, value in preview.items()
+              if key not in {'scheduled_at', 'offline_deadline_at'}}
+    canonical = json.dumps(stable, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('utf-8')
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def _actor_can_execute(actor):
@@ -182,8 +195,15 @@ def _preflight_endpoint(actor, endpoint, package, operation, *, now=None, artifa
                 'identity': identity, 'operation_snapshot': {}}
     if (endpoint.status != AgentMachine.STATUS_ONLINE or not endpoint.last_seen_at
             or endpoint.last_seen_at < now - timedelta(minutes=15)):
+        try:
+            from .software_publisher_policy import campaign_operation_policy_snapshot
+            publisher_policy = campaign_operation_policy_snapshot(endpoint, package.package_type, operation)
+        except ValueError as exc:
+            return {'state': SoftwareDeploymentTarget.STATE_BLOCKED,
+                    'reason_code': getattr(exc, 'code', 'publisher_policy_not_authorized'),
+                    'identity': identity, 'operation_snapshot': {}}
         return {'state': SoftwareDeploymentTarget.STATE_WAITING_ONLINE, 'reason_code': 'endpoint_offline',
-                'identity': identity, 'operation_snapshot': {}}
+                'identity': identity, 'operation_snapshot': {'publisher_policy': publisher_policy}}
     try:
         snapshot = prepare_software_operation_snapshot(actor, endpoint.pk, package.pk, operation,
                                                        uuid.uuid4(), _artifact_verified=artifact_verified)
@@ -196,24 +216,36 @@ def _preflight_endpoint(actor, endpoint, package, operation, *, now=None, artifa
             'identity': identity, 'operation_snapshot': snapshot}
 
 
-def _current_software(endpoint_id, *, now=None):
-    """Fresh heartbeat evidence for exact MSI ProductCode and version only."""
+def _current_inventory_snapshot(endpoint, *, now=None):
+    """Return only a fresh inventory heartbeat bound to the endpoint's current identity."""
     now = now or timezone.now()
+    if (not endpoint or not endpoint.machine_id or not endpoint.is_active or endpoint.has_terminal_lifecycle
+            or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).exclude(pk=endpoint.pk).exists()):
+        return None
     snapshot = InventorySnapshot.objects.filter(
-        machine_id=endpoint_id, received_at__gte=now - timedelta(minutes=15),
+        machine=endpoint, received_at__gte=now - timedelta(minutes=15), received_at__lte=now,
         raw_payload__snapshot_source='heartbeat',
     ).order_by('-received_at').first()
+    raw = snapshot.raw_payload if snapshot and isinstance(snapshot.raw_payload, dict) else {}
+    if not snapshot or raw.get('machine_id') != endpoint.machine_id:
+        return None
+    return snapshot
+
+
+def _current_software(endpoint, *, now=None):
+    """Fresh, identity-bound heartbeat software inventory; never trust a stale machine ID."""
+    snapshot = _current_inventory_snapshot(endpoint, now=now)
     if not snapshot or not isinstance(snapshot.installed_software, list):
         return None
     return snapshot.installed_software
 
 
-def _already_satisfied(endpoint_id, package, operation, *, now=None):
+def _already_satisfied(endpoint, package, operation, *, now=None):
     profile = package.execution_profile if isinstance(package.execution_profile, dict) else {}
     detection = profile.get('detection') if isinstance(profile.get('detection'), dict) else {}
     if package.package_type != SoftwarePackageRecord.TYPE_MSI or detection.get('method') != 'msi_product_code':
         return False
-    current = _current_software(endpoint_id, now=now)
+    current = _current_software(endpoint, now=now)
     if current is None:
         return False
     code = str(detection.get('product_code', '')).casefold().strip('{}')
@@ -221,7 +253,55 @@ def _already_satisfied(endpoint_id, package, operation, *, now=None):
                       and str(item.get('product_code', '')).casefold().strip('{}') == code), None)
     if operation in {'install', 'update'}:
         return bool(installed and str(installed.get('version', '')) == str(profile.get('expected_version', '')))
+    if operation == 'uninstall':
+        # A fresh complete inventory with no exact ProductCode is positive
+        # evidence of the desired absent state.
+        return installed is None
     return False
+
+
+def _reconcile_inconclusive_inventory(target, now):
+    """Close an ambiguous attempt only when fresh identity-bound inventory proves state."""
+    if target.state != SoftwareDeploymentTarget.STATE_INCONCLUSIVE:
+        return False
+    snapshot = target.last_result_snapshot if isinstance(target.last_result_snapshot, dict) else {}
+    if snapshot.get('reconciliation_closed') is True:
+        return False
+    job_status = snapshot.get('job_status')
+    if job_status not in {AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED, AgentJob.STATUS_EXPIRED}:
+        return False
+    endpoint = target.endpoint
+    if (not endpoint or endpoint.pk != target.endpoint_uuid_snapshot
+            or endpoint.machine_id != target.machine_id_snapshot):
+        return False
+    inventory = _current_inventory_snapshot(endpoint, now=now)
+    if inventory is None:
+        return False
+    profile = target.campaign.package.execution_profile if isinstance(target.campaign.package.execution_profile, dict) else {}
+    detection = profile.get('detection') if isinstance(profile.get('detection'), dict) else {}
+    if target.campaign.package.package_type != SoftwarePackageRecord.TYPE_MSI \
+            or detection.get('method') != 'msi_product_code':
+        return False
+    if not _already_satisfied(endpoint, target.campaign.package, target.campaign.operation, now=now):
+        return False
+    attempt = target.attempts.order_by('-ordinal').first()
+    evidence = {
+        'source': 'fresh_heartbeat_inventory', 'snapshot_id': str(inventory.pk),
+        'received_at': inventory.received_at.isoformat(), 'endpoint_uuid': str(endpoint.pk),
+        'machine_id': endpoint.machine_id, 'product_code': detection.get('product_code'),
+        'expected_version': profile.get('expected_version'),
+    }
+    if attempt:
+        attempt.outcome = 'already_satisfied'
+        attempt.reason_code = 'desired_state_confirmed_by_inventory'
+        attempt.result_snapshot = {**(attempt.result_snapshot or {}), 'reconciliation_evidence': evidence}
+        attempt.reconciled_at = now
+        attempt.save(update_fields=['outcome', 'reason_code', 'result_snapshot', 'reconciled_at'])
+    target.last_result_snapshot = {**snapshot, 'reconciliation_evidence': evidence}
+    target.save(update_fields=['last_result_snapshot', 'updated_at'])
+    _set_target(target, SoftwareDeploymentTarget.STATE_ALREADY_SATISFIED,
+                reason_code='desired_state_confirmed_by_inventory', finish=True, now=now)
+    return True
 
 
 def _package_snapshot(package):
@@ -274,7 +354,7 @@ def preview_software_deployment(actor, *, package_id, operation, endpoint_ids, s
         preflight = _preflight_endpoint(actor, endpoint, package, operation, now=now,
                                        artifact_verified=artifact_verified)
         if (endpoint and preflight['state'] == SoftwareDeploymentTarget.STATE_QUEUED
-                and _already_satisfied(endpoint.pk, package, operation, now=now)):
+                and _already_satisfied(endpoint, package, operation, now=now)):
             preflight = {**preflight, 'state': SoftwareDeploymentTarget.STATE_ALREADY_SATISFIED,
                          'reason_code': 'desired_state_already_confirmed'}
         targets.append({
@@ -308,7 +388,7 @@ def _audit_campaign(campaign, actor_name, event_type, reason='', metadata=None):
 @transaction.atomic
 def create_software_deployment_campaign(actor, *, request_id, package_id, operation, endpoint_ids,
                                         scheduled_at=None, timezone_name=None, concurrency_limit=None,
-                                        confirmation=False, reason=''):
+                                        confirmation=False, reason='', preflight_snapshot_sha256=''):
     if not _actor_can_execute(actor):
         raise PermissionDenied(CAMPAIGN_PERMISSION)
     if not confirmation:
@@ -347,6 +427,10 @@ def create_software_deployment_campaign(actor, *, request_id, package_id, operat
         scheduled_at=scheduled_at, timezone_name=timezone_name,
         concurrency_limit=concurrency_limit,
     )
+    expected_preflight = str(preflight_snapshot_sha256 or '').strip().lower()
+    if (expected_preflight and (len(expected_preflight) != 64
+            or expected_preflight != _preflight_snapshot_sha256(preview))):
+        raise SoftwareCampaignError('campaign_preflight_snapshot_changed', 409)
     if package.pk != uuid.UUID(preview['package']['package_uuid']) or _package_snapshot(package) != preview['package']:
         raise SoftwareCampaignError('package_changed_during_campaign_confirmation', 409)
     scheduled = datetime.fromisoformat(preview['scheduled_at']).astimezone(dt_timezone.utc)
@@ -422,11 +506,76 @@ def _set_target(target, state, *, reason_code='', finish=False, now=None):
         _audit_target(target, 'software_campaign.target_state_changed', reason_code, {'state': state})
 
 
+def _validated_download_retry_evidence(target, attempt, now, *, expected=None):
+    """Stable-style proof: exact failed job, immutable binding and conflict-free receipt."""
+    job = (AgentJob.objects.select_for_update().select_related('endpoint').filter(pk=attempt.job_id).first()
+           if attempt and attempt.job_id else None)
+    endpoint = target.endpoint
+    if (not job or not endpoint or job.status != AgentJob.STATUS_FAILED
+            or not job.dispatched_at or not job.result_received_at or not job.result_id
+            or job.job_type != AgentJob.TYPE_INSTALL_SOFTWARE
+            or job.endpoint_id != target.endpoint_uuid_snapshot
+            or endpoint.pk != target.endpoint_uuid_snapshot
+            or endpoint.machine_id != target.machine_id_snapshot
+            or not endpoint.machine_id
+            or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).exclude(pk=endpoint.pk).exists()):
+        return None
+    try:
+        operation = job.software_operation
+    except (AttributeError, SoftwarePackageOperation.DoesNotExist):
+        return None
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    snapshot = operation.snapshot if isinstance(operation.snapshot, dict) else {}
+    campaign = target.campaign
+    if (attempt.job_uuid_snapshot != job.pk or attempt.request_id != operation.request_id
+            or str(job.correlation_id or '') != str(operation.request_id)
+            or operation.endpoint_uuid_snapshot != target.endpoint_uuid_snapshot
+            or operation.machine_id_snapshot != target.machine_id_snapshot
+            or operation.package_id != campaign.package_id or operation.operation != campaign.operation
+            or snapshot.get('endpoint') != {'uuid': str(target.endpoint_uuid_snapshot),
+                                            'machine_id': target.machine_id_snapshot}
+            or snapshot.get('package', {}).get('uuid') != str(campaign.package_id)
+            or snapshot.get('package', {}).get('artifact_sha256') != campaign.package_snapshot.get('artifact_sha256')
+            or snapshot.get('package', {}).get('profile_sha256') != campaign.package_snapshot.get('profile_sha256')
+            or payload != software_operation_payload(operation)):
+        return None
+    output = _job_output(job)
+    code = str(output.get('error_code') or job.error_code or '').strip().upper()
+    if output.get('phase') != 'download' or code not in SAFE_RETRY_CODES:
+        return None
+    receipts = list(AgentJobResultReceipt.objects.select_for_update().filter(
+        job=job, endpoint_id=endpoint.pk).order_by('received_at'))
+    if len(receipts) != 1:
+        return None
+    receipt = receipts[0]
+    first = receipt.first_payload if isinstance(receipt.first_payload, dict) else {}
+    first_result = first.get('result') if isinstance(first.get('result'), dict) else {}
+    first_output = first_result.get('output') if isinstance(first_result.get('output'), dict) else {}
+    receipt_code = str(first.get('error_code') or first_result.get('error_code')
+                       or first_output.get('error_code') or '').strip().upper()
+    if (receipt.result_id != job.result_id or receipt.job_id != job.pk or receipt.endpoint_id != endpoint.pk
+            or receipt.conflict_count or first.get('job_id') != str(job.pk)
+            or str(first.get('status') or '').lower() != AgentJob.STATUS_FAILED
+            or receipt_code != code or first_output.get('phase') != 'download'):
+        return None
+    evidence = {
+        'job_id': str(job.pk), 'operation_id': str(operation.pk), 'request_id': str(operation.request_id),
+        'endpoint_uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id,
+        'result_id': receipt.result_id, 'payload_sha256': receipt.payload_sha256,
+        'error_code': code, 'phase': 'download',
+    }
+    if expected is not None and evidence != expected:
+        return None
+    return evidence
+
+
 def _record_retry_or_failure(target, attempt, job, now):
     output = _job_output(job)
     code = str(output.get('error_code') or job.error_code or '').strip()
     phase = str(output.get('phase') or '').strip()
-    definitely_pre_execution = (phase == 'download' and code in SAFE_RETRY_CODES)
+    retry_evidence = _validated_download_retry_evidence(target, attempt, now)
+    definitely_pre_execution = (phase == 'download' and code.upper() in SAFE_RETRY_CODES
+                                and retry_evidence is not None)
     if definitely_pre_execution and target.retry_count < target.campaign.max_additional_retries:
         delay_index = target.retry_count
         delays = target.campaign.retry_delays_seconds
@@ -435,7 +584,8 @@ def _record_retry_or_failure(target, attempt, job, now):
             attempt.outcome = 'retry_scheduled'
             attempt.reason_code = code or 'recoverable_download_failure'
             attempt.retry_after = retry_at
-            attempt.result_snapshot = {'job_status': job.status, 'error_code': code, 'phase': phase}
+            attempt.result_snapshot = {'job_status': job.status, 'error_code': code, 'phase': phase,
+                                       'retry_evidence': retry_evidence}
             attempt.reconciled_at = now
             attempt.save(update_fields=['outcome', 'reason_code', 'retry_after', 'result_snapshot', 'reconciled_at'])
             target.next_retry_at = retry_at
@@ -445,14 +595,29 @@ def _record_retry_or_failure(target, attempt, job, now):
             target.save(update_fields=['next_retry_at', 'last_error_code', 'last_result_snapshot', 'retry_count', 'updated_at'])
             _set_target(target, SoftwareDeploymentTarget.STATE_RETRY_WAIT, reason_code=code, now=now)
             return
-    attempt.outcome = 'inconclusive' if job.status in {AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED} else 'permanent_failure'
-    attempt.reason_code = code or f'job_{job.status}'
+    ambiguous = (job.status in {AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED} or
+        (job.status == AgentJob.STATUS_EXPIRED and bool(job.dispatched_at)) or
+        (job.status == AgentJob.STATUS_FAILED and phase == 'download'
+         and code.upper() in SAFE_RETRY_CODES and retry_evidence is None))
+    attempt.outcome = 'inconclusive' if ambiguous else 'permanent_failure'
+    attempt.reason_code = ('retry_evidence_invalid' if job.status == AgentJob.STATUS_FAILED
+                           and phase == 'download' and code.upper() in SAFE_RETRY_CODES
+                           and retry_evidence is None else code or f'job_{job.status}')
     attempt.result_snapshot = {'job_status': job.status, 'error_code': code, 'phase': phase}
     attempt.reconciled_at = now
     attempt.save(update_fields=['outcome', 'reason_code', 'result_snapshot', 'reconciled_at'])
     target.last_error_code = code or f'job_{job.status}'
     target.last_result_snapshot = attempt.result_snapshot
     target.save(update_fields=['last_error_code', 'last_result_snapshot', 'updated_at'])
+    if str(code).upper() == 'SOFTWARE_OPERATION_AUTHORIZATION_REVOKED':
+        attempt.outcome = 'permanent_failure'
+        attempt.reason_code = 'authorization_revoked'
+        attempt.save(update_fields=['outcome', 'reason_code'])
+        target.last_error_code = 'SOFTWARE_OPERATION_AUTHORIZATION_REVOKED'
+        target.save(update_fields=['last_error_code', 'updated_at'])
+        _set_target(target, SoftwareDeploymentTarget.STATE_BLOCKED,
+                    reason_code='authorization_revoked', finish=True, now=now)
+        return
     final_state = (SoftwareDeploymentTarget.STATE_INCONCLUSIVE if attempt.outcome == 'inconclusive'
                    else SoftwareDeploymentTarget.STATE_FAILED)
     _set_target(target, final_state, reason_code=attempt.reason_code, finish=True, now=now)
@@ -467,17 +632,17 @@ def _reconcile_target(target, now):
             _set_target(target, SoftwareDeploymentTarget.STATE_INCONCLUSIVE,
                         reason_code='campaign_job_binding_missing', finish=True, now=now)
         return False
+    if job.dispatched_at:
+        _mark_attempt_dispatched(target, attempt, job, now)
     if job.status == AgentJob.STATUS_QUEUED:
         _set_target(target, SoftwareDeploymentTarget.STATE_QUEUED, now=now)
         return True
     if job.status == AgentJob.STATUS_SENT:
-        attempt.dispatched_at = attempt.dispatched_at or job.dispatched_at or now
-        attempt.save(update_fields=['dispatched_at'])
+        _mark_attempt_dispatched(target, attempt, job, now)
         _set_target(target, SoftwareDeploymentTarget.STATE_SENT, now=now)
         return True
     if job.status == AgentJob.STATUS_RUNNING:
-        attempt.dispatched_at = attempt.dispatched_at or job.dispatched_at or now
-        attempt.save(update_fields=['dispatched_at'])
+        _mark_attempt_dispatched(target, attempt, job, now)
         _set_target(target, SoftwareDeploymentTarget.STATE_RUNNING, now=now)
         return True
     if job.status == AgentJob.STATUS_COMPLETED:
@@ -506,15 +671,30 @@ def _reconcile_target(target, now):
                       AgentJob.STATUS_INVALID_PARAMETERS}:
         if job.status == AgentJob.STATUS_CANCELLED and not job.dispatched_at:
             attempt.outcome = 'cancelled'
-            attempt.reason_code = 'queued_job_cancelled_before_dispatch'
+            if job.error_code == 'SOFTWARE_OPERATION_AUTHORIZATION_REVOKED':
+                attempt.outcome = 'permanent_failure'
+                attempt.reason_code = 'authorization_revoked_before_dispatch'
+            elif job.error_code == 'SOFTWARE_CAMPAIGN_PAUSED':
+                attempt.reason_code = 'campaign_paused_before_dispatch'
+            elif job.error_code == 'SOFTWARE_CAMPAIGN_CANCELLED':
+                attempt.reason_code = 'campaign_cancelled_before_dispatch'
+            else:
+                attempt.outcome = 'inconclusive'
+                attempt.reason_code = 'job_cancelled_without_campaign_action'
             attempt.reconciled_at = now
             attempt.save(update_fields=['outcome', 'reason_code', 'reconciled_at'])
             target.current_job = None
             target.save(update_fields=['current_job', 'updated_at'])
-            if target.campaign.state == SoftwareDeploymentCampaign.STATE_PAUSED:
+            if job.error_code == 'SOFTWARE_OPERATION_AUTHORIZATION_REVOKED':
+                _set_target(target, SoftwareDeploymentTarget.STATE_BLOCKED,
+                            reason_code='authorization_revoked', finish=True, now=now)
+            elif job.error_code == 'SOFTWARE_CAMPAIGN_PAUSED' or target.campaign.state == SoftwareDeploymentCampaign.STATE_PAUSED:
                 _set_target(target, SoftwareDeploymentTarget.STATE_READY, reason_code='campaign_paused', now=now)
-            else:
+            elif job.error_code == 'SOFTWARE_CAMPAIGN_CANCELLED' or target.campaign.state == SoftwareDeploymentCampaign.STATE_CANCEL_REQUESTED:
                 _set_target(target, SoftwareDeploymentTarget.STATE_CANCELLED, reason_code='campaign_cancelled', finish=True, now=now)
+            else:
+                _set_target(target, SoftwareDeploymentTarget.STATE_INCONCLUSIVE,
+                            reason_code='job_cancelled_without_campaign_action', finish=True, now=now)
             return False
         _record_retry_or_failure(target, attempt, job, now)
         target.current_job = None
@@ -523,6 +703,17 @@ def _reconcile_target(target, now):
     _set_target(target, SoftwareDeploymentTarget.STATE_INCONCLUSIVE,
                 reason_code=f'job_state_{job.status}', finish=True, now=now)
     return False
+
+
+def _mark_attempt_dispatched(target, attempt, job, now):
+    if attempt.dispatched_at:
+        return
+    attempt.dispatched_at = job.dispatched_at or now
+    attempt.save(update_fields=['dispatched_at'])
+    # attempt_count counts actual dispatches. Materialized-then-withdrawn jobs
+    # remain in the immutable attempt history but consume no execution attempt.
+    target.attempt_count += 1
+    target.save(update_fields=['attempt_count', 'updated_at'])
 
 
 def _campaign_binding_current(campaign, target, endpoint):
@@ -534,7 +725,7 @@ def _campaign_binding_current(campaign, target, endpoint):
         return False
     package = campaign.package
     snap = campaign.package_snapshot
-    return bool(
+    package_current = bool(
         package.approval_status == SoftwarePackageRecord.STATUS_APPROVED
         and package.approved_at is not None
         and package.approved_at.isoformat() == snap.get('approved_at')
@@ -550,6 +741,30 @@ def _campaign_binding_current(campaign, target, endpoint):
         and package_profile_binding_matches(package)
         and operation_is_configured(package.execution_profile, campaign.operation)
     )
+    if not package_current:
+        return False
+    try:
+        from .software_publisher_policy import (
+            campaign_operation_policy_snapshot, operation_policy_snapshot_still_authorized,
+        )
+        snapshot = _target_publisher_policy_snapshot(target, endpoint, package, campaign.operation)
+        if not isinstance(snapshot, dict):
+            return False
+        return operation_policy_snapshot_still_authorized(
+            endpoint, snapshot, package.package_type, campaign.operation)
+    except ValueError:
+        return False
+
+
+def _target_publisher_policy_snapshot(target, endpoint, package, operation):
+    snapshot = (target.eligibility_snapshot or {}).get('publisher_policy_snapshot')
+    if isinstance(snapshot, dict):
+        return snapshot
+    # Pre-03C-D fixtures and preexisting rows have no captured field. Permit
+    # only unmanaged legacy mode; central trust must have been frozen at preview.
+    from .software_publisher_policy import campaign_operation_policy_snapshot
+    current = campaign_operation_policy_snapshot(endpoint, package.package_type, operation)
+    return current if current.get('mode') == 'legacy' else None
 
 
 def _finish_campaign_if_done(campaign, now):
@@ -568,7 +783,13 @@ def _finish_campaign_if_done(campaign, now):
             campaign.finished_at = now
             campaign.save(update_fields=['state', 'finished_at'])
         return
-    if campaign.state in {SoftwareDeploymentCampaign.STATE_RUNNING, SoftwareDeploymentCampaign.STATE_SCHEDULED} and not active:
+    unresolved_inventory_reconciliation = campaign.targets.filter(
+        state=SoftwareDeploymentTarget.STATE_INCONCLUSIVE,
+        last_result_snapshot__job_status__in=[AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED,
+                                              AgentJob.STATUS_EXPIRED],
+    ).exclude(last_result_snapshot__reconciliation_closed=True).exists()
+    if (campaign.state in {SoftwareDeploymentCampaign.STATE_RUNNING, SoftwareDeploymentCampaign.STATE_SCHEDULED}
+            and not active and not (unresolved_inventory_reconciliation and now < campaign.offline_deadline_at)):
         campaign.state = SoftwareDeploymentCampaign.STATE_COMPLETED
         campaign.finished_at = now
         campaign.save(update_fields=['state', 'finished_at'])
@@ -652,6 +873,21 @@ def process_software_deployment_campaigns(*, limit=None, now=None, dry_run=None)
                     SoftwareDeploymentTarget.STATE_RUNNING]).order_by('created_at', 'pk'))
             for target in targets:
                 _reconcile_target(target, now)
+            for target in campaign.targets.select_for_update(of=('self',)).select_related('endpoint').filter(
+                    state=SoftwareDeploymentTarget.STATE_INCONCLUSIVE).order_by('created_at', 'pk'):
+                if _reconcile_inconclusive_inventory(target, now):
+                    continue
+                last_snapshot = target.last_result_snapshot if isinstance(target.last_result_snapshot, dict) else {}
+                if (not last_snapshot.get('reconciliation_closed')
+                        and last_snapshot.get('job_status') in {AgentJob.STATUS_TIMED_OUT,
+                            AgentJob.STATUS_INTERRUPTED, AgentJob.STATUS_EXPIRED}
+                        and now >= campaign.offline_deadline_at):
+                    target.last_result_snapshot = {**last_snapshot, 'reconciliation_closed': True,
+                                                    'intervention_required': True,
+                                                    'reconciliation_closed_at': now.isoformat()}
+                    target.save(update_fields=['last_result_snapshot', 'updated_at'])
+                    _set_target(target, SoftwareDeploymentTarget.STATE_INCONCLUSIVE,
+                                reason_code='operator_intervention_required', finish=True, now=now)
             if campaign.state == SoftwareDeploymentCampaign.STATE_CANCEL_REQUESTED:
                 for target in campaign.targets.select_for_update(of=('self',)).select_related('current_job').filter(
                         state=SoftwareDeploymentTarget.STATE_QUEUED):
@@ -686,6 +922,39 @@ def process_software_deployment_campaigns(*, limit=None, now=None, dry_run=None)
                     SoftwareDeploymentTarget.STATE_RETRY_WAIT]).order_by('created_at', 'pk'):
                 if target.next_retry_at and target.next_retry_at > now:
                     continue
+                if target.retry_count:
+                    retry_attempt = target.attempts.filter(outcome='retry_scheduled').order_by('-ordinal').first()
+                    expected_retry_evidence = ((retry_attempt.result_snapshot or {}).get('retry_evidence')
+                                               if retry_attempt else None)
+                    retry_at = target.next_retry_at or (retry_attempt.retry_after if retry_attempt else None)
+                    if retry_at is None:
+                        target.last_error_code = 'retry_backoff_evidence_missing'
+                        target.last_result_snapshot = {'retry_evidence_valid': False,
+                            'attempt_id': str(retry_attempt.pk) if retry_attempt else ''}
+                        target.save(update_fields=['last_error_code', 'last_result_snapshot', 'updated_at'])
+                        _set_target(target, SoftwareDeploymentTarget.STATE_INCONCLUSIVE,
+                                    reason_code='retry_backoff_evidence_missing', finish=True, now=now)
+                        continue
+                    if retry_at > now:
+                        target.next_retry_at = retry_at
+                        target.save(update_fields=['next_retry_at', 'updated_at'])
+                        continue
+                    retry_evidence = _validated_download_retry_evidence(
+                        target, retry_attempt, now, expected=expected_retry_evidence) if retry_attempt else None
+                    if retry_evidence is None:
+                        if retry_attempt:
+                            retry_attempt.outcome = 'inconclusive'
+                            retry_attempt.reason_code = 'retry_evidence_no_longer_valid'
+                            retry_attempt.retry_after = None
+                            retry_attempt.reconciled_at = now
+                            retry_attempt.save(update_fields=['outcome', 'reason_code', 'retry_after', 'reconciled_at'])
+                        target.last_error_code = 'retry_evidence_no_longer_valid'
+                        target.last_result_snapshot = {'retry_evidence_valid': False,
+                            'attempt_id': str(retry_attempt.pk) if retry_attempt else ''}
+                        target.save(update_fields=['last_error_code', 'last_result_snapshot', 'updated_at'])
+                        _set_target(target, SoftwareDeploymentTarget.STATE_INCONCLUSIVE,
+                                    reason_code='retry_evidence_no_longer_valid', finish=True, now=now)
+                        continue
                 endpoint = target.endpoint
                 if endpoint and (endpoint.status != AgentMachine.STATUS_ONLINE or not endpoint.last_seen_at
                         or endpoint.last_seen_at < now - timedelta(minutes=15)):
@@ -717,15 +986,20 @@ def process_software_deployment_campaigns(*, limit=None, now=None, dry_run=None)
                                 reason_code='campaign_identity_or_package_changed', finish=True, now=now)
                     processed += 1
                     continue
-                if _already_satisfied(endpoint.pk, campaign.package, campaign.operation, now=now):
+                if _already_satisfied(endpoint, campaign.package, campaign.operation, now=now):
                     _set_target(target, SoftwareDeploymentTarget.STATE_ALREADY_SATISFIED,
                                 reason_code='desired_state_already_confirmed', finish=True, now=now)
                     processed += 1
                     continue
                 try:
                     request_id = uuid.uuid4()
+                    publisher_snapshot = _target_publisher_policy_snapshot(
+                        target, endpoint, campaign.package, campaign.operation)
+                    if publisher_snapshot is None:
+                        raise SoftwareOperationBlocked('publisher_policy_snapshot_missing')
                     operation, created = create_software_operation_job(
                         campaign.operator, endpoint.pk, campaign.package_id, campaign.operation, request_id,
+                        _publisher_policy_snapshot=publisher_snapshot,
                     )
                     if not created:
                         raise SoftwareCampaignError('campaign_attempt_request_reused', 409)
@@ -745,7 +1019,6 @@ def process_software_deployment_campaigns(*, limit=None, now=None, dry_run=None)
                     target=target, ordinal=ordinal, request_id=request_id, job=job,
                     job_uuid_snapshot=job.pk, outcome='queued',
                 )
-                target.attempt_count += 1
                 target.current_job = job
                 target.next_retry_at = None
                 target.save(update_fields=['attempt_count', 'current_job', 'next_retry_at', 'updated_at'])
@@ -774,7 +1047,7 @@ def create_authorized_software_campaign(actor, request: SoftwareCampaignRequest)
         operation=request.operation, endpoint_ids=list(request.endpoint_ids),
         scheduled_at=request.scheduled_at, timezone_name=request.timezone_name,
         concurrency_limit=request.concurrency_limit, confirmation=request.confirmation,
-        reason=request.reason,
+        reason=request.reason, preflight_snapshot_sha256=request.preflight_snapshot_sha256,
     )
 
 
@@ -801,15 +1074,26 @@ def change_software_campaign(actor, campaign_id, action, reason):
         for target in campaign.targets.select_for_update(of=('self',)).select_related('current_job').filter(state=SoftwareDeploymentTarget.STATE_QUEUED):
             if _cancel_queued_target(target, now):
                 attempt = target.attempts.filter(job_uuid_snapshot=target.current_job_id).first()
+                # A materialized retry that never left the server is not an
+                # execution attempt. Restore the backoff of the last proven
+                # pre-execution failure so pause/resume cannot bypass it.
+                prior_retry = (target.attempts.filter(outcome='retry_scheduled')
+                               .order_by('-ordinal').first() if target.retry_count else None)
                 if attempt:
                     attempt.outcome = 'cancelled'
                     attempt.reason_code = 'campaign_paused_before_dispatch'
                     attempt.reconciled_at = now
                     attempt.save(update_fields=['outcome', 'reason_code', 'reconciled_at'])
                 target.current_job = None
-                target.next_retry_at = None
-                target.save(update_fields=['current_job', 'next_retry_at', 'updated_at'])
-                _set_target(target, SoftwareDeploymentTarget.STATE_READY, reason_code='campaign_paused', now=now)
+                if prior_retry:
+                    target.next_retry_at = prior_retry.retry_after
+                    target.save(update_fields=['current_job', 'next_retry_at', 'updated_at'])
+                    _set_target(target, SoftwareDeploymentTarget.STATE_RETRY_WAIT,
+                                reason_code=prior_retry.reason_code or 'retry_backoff_pending', now=now)
+                else:
+                    target.next_retry_at = None
+                    target.save(update_fields=['current_job', 'next_retry_at', 'updated_at'])
+                    _set_target(target, SoftwareDeploymentTarget.STATE_READY, reason_code='campaign_paused', now=now)
     elif action == 'resume':
         if campaign.state != SoftwareDeploymentCampaign.STATE_PAUSED:
             raise SoftwareCampaignError('campaign_not_resumable', 409)
@@ -827,6 +1111,18 @@ def change_software_campaign(actor, campaign_id, action, reason):
                 continue
             if endpoint.status != AgentMachine.STATUS_ONLINE or not endpoint.last_seen_at or endpoint.last_seen_at < now - timedelta(minutes=15):
                 _set_target(target, SoftwareDeploymentTarget.STATE_WAITING_ONLINE, reason_code='endpoint_offline', now=now)
+            elif target.state == SoftwareDeploymentTarget.STATE_RETRY_WAIT:
+                # Keep the original retry timestamp and state. The scheduler
+                # revalidates its receipt-backed evidence when the backoff is due.
+                continue
+            elif target.next_retry_at and target.next_retry_at > now:
+                _set_target(target, SoftwareDeploymentTarget.STATE_WAITING_ONLINE,
+                            reason_code='retry_backoff_pending', now=now)
+            elif target.state == SoftwareDeploymentTarget.STATE_WAITING_CONFLICT:
+                # Let the scheduler recheck endpoint job conflicts on its next round.
+                continue
+            elif target.state == SoftwareDeploymentTarget.STATE_READY:
+                continue
             else:
                 _set_target(target, SoftwareDeploymentTarget.STATE_READY, reason_code='', now=now)
     else:

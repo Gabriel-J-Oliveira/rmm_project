@@ -69,7 +69,7 @@ def _artifact_matches(package, *, handle=None):
 
 @transaction.atomic
 def prepare_software_operation_snapshot(operator, endpoint_id, package_id, operation, request_id,
-                                        *, _artifact_verified=False):
+                                        *, _artifact_verified=False, _publisher_policy_snapshot=None):
     """Validate a snapshot; a caller's outer transaction retains these row locks."""
     if not (operator and operator.is_authenticated and operator.is_active
             and is_nightowl_technical_user(operator)
@@ -115,6 +115,14 @@ def prepare_software_operation_snapshot(operator, endpoint_id, package_id, opera
         publisher_policy = operation_policy_snapshot(endpoint, package.package_type, operation)
     except ValueError as exc:
         raise SoftwareOperationBlocked(getattr(exc, 'code', str(exc))) from None
+    if _publisher_policy_snapshot is not None:
+        from .software_publisher_policy import operation_policy_snapshot_still_authorized
+        if not operation_policy_snapshot_still_authorized(
+                endpoint, _publisher_policy_snapshot, package.package_type, operation):
+            raise SoftwareOperationBlocked('publisher_policy_snapshot_no_longer_authorized')
+        # Campaign retries keep the scope approved at confirmation. A later
+        # policy renewal may change sequence/hash, but cannot replace this pin set.
+        publisher_policy = _publisher_policy_snapshot
     if not _artifact_verified and not _artifact_matches(package):
         raise SoftwareOperationBlocked('artifact_integrity_failed')
     if AgentJob.objects.filter(endpoint=endpoint, status__in=ACTIVE_STATES).exists():
@@ -185,7 +193,8 @@ def _lock_global_software_operation_capacity():
 
 
 @transaction.atomic
-def create_software_operation_job(operator, endpoint_id, package_id, operation, request_id):
+def create_software_operation_job(operator, endpoint_id, package_id, operation, request_id,
+                                  *, _publisher_policy_snapshot=None):
     """Create one approved operation and its AgentJob atomically, behind the dispatch gate."""
     try:
         normalized_request_id = str(uuid.UUID(str(request_id)))
@@ -229,6 +238,7 @@ def create_software_operation_job(operator, endpoint_id, package_id, operation, 
 
     snapshot = prepare_software_operation_snapshot(
         operator, endpoint_id, package_id, operation, normalized_request_id,
+        _publisher_policy_snapshot=_publisher_policy_snapshot,
     )
     package = SoftwarePackageRecord.objects.select_for_update().get(pk=package_id)
     operation_record = SoftwarePackageOperation.objects.create(
@@ -285,8 +295,8 @@ def create_software_operation_job(operator, endpoint_id, package_id, operation, 
 
 
 @transaction.atomic
-def validate_software_operation_dispatch(job, *, endpoint=None):
-    """Revalidate the immutable operation against current authorization before pull/download."""
+def validate_software_operation_dispatch(job, *, endpoint=None, allow_dispatched=False):
+    """Revalidate the operation; dispatch is queued-only, reads require a sent job."""
     from .internal_jobs import internal_capability, validate_internal_payload
 
     payload = validate_internal_payload(AgentJob.TYPE_INSTALL_SOFTWARE, job.payload)
@@ -373,11 +383,31 @@ def validate_software_operation_dispatch(job, *, endpoint=None):
     if campaign_attempt:
         target_ref = campaign_attempt.target
         campaign = target_ref.campaign
+        if not allow_dispatched and campaign.state == 'paused':
+            raise SoftwareOperationBlocked('software_campaign_paused')
+        if not allow_dispatched and campaign.state in {'cancel_requested', 'cancelled'}:
+            raise SoftwareOperationBlocked('software_campaign_cancelled')
+        campaign_state_valid = (
+            # Pull commits the AgentJob before the campaign scheduler gets a
+            # chance to reconcile the target row. A genuinely dispatched job
+            # may therefore still have a queued target briefly. Pausing or
+            # cancelling a campaign after pull must not revoke access needed
+            # by that already-sent operation.
+            target_ref.state in {'queued', 'sent', 'running'}
+            and job.status in {AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING}
+            and bool(job.dispatched_at)
+            and campaign.state in {'running', 'paused', 'cancel_requested'}
+        ) if allow_dispatched else (
+            target_ref.state == 'queued'
+            and job.status == AgentJob.STATUS_QUEUED
+            and not job.dispatched_at
+        )
         if (not getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False)
                 or not getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED', False)
-                or campaign.state != 'running'
+                or (campaign.state != 'running' if not allow_dispatched else
+                    campaign.state not in {'running', 'paused', 'cancel_requested'})
                 or campaign.scheduled_at > timezone.now()
-                or target_ref.state != 'queued'
+                or not campaign_state_valid
                 or target_ref.current_job_id != job.pk
                 or target_ref.endpoint_uuid_snapshot != target.pk
                 or target_ref.machine_id_snapshot != target.machine_id):
@@ -421,7 +451,7 @@ def validate_software_operation_download(machine, job_id):
         handle = open_private(record.package.artifact_key)
         if handle is None:
             raise SoftwareOperationBlocked('artifact_unavailable')
-        record = validate_software_operation_dispatch(job, endpoint=machine)
+        record = validate_software_operation_dispatch(job, endpoint=machine, allow_dispatched=True)
         if not _artifact_matches(record.package, handle=handle):
             raise SoftwareOperationBlocked('artifact_integrity_failed')
         if not isinstance(job.payload, dict) or validate_internal_payload(job.job_type, job.payload) != job.payload:
@@ -448,7 +478,7 @@ def validate_software_operation_profile(machine, job_id):
     record = SoftwarePackageOperation.objects.select_for_update().select_related('package').filter(job=job).first()
     if record is None:
         raise SoftwareOperationBlocked('software_operation_not_found')
-    record = validate_software_operation_dispatch(job, endpoint=machine)
+    record = validate_software_operation_dispatch(job, endpoint=machine, allow_dispatched=True)
     if not isinstance(job.payload, dict) or validate_internal_payload(job.job_type, job.payload) != job.payload:
         raise SoftwareOperationBlocked('software_operation_payload_invalid')
     package_snapshot = record.snapshot.get('package', {}) if isinstance(record.snapshot, dict) else {}

@@ -87,7 +87,9 @@
         if (!Number.isInteger(input.concurrency_limit) || input.concurrency_limit < 1 || input.concurrency_limit > Number(root.dataset.softwareCampaignGlobalConcurrency)) { setMessage('Concorrência fora do limite configurado.', 'error'); return; }
         var button = panel.querySelector('[data-campaign-preview]'); button.disabled = true;
         request(root.dataset.softwareCampaignPreviewUrl, jsonOptions('POST', input)).then(function (data) {
-            preview = {input: JSON.stringify(input), token: data.preflight_token, targets: data.targets || [], summary: data.summary || {}, deadline: data.offline_deadline_at};
+            preview = {input: JSON.stringify(input), token: data.preflight_token,
+                snapshotSha256: data.preflight_snapshot_sha256,
+                targets: data.targets || [], summary: data.summary || {}, deadline: data.offline_deadline_at};
             previewPage = 1;
             renderPreview();
             panel.querySelector('[data-campaign-submit]').disabled = false;
@@ -175,7 +177,8 @@
         if (!form.elements.confirmation.checked) { setMessage('Marque a confirmação explícita da campanha.', 'error'); return; }
         if (root.dataset.softwareCampaignsEnabled !== 'true') { setMessage('Campanhas estão desabilitadas no servidor.', 'error'); return; }
         var payload = Object.assign({}, input, {request_id: (window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) { var r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); })),
-            reason: String(new FormData(form).get('reason') || '').trim(), confirmation: true, preflight_token: preview.token});
+            reason: String(new FormData(form).get('reason') || '').trim(), confirmation: true,
+            preflight_snapshot_sha256: preview.snapshotSha256, preflight_token: preview.token});
         var button = panel.querySelector('[data-campaign-submit]'); button.disabled = true;
         request(root.dataset.softwareCampaignCreateUrl, jsonOptions('POST', payload)).then(function (data) {
             setMessage(data.created ? 'Campanha registrada; os despachos obedecem às flags do servidor.' : 'Esta solicitação já havia sido registrada.', 'success');

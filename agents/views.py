@@ -1632,9 +1632,14 @@ class AgentJobsPullView(APIView):
                 try:
                     validate_internal_payload(job.job_type, job.payload)
                     validate_software_operation_dispatch(job, endpoint=machine)
-                except (PermissionError, ValueError):
+                except (PermissionError, ValueError) as exc:
+                    code = getattr(exc, 'code', '')
+                    error_code = {
+                        'software_campaign_paused': 'SOFTWARE_CAMPAIGN_PAUSED',
+                        'software_campaign_cancelled': 'SOFTWARE_CAMPAIGN_CANCELLED',
+                    }.get(code, 'SOFTWARE_OPERATION_AUTHORIZATION_REVOKED')
                     job.status = AgentJob.STATUS_CANCELLED
-                    job.error_code = 'SOFTWARE_OPERATION_AUTHORIZATION_REVOKED'
+                    job.error_code = error_code
                     job.finished_at = now
                     job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
                     create_audit_event(

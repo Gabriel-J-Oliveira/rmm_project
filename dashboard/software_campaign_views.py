@@ -11,7 +11,7 @@ from django.views.decorators.http import require_GET, require_POST
 from agents.models import AgentMachine, SoftwareDeploymentAttempt, SoftwareDeploymentCampaign
 from agents.software_campaign_models import SoftwareDeploymentTarget
 from agents.software_deployment_campaigns import (
-    SoftwareCampaignError, SoftwareCampaignRequest, change_software_campaign,
+    SoftwareCampaignError, SoftwareCampaignRequest, _preflight_snapshot_sha256, change_software_campaign,
     create_authorized_software_campaign, preview_software_deployment,
 )
 from config.authz import is_nightowl_technical_user
@@ -103,8 +103,10 @@ def software_campaign_preview(request):
             operation=data.get('operation'), endpoint_ids=data.get('endpoint_ids'),
             scheduled_at=data.get('scheduled_at'), timezone_name=data.get('timezone'),
             concurrency_limit=data.get('concurrency_limit'))
+        result['preflight_snapshot_sha256'] = _preflight_snapshot_sha256(result)
         result['preflight_token'] = signing.dumps({'actor_id': str(request.user.pk),
-            'digest': _preflight_digest({**data, 'actor_id': request.user.pk})}, salt=PREFLIGHT_SALT)
+            'digest': _preflight_digest({**data, 'actor_id': request.user.pk}),
+            'snapshot_sha256': result['preflight_snapshot_sha256']}, salt=PREFLIGHT_SALT)
         return JsonResponse(result)
     except (SoftwareCampaignError, PermissionDenied) as exc:
         return _error(exc) if isinstance(exc, SoftwareCampaignError) else JsonResponse({'error': 'forbidden'}, status=403)
@@ -123,14 +125,15 @@ def software_campaign_create(request):
         except signing.BadSignature:
             raise SoftwareCampaignError('campaign_preflight_required', 409) from None
         if (signed.get('actor_id') != str(request.user.pk)
-                or signed.get('digest') != _preflight_digest({**data, 'actor_id': request.user.pk})):
+                or signed.get('digest') != _preflight_digest({**data, 'actor_id': request.user.pk})
+                or signed.get('snapshot_sha256') != data.get('preflight_snapshot_sha256')):
             raise SoftwareCampaignError('campaign_preflight_mismatch', 409)
         campaign, created = create_authorized_software_campaign(request.user, SoftwareCampaignRequest(
             request_id=data.get('request_id'), package_id=data.get('package_id'),
             operation=data.get('operation'), endpoint_ids=tuple(data.get('endpoint_ids') or ()),
             scheduled_at=data.get('scheduled_at'), timezone_name=data.get('timezone'),
             concurrency_limit=data.get('concurrency_limit'), confirmation=data.get('confirmation') is True,
-            reason=data.get('reason') or '',
+            reason=data.get('reason') or '', preflight_snapshot_sha256=signed['snapshot_sha256'],
         ))
         return JsonResponse({'created': created, 'campaign': _campaign_data(campaign)}, status=201 if created else 200)
     except (SoftwareCampaignError, PermissionDenied) as exc:
