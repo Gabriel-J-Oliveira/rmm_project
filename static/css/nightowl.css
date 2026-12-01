@@ -11538,6 +11538,13 @@ body.page-noc .noc-card-actionable.has-mock-status::before {
 .automation-form > label small,
 [data-automation-definitions] td small { display: block; margin-top: 4px; color: var(--text-muted, #9a9bad); font-size: 11px; line-height: 1.4; white-space: normal; }
 .automation-form > label small { font-weight: 400; }
+.automation-form [data-native-action-fields] { display: contents; }
+.automation-form .native-action-field { grid-column: span 1; }
+.automation-form .native-action-field[hidden] { display: none; }
+.automation-form .native-action-field small { display: block; color: var(--text-muted, #9a9bad); font-size: 11px; line-height: 1.4; }
+.automation-form .native-action-description { grid-column: 1 / -1; margin: 0; color: var(--text-secondary); font-size: 12px; }
+.automation-form select[multiple] { min-height: 76px; }
+.automation-form :is(input, select, button):focus-visible { outline: 2px solid var(--soft-purple); outline-offset: 2px; }
 .automation-row-actions button { margin: 3px; }
 .automation-icon-button { display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 1px solid var(--border); border-radius: 6px; background: var(--panel, #10121d); color: var(--text-primary); cursor: pointer; }
 .automation-icon-button:hover { border-color: var(--soft-purple); }

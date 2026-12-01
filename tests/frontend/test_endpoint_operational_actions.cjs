@@ -5,22 +5,24 @@ const source = fs.readFileSync('static/js/endpoint_detail.js','utf8');
 const start = source.indexOf('    function runEndpointAction(action, origin) {');
 const end = source.indexOf('    function buildEndpointSummary(',start);
 assert(start >= 0 && end > start);
-const calls=[], toasts=[];
-let answer='AllowedSvc';
-const labels={flush_dns:'Limpar DNS',query_service:'Consultar',gpupdate:'Política',start_service:'Iniciar',stop_service:'Parar',restart_service:'Reiniciar'};
-const detail={source:'real',operationalActions:{start_service:{enabled:true,services:['AllowedSvc']},gpupdate:{enabled:true},stop_service:{enabled:false}}};
-const ctx={endpointDetail:detail,operationalLabels:labels,asObject:x=>x&&typeof x==='object'?x:{},root:{dataset:{endpointId:'endpoint-1'}},
- window:{prompt:()=>answer,confirm:()=>true},showToast:x=>toasts.push(x),getCookie:()=> 'csrf',schedulePolling(){},reloadEndpoint(){},
- fetch:(url,opts)=>{calls.push({url,opts});return Promise.resolve({ok:true,json:async()=>({job_id:'id',status:'queued'})});},encodeURIComponent,JSON,Error};
+const forms=[], toasts=[];
+const startAction={id:'start_service',version:1,name:'Iniciar serviço',category:'operations',confirmation_required:true,
+ parameter_schema:{type:'object',required:['service_name'],properties:{service_name:{type:'string'}}},
+ availability:{enabled:true,services:['AllowedSvc']}};
+const detail={source:'real',nativeActions:{start_service:startAction,gpupdate:{...startAction,id:'gpupdate',name:'Atualizar políticas',availability:{enabled:true}},
+ stop_service:{...startAction,id:'stop_service',availability:{enabled:false,reason:'Nenhum serviço autorizado.'}}}};
+const ctx={endpointDetail:detail,asObject:x=>x&&typeof x==='object'?x:{},root:{dataset:{endpointId:'endpoint-1'}},
+ openNativeActionForm:(action,availability)=>forms.push({action,availability}),
+ window:{confirm:()=>true},showToast:x=>toasts.push(x),operational:{showToast:x=>toasts.push(x)},toast:{},schedulePolling(){},reloadEndpoint(){},
+ encodeURIComponent,JSON,Error};
 vm.runInNewContext(source.slice(start,end)+';this.run=runEndpointAction;',ctx);
-(async()=>{
- ctx.run('start_service'); await new Promise(setImmediate);
- assert.equal(calls[0].url,'/api/agent/operational-actions/endpoint-1/');
- assert.deepEqual(JSON.parse(calls[0].opts.body),{action_id:'start_service',action_version:1,parameters:{service_name:'AllowedSvc'}});
- answer='Unapproved';ctx.run('start_service');assert.equal(calls.length,1);
- ctx.run('stop_service');assert.equal(calls.length,1);
- ctx.run('gpupdate');await new Promise(setImmediate);
- assert.match(toasts.at(-1),/aplicação da política ainda não confirmada/);
- assert.deepEqual(JSON.parse(calls[1].opts.body),{action_id:'gpupdate',action_version:1,parameters:{}});
- console.log('operational actions: typed request, scope gating and gpupdate feedback OK');
-})().catch(e=>{console.error(e);process.exitCode=1});
+ctx.run('start_service');
+assert.equal(forms[0].action.id,'start_service');
+assert.deepEqual(Array.from(forms[0].availability.services),['AllowedSvc']);
+ctx.run('stop_service');
+assert.equal(forms.length,1,'Unavailable actions must not open a form');
+assert.match(toasts.at(-1),/Nenhum serviço autorizado/);
+ctx.run('gpupdate');
+assert.equal(forms[1].action.id,'gpupdate');
+assert.deepEqual(forms[1].availability.services,undefined);
+console.log('operational actions: server catalog metadata, allowlisted values and disabled-state gating OK');

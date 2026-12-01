@@ -1509,7 +1509,8 @@ class AgentJobsPullView(APIView):
             .filter(key_id__in=key_ids).order_by('key_id')
         }
         jobs = list(candidates.filter(pk__in=[row['pk'] for row in candidate_rows])
-                    .select_for_update(skip_locked=True).order_by('queued_at'))
+                    .select_related('automation_occurrence')
+                    .select_for_update(skip_locked=True, of=('self',)).order_by('queued_at'))
         response_jobs = []
         for job in jobs:
             removal = None
@@ -1763,8 +1764,11 @@ class AgentJobsPullView(APIView):
                 # its historical 1800-second pull default when that column is null.
                 pull_timeout_seconds = job.timeout_seconds or job_payload.get('timeout_seconds') or 1800
             else:
-                # Keep the legacy v1 and all other job timeout contracts intact.
-                pull_timeout_seconds = job_payload.get('timeout_seconds') or 300
+                # Native jobs use the catalog timeout only when materialized to
+                # that exact contract; older queued jobs retain their wire default.
+                from .native_actions import materialized_action_timeout
+                pull_timeout_seconds = (materialized_action_timeout(job)
+                    or job_payload.get('timeout_seconds') or 300)
             response_jobs.append({
                 'id': str(job.id),
                 'job_id': str(job.id),

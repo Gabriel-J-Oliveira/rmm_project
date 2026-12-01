@@ -17,12 +17,11 @@ from .internal_jobs import internal_capability
 from .models import AgentJob, AgentMachine, AuditEvent
 from .services import create_audit_event
 from . import administrative_actions as admin
+from .native_actions import OPERATIONAL_ACTIONS, validate_schema
 
 CATALOG = MappingProxyType({
-    'flush_dns': (1, 'agents.change_agentmachine', {}),
-    'query_service': (1, 'agents.view_agentmachine', {'service_name': r'[A-Za-z0-9_.-]{1,256}'}),
-    'run_approved_script': (1, 'agents.view_agentmachine', None),
-    **{action: (1, 'agents.' + permission, None) for action, permission in admin.PERMISSIONS.items()},
+    action_id: (action.version, action.required_permissions[0], action.parameter_schema)
+    for action_id, action in OPERATIONAL_ACTIONS.items()
 })
 TIMEOUT_SECONDS = 15
 
@@ -42,12 +41,8 @@ def validate_payload(payload):
     if action == 'run_approved_script':
         from .script_library import validate_reference
         return {'action_id': action, 'action_version': version, 'parameters': validate_reference(params)}
-    if not isinstance(params, dict) or set(params) != set(schema):
-        raise ValueError('invalid_action_parameters')
-    for name, pattern in schema.items():
-        if not isinstance(params[name], str) or not re.fullmatch(pattern, params[name], flags=re.ASCII):
-            raise ValueError('invalid_action_parameters')
-    return {'action_id': action, 'action_version': version, 'parameters': dict(params)}
+    return {'action_id': action, 'action_version': version,
+            'parameters': validate_schema(schema, params)}
 
 
 def authorize(operator, action):

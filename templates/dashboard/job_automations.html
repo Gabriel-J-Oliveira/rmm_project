@@ -1,5 +1,7 @@
+{% load static %}
 <section class="jobs-tab-panel" data-task-tab-panel="automations" data-automations-root
-    data-url="{% url 'job-automations' %}" data-targets-url="{% url 'job-automation-targets' %}" hidden>
+    data-url="{% url 'job-automations' %}" data-targets-url="{% url 'job-automation-targets' %}"
+    data-catalog-url="{% url 'native-action-catalog' %}?mode=automation" hidden>
     <header class="section-heading"><div><h2>Políticas de Execução</h2><p>Nomeie a finalidade da política. Cada execução usa um tipo de job permitido e endpoints vinculados por identidade.</p></div><span role="status" data-automation-health>Scheduler: sem leitura</span>
         <button type="button" class="refresh-button" data-automation-refresh title="Atualizar agendamentos"><i data-lucide="refresh-cw"></i></button></header>
     <p role="status" data-automation-message></p>
@@ -7,7 +9,9 @@
         {% csrf_token %}
         <input type="hidden" name="id"><input type="hidden" name="revision">
         <label>Nome e finalidade<input name="name" required maxlength="120" aria-describedby="automation-name-help"><small id="automation-name-help">Descreva o objetivo operacional; scripts e payloads arbitrários não são aceitos.</small></label>
-        <label>Job<select name="job_type"><option value="force_inventory">Inventario completo</option><option value="collect_disks">Discos</option><option value="collect_security">Seguranca</option><option value="collect_software">Software instalado</option><option value="collect_logs">Logs</option><option value="ping">Ping do endpoint</option><option value="windows_update_scan">Consulta Windows Update</option></select></label>
+        <label>Ação<select name="job_type" data-native-action-select required></select></label>
+        <p class="native-action-description" data-native-action-description></p>
+        <div data-native-action-fields></div>
         <label>Execucao<select name="kind"><option value="immediate">Imediata</option><option value="once">Data e horario</option><option value="daily">Diaria</option><option value="weekly">Semanal</option><option value="monthly">Mensal</option><option value="interval">Intervalo</option></select></label>
         <label data-schedule-time>Inicio<input type="datetime-local" name="starts_at" required></label>
         <label>Fuso IANA<input name="timezone" value="America/Sao_Paulo" required maxlength="80" list="automation-timezones"><datalist id="automation-timezones"><option value="America/Sao_Paulo"><option value="UTC"></datalist></label>
@@ -19,8 +23,6 @@
         </div></fieldset>
         <label>Validade (minutos)<input type="number" name="validity" min="1" max="1440" value="15" required></label>
         <label>Endpoint offline<select name="offline_policy"><option value="expire">Expirar se offline</option><option value="wait">Aguardar dentro da validade</option><option value="skip">Ignorar se offline</option></select></label>
-        <label data-parameter="collect_logs" hidden>Linhas de log<input type="number" name="max_lines" min="1" max="500" value="120"></label>
-        <label data-parameter="ping" hidden>Quantidade de pings<input type="number" name="count" min="1" max="10" value="2"></label>
         <label>Buscar endpoint<input type="search" name="target_query" data-automation-search></label>
         <label class="automation-targets">Endpoints <span data-automation-selected>0 / 50</span><select name="targets" multiple size="6" required></select></label>
         <div class="filter-actions automation-actions"><button type="submit"><i data-lucide="calendar-plus"></i><span data-automation-submit>Criar execucao</span></button><button type="button" data-automation-reset><i data-lucide="x"></i>Limpar</button></div>

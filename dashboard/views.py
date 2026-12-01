@@ -3362,9 +3362,12 @@ def _update_policy_message(reason_code):
 def operational_action_availability(endpoint, user):
     from agents import administrative_actions as admin
     from agents.internal_jobs import internal_capability
+    from agents.native_actions import OPERATIONAL_ACTIONS, serialize_action
     from agents.operational_actions import authorize, authorize_scope
-    actions = ('flush_dns', 'query_service', 'gpupdate', 'start_service', 'stop_service', 'restart_service')
-    result = {name: {'enabled': False, 'services': [], 'reason': ''} for name in actions}
+    actions = tuple(action for action in OPERATIONAL_ACTIONS.values()
+                    if action.available and action.display_in_quick_actions)
+    result = {action.action_id: {**serialize_action(action), 'enabled': False, 'services': [], 'reason': ''}
+              for action in actions}
     if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
         for entry in result.values(): entry['reason'] = 'Ações operacionais desativadas no backend.'
         return result
@@ -3377,7 +3380,8 @@ def operational_action_availability(endpoint, user):
     scopes = getattr(settings, 'NIGHTOWL_ADMIN_ACTION_SCOPES', {})
     scope = scopes.get(str(endpoint.pk), {}) if isinstance(scopes, dict) else {}
     scope = scope if isinstance(scope, dict) else {}
-    for name in actions:
+    for definition in actions:
+        name = definition.action_id
         try:
             authorize(user, name)
             authorize_scope(user, endpoint, name)
@@ -3422,6 +3426,22 @@ def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention
     can_view_technical = is_nightowl_technical_user(getattr(request, 'user', None)) if request is not None else True
     user = getattr(request, 'user', None)
     can_view_admin = bool(user and getattr(user, 'is_authenticated', False) and (getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False)))
+    operational_actions = operational_action_availability(endpoint, user)
+    from agents.native_actions import CURRENT_ACTIONS, serialize_action
+    native_actions = []
+    for action in CURRENT_ACTIONS.values():
+        if 'manual' not in action.execution_modes or not action.display_in_quick_actions:
+            continue
+        item = serialize_action(action, 'manual')
+        if action.action_id in operational_actions:
+            availability = operational_actions[action.action_id]
+        else:
+            permitted = bool(user and user.is_active and is_nightowl_technical_user(user)
+                             and user.has_perm('agents.add_agentjob')
+                             and all(user.has_perm(permission) for permission in action.required_permissions))
+            availability = {'enabled': permitted, 'reason': '' if permitted else 'Ação não autorizada para esta conta.'}
+        item['availability'] = availability
+        native_actions.append(item)
     diagnostic = _endpoint_diagnostic(endpoint)
     latest_heartbeat = endpoint.inventory_snapshots.filter(raw_payload__snapshot_source='heartbeat').order_by('-received_at').first()
     raw_payload = ensure_dict(snapshot.raw_payload if snapshot else {})
@@ -3698,7 +3718,8 @@ def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention
 
     return {
         'data_source': 'real',
-        'operational_actions': operational_action_availability(endpoint, user),
+        'operational_actions': operational_actions,
+        'native_actions': native_actions,
         'endpoint': {
             'id': str(endpoint.id),
             'machine_id': endpoint.machine_id or str(endpoint.id),
@@ -4457,6 +4478,15 @@ def endpoint_job_create(request, pk, *, noc_alert=None, noc_job_type=None):
             )
 
     payload = {}
+    native_parameters = {}
+    from agents.native_actions import get_action, validate_schema
+    native_definition = get_action(selected_type)
+    if native_definition and 'manual' in native_definition.execution_modes:
+        try:
+            submitted = json.loads(request.POST.get('parameters') or '{}')
+            native_parameters = validate_schema(native_definition.parameter_schema, submitted)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return JsonResponse({'error': 'invalid_action_parameters'}, status=400)
     if selected_type == AgentJob.TYPE_CONFIGURE_TELEMETRY:
         from agents.telemetry_configuration import telemetry_capability, validate_configuration
         compatible, _ = telemetry_capability(endpoint)
@@ -4468,9 +4498,9 @@ def endpoint_job_create(request, pk, *, noc_alert=None, noc_job_type=None):
             return JsonResponse({'error': 'invalid_telemetry_configuration'}, status=400)
     elif selected_type == AgentJob.TYPE_PING:
         payload['target'] = str(endpoint.last_ip or endpoint.hostname) if noc_alert else (request.POST.get('target') or str(endpoint.last_ip or endpoint.hostname))
-        payload['count'] = 2
+        payload['count'] = native_parameters.get('count', 2)
     elif selected_type == AgentJob.TYPE_COLLECT_LOGS:
-        payload['max_lines'] = 120
+        payload['max_lines'] = native_parameters.get('max_lines', 120)
     elif selected_type == AgentJob.TYPE_UPDATE_AGENT:
         selected_release_id = (request.POST.get('release_id') or request.POST.get('agent_release_id') or '').strip()
         force_update = (request.POST.get('force') or '').strip().lower() in {'1', 'true', 'on', 'yes'}
@@ -4759,9 +4789,14 @@ def endpoint_job_create(request, pk, *, noc_alert=None, noc_job_type=None):
         payload=payload,
         correlation_id=noc_correlation or str(uuid.uuid4()),
         attempt=1,
-        timeout_seconds=payload.get('timeout_seconds') or 300,
+        timeout_seconds=(native_definition.timeout_seconds if native_definition else
+                         payload.get('timeout_seconds') or 300),
         expires_at=timezone.now() + timedelta(minutes=30),
     )
+    job_metadata = {'job_id': str(job.id), 'job_type': selected_type, 'payload': payload}
+    if native_definition:
+        job_metadata.update({'action_id': native_definition.action_id,
+            'action_version': native_definition.version, 'parameters': native_parameters})
     create_audit_event(
         event_type='job.created',
         title='Job tecnico criado',
@@ -4770,7 +4805,7 @@ def endpoint_job_create(request, pk, *, noc_alert=None, noc_job_type=None):
         actor_type=AuditEvent.ACTOR_USER,
         actor_name=request.user.get_username(),
         endpoint=endpoint,
-        metadata={'job_id': str(job.id), 'job_type': selected_type, 'payload': payload},
+        metadata=job_metadata,
         request=request,
     )
     logger.info(
