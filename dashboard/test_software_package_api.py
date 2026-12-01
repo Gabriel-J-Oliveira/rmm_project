@@ -1589,7 +1589,7 @@ class SoftwarePackageConcurrencyTests(TransactionTestCase):
     def test_concurrent_campaign_rounds_admit_only_one_job_for_single_target(self):
         from datetime import timedelta
         from uuid import uuid4
-        from agents.models import SoftwareDeploymentCampaign, SoftwareDeploymentTarget
+        from agents.models import SoftwareDeploymentAttempt, SoftwareDeploymentCampaign, SoftwareDeploymentTarget
         from agents.software_deployment_campaigns import _package_snapshot, process_software_deployment_campaigns
 
         package = SoftwarePackageRecord.objects.get(pk=self.package_id)
