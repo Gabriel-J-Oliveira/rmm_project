@@ -2270,6 +2270,81 @@ class AutomationSchedulerHealth(models.Model):
     recovery_reason = models.CharField(max_length=500, blank=True)
 
 
+class IntelligentExecutionPolicy(models.Model):
+    """Versioned policy identity attached to the existing automation runner."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    automation_definition = models.OneToOneField(
+        AutomationDefinition, on_delete=models.PROTECT, related_name='intelligent_policy')
+    description = models.TextField(blank=True, max_length=2000)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        permissions = [
+            ('execute_policy', 'Run intelligent execution policies'),
+            ('control_policy', 'Pause, resume and cancel intelligent execution policies'),
+        ]
+        ordering = ['-updated_at']
+
+
+class IntelligentExecutionPolicyRevision(models.Model):
+    """Immutable normalized policy contract used by future occurrences."""
+
+    TRIGGER_MANUAL = 'manual'
+    TRIGGER_RECURRING = 'recurring'
+    TRIGGER_CHOICES = [(TRIGGER_MANUAL, 'Manual'), (TRIGGER_RECURRING, 'Recurring')]
+    CONDITION_WAIT = 'wait'
+    CONDITION_IGNORE = 'ignore'
+    CONDITION_HANDLING_CHOICES = [(CONDITION_WAIT, 'Wait within execution window'),
+                                  (CONDITION_IGNORE, 'Ignore this occurrence')]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    policy = models.ForeignKey(IntelligentExecutionPolicy, on_delete=models.PROTECT,
+                               related_name='revisions')
+    revision = models.PositiveIntegerField()
+    name_snapshot = models.CharField(max_length=120)
+    description_snapshot = models.TextField(blank=True, max_length=2000)
+    action_id = models.CharField(max_length=80)
+    action_version = models.PositiveIntegerField()
+    parameters = models.JSONField(default=dict)
+    scope_snapshot = models.JSONField(default=list)
+    trigger = models.CharField(max_length=16, choices=TRIGGER_CHOICES)
+    schedule_snapshot = models.JSONField(default=dict)
+    timezone_name = models.CharField(max_length=80)
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField(null=True, blank=True)
+    window_seconds = models.PositiveIntegerField()
+    conditions = models.JSONField(default=dict)
+    concurrency_limit = models.PositiveSmallIntegerField(default=1)
+    offline_policy = models.CharField(max_length=16, choices=AutomationDefinition._meta.get_field('offline_policy').choices)
+    condition_handling = models.CharField(max_length=16, choices=CONDITION_HANDLING_CHOICES)
+    snapshot_sha256 = models.CharField(max_length=64)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL,
+                                   related_name='execution_policy_revisions')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['policy_id', 'revision']
+        constraints = [
+            models.UniqueConstraint(fields=['policy', 'revision'], name='exec_policy_revision_unique'),
+            models.CheckConstraint(condition=models.Q(revision__gte=1), name='exec_policy_revision_positive'),
+            models.CheckConstraint(condition=models.Q(concurrency_limit__gte=1, concurrency_limit__lte=25),
+                                   name='exec_policy_concurrency_valid'),
+            models.CheckConstraint(condition=models.Q(window_seconds__gte=60, window_seconds__lte=86400),
+                                   name='exec_policy_window_valid'),
+        ]
+        indexes = [models.Index(fields=['policy', '-created_at'], name='exec_policy_rev_time_idx')]
+
+    def save(self, *args, **kwargs):
+        if self.pk and type(self).objects.filter(pk=self.pk).exists():
+            raise ValueError('execution_policy_revision_immutable')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError('execution_policy_revision_immutable')
+
+
 class AgentRemovalAudit(models.Model):
     """Removal evidence deliberately independent from endpoint and job FKs."""
 

@@ -256,7 +256,11 @@ def known_v2(endpoint):
             ('jobs_protocol_v2' in capabilities or 'job_protocol_v2' in capabilities))
 
 
-def materialize(definition, due, now, invocation_key='scheduled', operator=None, target_ids=None):
+def materialize(definition, due, now, invocation_key='scheduled', operator=None, target_ids=None,
+                occurrence_id=None):
+    from .execution_policies import (_policy_action_reason, evaluate_conditions, policy_revision_for_definition,
+                                     record_occurrence_evaluation, serialize_policy_revision)
+    policy_revision = policy_revision_for_definition(definition)
     expires=due+timedelta(seconds=definition.validity_seconds)
     targets=definition.targets
     if target_ids is not None:
@@ -269,7 +273,9 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
         action = get_action(definition.job_type)
         if not action or 'automation' not in action.execution_modes:
             raise ValueError('job_not_schedulable')
-        identity = uuid.uuid5(definition.pk,invocation_key+str(endpoint.pk)) if invocation_key!='scheduled' else uuid.uuid5(definition.pk,f'{definition.revision}:{due.isoformat()}:{endpoint.pk}')
+        identity = (uuid.UUID(str(occurrence_id)) if occurrence_id else
+                    uuid.uuid5(definition.pk,invocation_key+str(endpoint.pk)) if invocation_key!='scheduled' else
+                    uuid.uuid5(definition.pk,f'{definition.revision}:{due.isoformat()}:{endpoint.pk}'))
         occurrence,created=AutomationOccurrence.objects.get_or_create(pk=identity,
             defaults={'definition':definition,'revision':definition.revision,'scheduled_for':due,'endpoint':endpoint,
                 'invocation_key':invocation_key,'expires_at':expires,'status':'pending',
@@ -280,9 +286,28 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                             'target':target,'owner_id':(operator or definition.owner).pk if (operator or definition.owner) else None,
                             'schedule':definition.schedule,'timezone':definition.timezone_name,
                             'offline_policy':definition.offline_policy,'manual':operator is not None,
-                            'coalesced_from':definition.next_due_at.isoformat() if definition.next_due_at and due>definition.next_due_at else None}})
-        if not created:
+                            'coalesced_from':definition.next_due_at.isoformat() if definition.next_due_at and due>definition.next_due_at else None,
+                            **({'policy_id': str(policy_revision.policy_id),
+                                'policy_revision': policy_revision.revision,
+                                'policy_snapshot_sha256': policy_revision.snapshot_sha256,
+                                'policy_snapshot': serialize_policy_revision(policy_revision),
+                                'policy_conditions': policy_revision.conditions,
+                                'policy_concurrency_limit': policy_revision.concurrency_limit}
+                               if policy_revision else {})}})
+        if not created and (not policy_revision or occurrence.status != 'waiting_condition'):
             continue
+        occurrence_policy_revision = policy_revision
+        if policy_revision and not created:
+            from .models import IntelligentExecutionPolicyRevision
+            occurrence_policy_revision = IntelligentExecutionPolicyRevision.objects.filter(
+                policy_id=policy_revision.policy_id, revision=occurrence.revision).first()
+            if not occurrence_policy_revision:
+                occurrence.status='blocked'
+                occurrence.reason='execution_policy_revision_unavailable'
+                occurrence.save(update_fields=['status', 'reason', 'updated_at'])
+                audit(definition,'occurrence',operator,occurrence_id=str(occurrence.pk),
+                      endpoint_id=str(occurrence.endpoint_id),status=occurrence.status,reason=occurrence.reason)
+                continue
         snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
         action_id = snapshot.get('action_id', snapshot.get('job_type'))
         action_version = snapshot.get('action_version', 1)
@@ -291,6 +316,14 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
             actor=operator or definition.owner
             authorize(actor,'add_agentjob')
             endpoint_identity(endpoint,target)
+            if occurrence_policy_revision:
+                action_reason = (_policy_action_reason(actor, endpoint, action)
+                                 if actor and action else 'execution_policy_authorization_or_action_changed')
+                if (not actor or not actor.has_perm('agents.add_automationdefinition')
+                        or not actor.has_perm('agents.execute_policy')
+                        or action is None or action.action_id != occurrence_policy_revision.action_id
+                        or action.version != occurrence_policy_revision.action_version or action_reason):
+                    raise ValueError('execution_policy_authorization_or_action_changed')
             if action is None or action.action_id != definition.job_type:
                 raise ValueError('automation_action_version_unavailable')
             payload=validate_payload(definition.job_type,snapshot.get('payload',{}),version=action_version)
@@ -300,6 +333,41 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
             occurrence.status='blocked'
             occurrence.reason=str(error)
         else:
+            if occurrence_policy_revision:
+                policy = occurrence_policy_revision.policy
+                if now >= expires:
+                    occurrence.status='skipped'
+                    occurrence.reason='condition_window_expired'
+                    evaluation={'state':'indeterminate','operator':occurrence_policy_revision.conditions.get('operator','all'),
+                                'evaluated_at':now.isoformat(),'rules':[]}
+                    record_occurrence_evaluation(occurrence,occurrence_policy_revision,evaluation,'expired',occurrence.reason,operator)
+                    occurrence.save()
+                    audit(definition,'occurrence',operator,occurrence_id=str(occurrence.pk),endpoint_id=str(endpoint.pk),
+                          action_id=action_id,action_version=action_version,status=occurrence.status,reason=occurrence.reason)
+                    continue
+                evaluation=evaluate_conditions(endpoint,occurrence_policy_revision.conditions,now)
+                if evaluation['state'] != 'met':
+                    occurrence.reason='condition_'+evaluation['state']
+                    occurrence.status=('waiting_condition' if occurrence_policy_revision.condition_handling=='wait'
+                                       else 'skipped')
+                    record_occurrence_evaluation(occurrence,occurrence_policy_revision,evaluation,
+                                                 occurrence.status,occurrence.reason,operator)
+                    occurrence.save()
+                    audit(definition,'occurrence',operator,occurrence_id=str(occurrence.pk),endpoint_id=str(endpoint.pk),
+                          action_id=action_id,action_version=action_version,status=occurrence.status,reason=occurrence.reason)
+                    continue
+                active_policy_jobs=AutomationOccurrence.objects.filter(
+                    definition=definition,job__status__in=ACTIVE).exclude(pk=occurrence.pk).count()
+                if active_policy_jobs >= occurrence_policy_revision.concurrency_limit:
+                    occurrence.status='waiting_condition'
+                    occurrence.reason='concurrency_limit'
+                    record_occurrence_evaluation(occurrence,occurrence_policy_revision,evaluation,
+                                                 occurrence.status,occurrence.reason,operator)
+                    occurrence.save()
+                    audit(definition,'occurrence',operator,occurrence_id=str(occurrence.pk),endpoint_id=str(endpoint.pk),
+                          action_id=action_id,action_version=action_version,status=occurrence.status,reason=occurrence.reason)
+                    continue
+                record_occurrence_evaluation(occurrence,occurrence_policy_revision,evaluation,'eligible','',operator)
             if now >= expires:
                 occurrence.status='skipped' if definition.offline_policy=='skip' else 'expired'
                 occurrence.reason='window_elapsed'
@@ -338,6 +406,12 @@ def control_definition(user, definition_id, action, revision, now=None, request_
     definition=AutomationDefinition.objects.select_for_update().get(pk=definition_id)
     if type(revision) is not int or revision != definition.revision:
         raise ValueError('revision_conflict')
+    from .execution_policies import policy_revision_for_definition
+    policy_revision = policy_revision_for_definition(definition)
+    if policy_revision:
+        authorize(user, 'control_policy')
+        if action in ('run_now', 'run_now_endpoint'):
+            raise ValueError('intelligent_policy_use_policy_api')
     if action in ('run_now','run_now_endpoint'):
         if definition.state!='active':
             raise ValueError('definition_not_active')
@@ -375,9 +449,18 @@ def control_definition(user, definition_id, action, revision, now=None, request_
         definition.retry_count=0
         definition.retry_at=None
         definition.last_error=''
-        definition.next_due_at=slot(definition,now,inclusive=True)
-        if not definition.next_due_at:
-            definition.state='finished'
+        policy_revision = None
+        try:
+            from .execution_policies import policy_revision_for_definition
+            policy_revision = policy_revision_for_definition(definition)
+        except ImportError:
+            pass
+        if policy_revision and policy_revision.trigger == 'manual':
+            definition.next_due_at=None
+        else:
+            definition.next_due_at=slot(definition,now,inclusive=True)
+            if not definition.next_due_at:
+                definition.state='finished'
     elif action=='cancel' and definition.state not in ('cancelled','finished'):
         definition.state='cancelled'
         definition.next_due_at=None
@@ -390,6 +473,8 @@ def control_definition(user, definition_id, action, revision, now=None, request_
             job.automation_occurrence.save(update_fields=['status','reason'])
             AuditEvent.objects.create(event_type='job.cancelled',title='Automacao cancelada antes do despacho',description='Cancelamento autorizado.',
                 endpoint=job.endpoint,actor_type=AuditEvent.ACTOR_USER,actor_name=user.get_username(),metadata={'job_id':str(job.pk)})
+        AutomationOccurrence.objects.filter(definition=definition, status='waiting_condition').update(
+            status='cancelled', reason='definition_cancelled')
     else:
         raise ValueError('invalid_state_transition')
     definition.save()
@@ -504,11 +589,14 @@ def scheduler_round(now=None, limit=20, analysis_dry_run=False):
                 definition.save()
                 audit(definition,'retry',attempt=definition.retry_count,reason=definition.last_error,state=definition.state)
             failed+=1
+    from .execution_policies import reevaluate_waiting_policy_occurrences
+    waiting_policy_occurrences = reevaluate_waiting_policy_occurrences(now=now, limit=min(100, limit * 5))
     changes={'processed':processed,'failed':failed}
     if not failed:
         changes['last_success_at']=now
     AutomationSchedulerHealth.objects.filter(key='jobs').update(**changes)
-    result={'processed':processed,'failed':failed}
+    result={'processed':processed,'failed':failed,
+            'policy_occurrences_rechecked':waiting_policy_occurrences}
     if analysis_enabled or analysis_dry_run:
         from .telemetry_persisted_analysis import scheduled_analysis_round
         analysis = scheduled_analysis_round(
@@ -545,3 +633,5 @@ def validate_scheduled_dispatch(job):
         raise ValueError('automation_job_contract_changed')
     if not known_v2(job.endpoint):
         raise ValueError('jobs_v2_capability_unconfirmed')
+    from .execution_policies import revalidate_policy_dispatch
+    revalidate_policy_dispatch(job, occurrence)
