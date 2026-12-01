@@ -183,6 +183,7 @@ const {chromium} = require('playwright');
         await drawer.getByText('Não verificada', {exact: true}).waitFor();
         await drawer.getByText('Instalador aprovado', {exact: true}).waitFor();
         await page.screenshot({path: path.join(out, 'software-uploads-desktop.png'), fullPage: true});
+        await drawer.locator('[data-software-drawer-close]').click();
         const campaignsTab = page.getByRole('tab', {name: 'Distribuição'});
         await campaignsTab.click();
         await page.getByRole('heading', {name: 'Campanhas de software'}).waitFor();
