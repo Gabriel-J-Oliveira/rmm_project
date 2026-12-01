@@ -1654,6 +1654,33 @@ class AgentJobsPullView(APIView):
                                   'operation_id': str(job.payload.get('operation_id', ''))},
                     )
                     continue
+                if is_campaign_job:
+                    from .models import SoftwareDeploymentAttempt
+                    from .software_deployment_campaigns import campaign_retry_dispatch_authorized
+                    campaign_attempt = (SoftwareDeploymentAttempt.objects
+                        .select_related('target', 'target__campaign')
+                        .filter(job=job).first())
+                    if campaign_attempt and campaign_attempt.ordinal > 1 \
+                            and not campaign_retry_dispatch_authorized(campaign_attempt, now):
+                        # A retry's original receipt proof is held and checked
+                        # again in this pull transaction. If a conflicting ACK
+                        # appeared after job materialization, do not dispatch it.
+                        job.status = AgentJob.STATUS_CANCELLED
+                        job.error_code = 'SOFTWARE_CAMPAIGN_RETRY_EVIDENCE_INVALID'
+                        job.finished_at = now
+                        job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
+                        create_audit_event(
+                            event_type='software_campaign.retry_dispatch_blocked',
+                            title='Retry de software bloqueado antes do despacho',
+                            description='A evidência original de falha recuperável deixou de ser válida.',
+                            severity=AuditEvent.SEVERITY_WARNING,
+                            actor_type=AuditEvent.ACTOR_SYSTEM,
+                            actor_name='Sistema', endpoint=machine,
+                            metadata={'job_id': str(job.pk),
+                                      'attempt_id': str(campaign_attempt.pk),
+                                      'campaign_id': str(campaign_attempt.target.campaign_id)},
+                        )
+                        continue
             if job.job_type == AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY:
                 if not protocol_v2 or not getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED', False):
                     continue

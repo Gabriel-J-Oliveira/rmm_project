@@ -240,10 +240,12 @@ def _current_software(endpoint, *, now=None):
     return snapshot.installed_software
 
 
-def _already_satisfied(endpoint, package, operation, *, now=None):
-    profile = package.execution_profile if isinstance(package.execution_profile, dict) else {}
+def _already_satisfied(endpoint, package, operation, *, now=None, profile=None, package_type=None):
+    profile = profile if isinstance(profile, dict) else (
+        package.execution_profile if isinstance(package.execution_profile, dict) else {})
+    package_type = package_type or package.package_type
     detection = profile.get('detection') if isinstance(profile.get('detection'), dict) else {}
-    if package.package_type != SoftwarePackageRecord.TYPE_MSI or detection.get('method') != 'msi_product_code':
+    if package_type != SoftwarePackageRecord.TYPE_MSI or detection.get('method') != 'msi_product_code':
         return False
     current = _current_software(endpoint, now=now)
     if current is None:
@@ -254,9 +256,9 @@ def _already_satisfied(endpoint, package, operation, *, now=None):
     if operation in {'install', 'update'}:
         return bool(installed and str(installed.get('version', '')) == str(profile.get('expected_version', '')))
     if operation == 'uninstall':
-        # A fresh complete inventory with no exact ProductCode is positive
-        # evidence of the desired absent state.
-        return installed is None
+        # Generic inventory has no authoritative completeness marker. Absence
+        # of a ProductCode from that list cannot prove uninstall completion.
+        return False
     return False
 
 
@@ -274,17 +276,33 @@ def _reconcile_inconclusive_inventory(target, now):
     if (not endpoint or endpoint.pk != target.endpoint_uuid_snapshot
             or endpoint.machine_id != target.machine_id_snapshot):
         return False
+    attempt = target.attempts.order_by('-ordinal').first()
+    if target.campaign.operation == 'uninstall':
+        if attempt:
+            attempt.reason_code = 'uninstall_absence_not_proven_by_generic_inventory'
+            attempt.result_snapshot = {**(attempt.result_snapshot or {}), 'intervention_required': True}
+            attempt.save(update_fields=['reason_code', 'result_snapshot'])
+        target.last_result_snapshot = {**snapshot, 'intervention_required': True,
+            'reconciliation_note': 'Generic software inventory does not prove uninstall absence.'}
+        target.save(update_fields=['last_result_snapshot', 'updated_at'])
+        _set_target(target, SoftwareDeploymentTarget.STATE_INCONCLUSIVE,
+                    reason_code='operator_intervention_required', finish=True, now=now)
+        return False
     inventory = _current_inventory_snapshot(endpoint, now=now)
     if inventory is None:
         return False
-    profile = target.campaign.package.execution_profile if isinstance(target.campaign.package.execution_profile, dict) else {}
+    package_snapshot = target.campaign.package_snapshot if isinstance(target.campaign.package_snapshot, dict) else {}
+    profile = package_snapshot.get('profile') if isinstance(package_snapshot.get('profile'), dict) else {}
+    package_type = package_snapshot.get('package_type')
     detection = profile.get('detection') if isinstance(profile.get('detection'), dict) else {}
-    if target.campaign.package.package_type != SoftwarePackageRecord.TYPE_MSI \
+    if package_type != SoftwarePackageRecord.TYPE_MSI \
             or detection.get('method') != 'msi_product_code':
         return False
-    if not _already_satisfied(endpoint, target.campaign.package, target.campaign.operation, now=now):
+    if not attempt or not attempt.dispatched_at or inventory.collected_at <= attempt.dispatched_at:
         return False
-    attempt = target.attempts.order_by('-ordinal').first()
+    if not _already_satisfied(endpoint, target.campaign.package, target.campaign.operation,
+                              now=now, profile=profile, package_type=package_type):
+        return False
     evidence = {
         'source': 'fresh_heartbeat_inventory', 'snapshot_id': str(inventory.pk),
         'received_at': inventory.received_at.isoformat(), 'endpoint_uuid': str(endpoint.pk),
@@ -506,10 +524,12 @@ def _set_target(target, state, *, reason_code='', finish=False, now=None):
         _audit_target(target, 'software_campaign.target_state_changed', reason_code, {'state': state})
 
 
-def _validated_download_retry_evidence(target, attempt, now, *, expected=None):
+def _validated_download_retry_evidence(target, attempt, now, *, expected=None, lock_job=True):
     """Stable-style proof: exact failed job, immutable binding and conflict-free receipt."""
-    job = (AgentJob.objects.select_for_update().select_related('endpoint').filter(pk=attempt.job_id).first()
-           if attempt and attempt.job_id else None)
+    job_query = AgentJob.objects.select_related('endpoint').filter(pk=attempt.job_id) if attempt and attempt.job_id else None
+    if job_query is not None and lock_job:
+        job_query = job_query.select_for_update()
+    job = job_query.first() if job_query is not None else None
     endpoint = target.endpoint
     if (not job or not endpoint or job.status != AgentJob.STATUS_FAILED
             or not job.dispatched_at or not job.result_received_at or not job.result_id
@@ -567,6 +587,24 @@ def _validated_download_retry_evidence(target, attempt, now, *, expected=None):
     if expected is not None and evidence != expected:
         return None
     return evidence
+
+
+def campaign_retry_dispatch_authorized(attempt, now):
+    """Recheck the original download proof while the pull transaction is dispatching a retry."""
+    if not attempt or attempt.ordinal <= 1:
+        return True
+    previous = (attempt.target.attempts.select_for_update()
+                .filter(ordinal__lt=attempt.ordinal, outcome='retry_scheduled')
+                .order_by('-ordinal').first())
+    if not previous or previous.outcome != 'retry_scheduled':
+        return False
+    snapshot = previous.result_snapshot if isinstance(previous.result_snapshot, dict) else {}
+    expected = snapshot.get('retry_evidence')
+    # The failed job is terminal; the receipt row is locked by the validator.
+    # Avoid taking its job lock while pull already holds the endpoint lock,
+    # preserving the established pull/result lock order.
+    return _validated_download_retry_evidence(
+        attempt.target, previous, now, expected=expected, lock_job=False) is not None
 
 
 def _record_retry_or_failure(target, attempt, job, now):
@@ -674,6 +712,9 @@ def _reconcile_target(target, now):
             if job.error_code == 'SOFTWARE_OPERATION_AUTHORIZATION_REVOKED':
                 attempt.outcome = 'permanent_failure'
                 attempt.reason_code = 'authorization_revoked_before_dispatch'
+            elif job.error_code == 'SOFTWARE_CAMPAIGN_RETRY_EVIDENCE_INVALID':
+                attempt.outcome = 'inconclusive'
+                attempt.reason_code = 'retry_evidence_no_longer_valid'
             elif job.error_code == 'SOFTWARE_CAMPAIGN_PAUSED':
                 attempt.reason_code = 'campaign_paused_before_dispatch'
             elif job.error_code == 'SOFTWARE_CAMPAIGN_CANCELLED':
@@ -688,6 +729,20 @@ def _reconcile_target(target, now):
             if job.error_code == 'SOFTWARE_OPERATION_AUTHORIZATION_REVOKED':
                 _set_target(target, SoftwareDeploymentTarget.STATE_BLOCKED,
                             reason_code='authorization_revoked', finish=True, now=now)
+            elif job.error_code == 'SOFTWARE_CAMPAIGN_RETRY_EVIDENCE_INVALID':
+                previous = target.attempts.filter(outcome='retry_scheduled').order_by('-ordinal').first()
+                if previous:
+                    previous.outcome = 'inconclusive'
+                    previous.reason_code = 'retry_evidence_no_longer_valid'
+                    previous.retry_after = None
+                    previous.reconciled_at = now
+                    previous.save(update_fields=['outcome', 'reason_code', 'retry_after', 'reconciled_at'])
+                target.last_result_snapshot = {'retry_evidence_valid': False,
+                    'attempt_id': str(previous.pk) if previous else '',
+                    'intervention_required': True}
+                target.save(update_fields=['last_result_snapshot', 'updated_at'])
+                _set_target(target, SoftwareDeploymentTarget.STATE_INCONCLUSIVE,
+                            reason_code='retry_evidence_no_longer_valid', finish=True, now=now)
             elif job.error_code == 'SOFTWARE_CAMPAIGN_PAUSED' or target.campaign.state == SoftwareDeploymentCampaign.STATE_PAUSED:
                 _set_target(target, SoftwareDeploymentTarget.STATE_READY, reason_code='campaign_paused', now=now)
             elif job.error_code == 'SOFTWARE_CAMPAIGN_CANCELLED' or target.campaign.state == SoftwareDeploymentCampaign.STATE_CANCEL_REQUESTED:
