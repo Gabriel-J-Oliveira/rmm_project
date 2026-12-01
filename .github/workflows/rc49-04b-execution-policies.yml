@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 30
     env:
       DJANGO_SETTINGS_MODULE: config.settings_test
-      DATABASE_URL: sqlite:///:memory:
+      DATABASE_URL: "sqlite:///:memory:"
       DJANGO_SECRET_KEY: synthetic-execution-policy-test-key
     steps:
       - uses: actions/checkout@v4
@@ -93,7 +93,7 @@ jobs:
     timeout-minutes: 25
     env:
       DJANGO_SETTINGS_MODULE: config.settings_test_browser
-      DATABASE_URL: sqlite:///:memory:
+      DATABASE_URL: "sqlite:///:memory:"
       DJANGO_DEBUG: 'True'
       DJANGO_SECRET_KEY: synthetic-execution-policy-test-key
       NIGHTOWL_TEST_BROWSER_E2E: '1'
