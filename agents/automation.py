@@ -256,78 +256,232 @@ def known_v2(endpoint):
             ('jobs_protocol_v2' in capabilities or 'job_protocol_v2' in capabilities))
 
 
-def materialize(definition, due, now, invocation_key='scheduled', operator=None, target_ids=None):
-    expires=due+timedelta(seconds=definition.validity_seconds)
-    targets=definition.targets
-    if target_ids is not None:
-        requested={str(value) for value in target_ids}
-        targets=[target for target in targets if target.get('id') in requested]
-        if len(targets)!=len(requested):
-            raise ValueError('endpoint_not_assigned')
-    for target in sorted(targets,key=lambda t:t['id']):
-        endpoint=AgentMachine.objects.select_for_update().get(pk=target['id'])
-        action = get_action(definition.job_type)
+def materialize(definition, due, now, invocation_key='scheduled', operator=None, target_ids=None,
+                occurrence_id=None):
+    from django.contrib.auth import get_user_model
+    from .execution_policies import (_policy_action_reason, evaluate_conditions, policy_revision_for_definition,
+                                     record_occurrence_evaluation, serialize_policy_revision)
+    from .models import IntelligentExecutionPolicyRevision
+
+    existing = None
+    if occurrence_id:
+        existing = AutomationOccurrence.objects.filter(
+            pk=occurrence_id, definition=definition).first()
+        if not existing:
+            raise ValueError('policy_occurrence_unavailable')
+        if existing.status not in ('waiting_condition', 'waiting_online'):
+            return
+        policy_id = (existing.snapshot or {}).get('policy_id')
+        policy_revision = IntelligentExecutionPolicyRevision.objects.filter(
+            policy_id=policy_id, revision=existing.revision).first() if policy_id else None
+        if not policy_revision:
+            existing.status, existing.reason = 'blocked', 'execution_policy_revision_unavailable'
+            existing.save(update_fields=['status', 'reason'])
+            return
+        expires = existing.expires_at
+        target = (existing.snapshot or {}).get('target')
+        if not isinstance(target, dict) or str(target.get('id')) != str(existing.endpoint_id):
+            existing.status, existing.reason = 'blocked', 'execution_policy_target_snapshot_invalid'
+            existing.save(update_fields=['status', 'reason'])
+            return
+        targets = [target]
+    else:
+        policy_revision = policy_revision_for_definition(definition)
+        expires = due + timedelta(seconds=policy_revision.window_seconds if policy_revision else definition.validity_seconds)
+        targets = definition.targets
+        if target_ids is not None:
+            requested = {str(value) for value in target_ids}
+            targets = [target for target in targets if target.get('id') in requested]
+            if len(targets) != len(requested):
+                raise ValueError('endpoint_not_assigned')
+
+    for target in sorted(targets, key=lambda item: item['id']):
+        endpoint = AgentMachine.objects.select_for_update().get(pk=target['id'])
+        action_id = policy_revision.action_id if policy_revision else definition.job_type
+        action_version = policy_revision.action_version if policy_revision else None
+        action = get_action(action_id, action_version)
         if not action or 'automation' not in action.execution_modes:
             raise ValueError('job_not_schedulable')
-        identity = uuid.uuid5(definition.pk,invocation_key+str(endpoint.pk)) if invocation_key!='scheduled' else uuid.uuid5(definition.pk,f'{definition.revision}:{due.isoformat()}:{endpoint.pk}')
-        occurrence,created=AutomationOccurrence.objects.get_or_create(pk=identity,
-            defaults={'definition':definition,'revision':definition.revision,'scheduled_for':due,'endpoint':endpoint,
-                'invocation_key':invocation_key,'expires_at':expires,'status':'pending',
-                'snapshot':{'name':definition.name,'job_type':definition.job_type,
-                            'action_id':definition.job_type,
-                            'action_version':action.version,
-                            'payload':definition.payload,
-                            'target':target,'owner_id':(operator or definition.owner).pk if (operator or definition.owner) else None,
-                            'schedule':definition.schedule,'timezone':definition.timezone_name,
-                            'offline_policy':definition.offline_policy,'manual':operator is not None,
-                            'coalesced_from':definition.next_due_at.isoformat() if definition.next_due_at and due>definition.next_due_at else None}})
-        if not created:
+        identity = (uuid.UUID(str(occurrence_id)) if occurrence_id else
+                    uuid.uuid5(definition.pk, invocation_key + str(endpoint.pk)) if invocation_key != 'scheduled' else
+                    uuid.uuid5(definition.pk, f'{definition.revision}:{due.isoformat()}:{endpoint.pk}'))
+        actor = operator
+        if existing:
+            actor_id = (existing.snapshot or {}).get('owner_id')
+            actor = get_user_model().objects.filter(pk=actor_id).first()
+        else:
+            actor = actor or definition.owner
+        snapshot_defaults = {
+            'name': definition.name, 'job_type': action_id, 'action_id': action_id,
+            'action_version': action.version,
+            'payload': policy_revision.parameters if policy_revision else definition.payload,
+            'target': target, 'owner_id': actor.pk if actor else None,
+            'schedule': policy_revision.schedule_snapshot if policy_revision else definition.schedule,
+            'timezone': policy_revision.timezone_name if policy_revision else definition.timezone_name,
+            'offline_policy': policy_revision.offline_policy if policy_revision else definition.offline_policy,
+            'manual': operator is not None,
+            'coalesced_from': definition.next_due_at.isoformat() if definition.next_due_at and due > definition.next_due_at else None,
+        }
+        if policy_revision:
+            snapshot_defaults.update({
+                'policy_id': str(policy_revision.policy_id), 'policy_revision': policy_revision.revision,
+                'policy_snapshot_sha256': policy_revision.snapshot_sha256,
+                'policy_snapshot': serialize_policy_revision(policy_revision),
+                'policy_conditions': policy_revision.conditions,
+                'policy_concurrency_limit': policy_revision.concurrency_limit,
+            })
+        if existing:
+            occurrence = AutomationOccurrence.objects.select_for_update().get(pk=existing.pk)
+            existing = occurrence
+            created = False
+        else:
+            occurrence, created = AutomationOccurrence.objects.get_or_create(
+                pk=identity,
+                defaults={'definition': definition, 'revision': policy_revision.revision if policy_revision else definition.revision,
+                          'scheduled_for': due, 'endpoint': endpoint, 'invocation_key': invocation_key,
+                          'expires_at': expires, 'status': 'pending', 'snapshot': snapshot_defaults})
+        if not created and (not policy_revision or occurrence.status not in ('waiting_condition', 'waiting_online')):
             continue
         snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
         action_id = snapshot.get('action_id', snapshot.get('job_type'))
         action_version = snapshot.get('action_version', 1)
         action = get_action(action_id, action_version)
+        occurrence_policy_revision = policy_revision
+        if policy_revision and not created:
+            occurrence_policy_revision = IntelligentExecutionPolicyRevision.objects.filter(
+                policy_id=policy_revision.policy_id, revision=occurrence.revision).first()
         try:
-            actor=operator or definition.owner
-            authorize(actor,'add_agentjob')
-            endpoint_identity(endpoint,target)
-            if action is None or action.action_id != definition.job_type:
+            authorize(actor, 'add_agentjob')
+            endpoint_identity(endpoint, target)
+            if occurrence_policy_revision:
+                current_revision = IntelligentExecutionPolicyRevision.objects.filter(
+                    policy_id=occurrence_policy_revision.policy_id).order_by('-revision').first()
+                current_scope = {row.get('id') for row in current_revision.scope_snapshot
+                                 if isinstance(row, dict)} if current_revision else set()
+                action_reason = (_policy_action_reason(actor, endpoint, action)
+                                 if actor and action else 'execution_policy_authorization_or_action_changed')
+                if (not actor or not actor.is_active or not actor.has_perm('agents.add_automationdefinition')
+                        or not actor.has_perm('agents.execute_policy') or action is None
+                        or current_revision is None or str(endpoint.pk) not in current_scope
+                        or current_revision.action_id != occurrence_policy_revision.action_id
+                        or current_revision.action_version != occurrence_policy_revision.action_version
+                        or action.action_id != occurrence_policy_revision.action_id
+                        or action.version != occurrence_policy_revision.action_version or action_reason):
+                    raise ValueError('execution_policy_authorization_or_scope_changed')
+            elif action is None or action.action_id != definition.job_type:
                 raise ValueError('automation_action_version_unavailable')
-            payload=validate_payload(definition.job_type,snapshot.get('payload',{}),version=action_version)
+            payload = validate_payload(action_id, snapshot.get('payload', {}), version=action_version)
             if not known_v2(endpoint):
                 raise ValueError('jobs_v2_capability_unconfirmed')
         except (PermissionError, ValueError) as error:
-            occurrence.status='blocked'
-            occurrence.reason=str(error)
+            occurrence.status, occurrence.reason = 'blocked', str(error)
+            occurrence.save(update_fields=['status', 'reason'])
+            audit(definition, 'occurrence', actor, occurrence_id=str(occurrence.pk),
+                  endpoint_id=str(endpoint.pk), status=occurrence.status, reason=occurrence.reason)
+            continue
+
+        if policy_revision:
+            if now >= occurrence.expires_at:
+                _finish_waiting_occurrence(occurrence, 'expired', 'condition_window_expired', actor)
+                continue
+            if not online(endpoint, now):
+                if occurrence_policy_revision.offline_policy == 'wait':
+                    occurrence.status, occurrence.reason = 'waiting_online', 'endpoint_offline'
+                    occurrence.save(update_fields=['status', 'reason'])
+                else:
+                    final = 'skipped' if occurrence_policy_revision.offline_policy == 'skip' else 'expired'
+                    _finish_waiting_occurrence(occurrence, final, 'endpoint_offline', actor)
+                continue
+            evaluation = evaluate_conditions(endpoint, occurrence_policy_revision.conditions, now)
+            if evaluation['state'] != 'met':
+                decision = ('waiting_condition' if occurrence_policy_revision.condition_handling == 'wait' else 'skipped')
+                _set_policy_wait_state(occurrence, occurrence_policy_revision, evaluation,
+                                       decision, 'condition_' + evaluation['state'], actor)
+                if decision == 'skipped':
+                    _cancel_queued_policy_job(occurrence, 'POLICY_CONDITION_NOT_MET')
+                continue
+            active_policy_jobs = AutomationOccurrence.objects.filter(
+                definition=definition, status='enqueued', job__status__in=ACTIVE).exclude(pk=occurrence.pk).count()
+            if active_policy_jobs >= occurrence_policy_revision.concurrency_limit:
+                _set_policy_wait_state(occurrence, occurrence_policy_revision, evaluation,
+                                       'waiting_condition', 'concurrency_limit', actor)
+                continue
+            record_occurrence_evaluation(occurrence, occurrence_policy_revision, evaluation, 'eligible', '', actor)
+
+        if now >= occurrence.expires_at:
+            occurrence.status = 'skipped' if definition.offline_policy == 'skip' else 'expired'
+            occurrence.reason = 'window_elapsed'
+        elif not online(endpoint, now) and definition.offline_policy != 'wait':
+            occurrence.status = 'skipped' if definition.offline_policy == 'skip' else 'expired'
+            occurrence.reason = 'endpoint_offline'
+        elif endpoint.jobs.filter(status__in=ACTIVE).exclude(pk=occurrence.job_id).exists():
+            occurrence.status, occurrence.reason = 'skipped', 'overlap_blocked'
         else:
-            if now >= expires:
-                occurrence.status='skipped' if definition.offline_policy=='skip' else 'expired'
-                occurrence.reason='window_elapsed'
-            elif not online(endpoint,now) and definition.offline_policy!='wait':
-                occurrence.status='skipped' if definition.offline_policy=='skip' else 'expired'
-                occurrence.reason='endpoint_offline'
-            elif endpoint.jobs.filter(status__in=ACTIVE).exists():
-                occurrence.status='skipped'
-                occurrence.reason='overlap_blocked'
+            if action_id == 'ping':
+                payload['target'] = endpoint.hostname.rstrip('.') + (
+                    '.' + endpoint.domain.rstrip('.') if endpoint.domain and
+                    not endpoint.hostname.lower().endswith('.' + endpoint.domain.lower()) else '')
+            if occurrence.job_id:
+                queued_job = AgentJob.objects.select_for_update().filter(
+                    pk=occurrence.job_id, status=AgentJob.STATUS_QUEUED,
+                    expires_at=occurrence.expires_at, job_type=action_id, payload=payload).first()
+                if not queued_job:
+                    occurrence.status, occurrence.reason = 'blocked', 'policy_pending_job_contract_changed'
+                else:
+                    occurrence.status, occurrence.reason = 'enqueued', ''
             else:
-                if definition.job_type=='ping':
-                    payload['target']=endpoint.hostname.rstrip('.') + ('.'+endpoint.domain.rstrip('.') if endpoint.domain and not endpoint.hostname.lower().endswith('.'+endpoint.domain.lower()) else '')
-                job=AgentJob.objects.create(endpoint=endpoint,job_type=definition.job_type,payload=payload,
-                    created_by=actor.get_username(),expires_at=expires,correlation_id=str(occurrence.pk),
-                    timeout_seconds=action.timeout_seconds)
-                occurrence.job=job
-                occurrence.status='enqueued'
-                AuditEvent.objects.create(event_type='job.created',title='Job de automacao criado',description=definition.job_type,
-                    endpoint=endpoint,actor_type=AuditEvent.ACTOR_USER if operator else AuditEvent.ACTOR_SCHEDULER,
+                job = AgentJob.objects.create(endpoint=endpoint, job_type=action_id, payload=payload,
+                    created_by=actor.get_username(), expires_at=occurrence.expires_at,
+                    correlation_id=str(occurrence.pk), timeout_seconds=action.timeout_seconds)
+                occurrence.job = job
+                occurrence.status, occurrence.reason = 'enqueued', ''
+                AuditEvent.objects.create(event_type='job.created', title='Job de automacao criado',
+                    description=action_id, endpoint=endpoint,
+                    actor_type=AuditEvent.ACTOR_USER if operator else AuditEvent.ACTOR_SCHEDULER,
                     actor_name=actor.get_username() if operator else 'process_job_automations',
-                    metadata={'job_id':str(job.pk),'occurrence_id':str(occurrence.pk),
-                        'definition_id':str(definition.pk),'action_id':action.action_id,
-                        'action_version':action.version,
-                        'parameters':snapshot.get('payload',{})})
+                    metadata={'job_id': str(job.pk), 'occurrence_id': str(occurrence.pk),
+                        'definition_id': str(definition.pk), 'action_id': action.action_id,
+                        'action_version': action.version, 'parameters': snapshot.get('payload', {})})
         occurrence.save()
-        audit(definition,'occurrence',operator,occurrence_id=str(occurrence.pk),endpoint_id=str(endpoint.pk),
-              action_id=action_id,action_version=action_version,
-              parameters=snapshot.get('payload',{}),status=occurrence.status,reason=occurrence.reason)
+        audit(definition, 'occurrence', actor, occurrence_id=str(occurrence.pk),
+              endpoint_id=str(endpoint.pk), action_id=action_id, action_version=action_version,
+              parameters=snapshot.get('payload', {}), status=occurrence.status, reason=occurrence.reason)
+
+
+def _cancel_queued_policy_job(occurrence, error_code):
+    if not occurrence.job_id:
+        return
+    job = AgentJob.objects.select_for_update().filter(pk=occurrence.job_id, status=AgentJob.STATUS_QUEUED).first()
+    if not job:
+        return
+    job.status, job.error_code, job.finished_at = AgentJob.STATUS_CANCELLED, error_code, timezone.now()
+    job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
+    AuditEvent.objects.create(event_type='job.cancelled', title='Job de politica cancelado',
+        description='A ocorrencia deixou de ser elegivel antes do despacho.', endpoint=job.endpoint,
+        actor_type=AuditEvent.ACTOR_SYSTEM, actor_name='Sistema',
+        metadata={'job_id': str(job.pk), 'occurrence_id': str(occurrence.pk), 'reason': error_code})
+
+
+def _finish_waiting_occurrence(occurrence, status, reason, actor=None):
+    occurrence.status, occurrence.reason = status, reason
+    occurrence.save(update_fields=['status', 'reason'])
+    _cancel_queued_policy_job(occurrence, 'POLICY_WINDOW_CLOSED')
+    from .models import IntelligentExecutionPolicyRevision
+    revision = IntelligentExecutionPolicyRevision.objects.filter(
+        policy_id=(occurrence.snapshot or {}).get('policy_id'), revision=occurrence.revision).first()
+    if revision:
+        evaluation = {'state': 'indeterminate', 'operator': revision.conditions.get('operator', 'all'),
+                      'evaluated_at': timezone.now().isoformat(), 'rules': []}
+        from .execution_policies import record_occurrence_evaluation
+        record_occurrence_evaluation(occurrence, revision, evaluation, status, reason, actor)
+        occurrence.save(update_fields=['snapshot'])
+
+
+def _set_policy_wait_state(occurrence, revision, evaluation, status, reason, actor=None):
+    from .execution_policies import record_occurrence_evaluation
+    occurrence.status, occurrence.reason = status, reason
+    record_occurrence_evaluation(occurrence, revision, evaluation, status, reason, actor)
+    occurrence.save(update_fields=['status', 'reason', 'snapshot'])
 
 
 @transaction.atomic
@@ -338,6 +492,12 @@ def control_definition(user, definition_id, action, revision, now=None, request_
     definition=AutomationDefinition.objects.select_for_update().get(pk=definition_id)
     if type(revision) is not int or revision != definition.revision:
         raise ValueError('revision_conflict')
+    from .execution_policies import policy_revision_for_definition
+    policy_revision = policy_revision_for_definition(definition)
+    if policy_revision:
+        authorize(user, 'control_policy')
+        if action in ('run_now', 'run_now_endpoint'):
+            raise ValueError('intelligent_policy_use_policy_api')
     if action in ('run_now','run_now_endpoint'):
         if definition.state!='active':
             raise ValueError('definition_not_active')
@@ -375,9 +535,18 @@ def control_definition(user, definition_id, action, revision, now=None, request_
         definition.retry_count=0
         definition.retry_at=None
         definition.last_error=''
-        definition.next_due_at=slot(definition,now,inclusive=True)
-        if not definition.next_due_at:
-            definition.state='finished'
+        policy_revision = None
+        try:
+            from .execution_policies import policy_revision_for_definition
+            policy_revision = policy_revision_for_definition(definition)
+        except ImportError:
+            pass
+        if policy_revision and policy_revision.trigger == 'manual':
+            definition.next_due_at=None
+        else:
+            definition.next_due_at=slot(definition,now,inclusive=True)
+            if not definition.next_due_at:
+                definition.state='finished'
     elif action=='cancel' and definition.state not in ('cancelled','finished'):
         definition.state='cancelled'
         definition.next_due_at=None
@@ -390,6 +559,9 @@ def control_definition(user, definition_id, action, revision, now=None, request_
             job.automation_occurrence.save(update_fields=['status','reason'])
             AuditEvent.objects.create(event_type='job.cancelled',title='Automacao cancelada antes do despacho',description='Cancelamento autorizado.',
                 endpoint=job.endpoint,actor_type=AuditEvent.ACTOR_USER,actor_name=user.get_username(),metadata={'job_id':str(job.pk)})
+        AutomationOccurrence.objects.filter(definition=definition,
+            status__in=('waiting_condition', 'waiting_online')).update(
+            status='cancelled', reason='definition_cancelled')
     else:
         raise ValueError('invalid_state_transition')
     definition.save()
@@ -457,6 +629,14 @@ def scheduler_round(now=None, limit=20, analysis_dry_run=False):
             job.error_code='AUTOMATION_WINDOW_ELAPSED'
             job.finished_at=now
             job.save(update_fields=['status','error_code','finished_at','updated_at'])
+            try:
+                occurrence = job.automation_occurrence
+            except AutomationOccurrence.DoesNotExist:
+                occurrence = None
+            if occurrence and occurrence.status not in ('cancelled', 'blocked', 'skipped', 'expired'):
+                occurrence.status = 'expired'
+                occurrence.reason = 'window_elapsed'
+                occurrence.save(update_fields=['status', 'reason'])
             AuditEvent.objects.create(event_type='job.expired',title='Janela da automacao encerrada',description='Nenhuma execucao tardia autorizada.',
                 endpoint=job.endpoint,actor_type=AuditEvent.ACTOR_SCHEDULER,actor_name='process_job_automations',metadata={'job_id':str(job.pk)})
     ids=list(AutomationDefinition.objects.filter(Q(retry_at__isnull=True)|Q(retry_at__lte=now),state='active',next_due_at__lte=now).order_by('next_due_at').values_list('pk',flat=True)[:limit])
@@ -504,11 +684,14 @@ def scheduler_round(now=None, limit=20, analysis_dry_run=False):
                 definition.save()
                 audit(definition,'retry',attempt=definition.retry_count,reason=definition.last_error,state=definition.state)
             failed+=1
+    from .execution_policies import reevaluate_waiting_policy_occurrences
+    waiting_policy_occurrences = reevaluate_waiting_policy_occurrences(now=now, limit=min(100, limit * 5))
     changes={'processed':processed,'failed':failed}
     if not failed:
         changes['last_success_at']=now
     AutomationSchedulerHealth.objects.filter(key='jobs').update(**changes)
-    result={'processed':processed,'failed':failed}
+    result={'processed':processed,'failed':failed,
+            'policy_occurrences_rechecked':waiting_policy_occurrences}
     if analysis_enabled or analysis_dry_run:
         from .telemetry_persisted_analysis import scheduled_analysis_round
         analysis = scheduled_analysis_round(
@@ -545,3 +728,5 @@ def validate_scheduled_dispatch(job):
         raise ValueError('automation_job_contract_changed')
     if not known_v2(job.endpoint):
         raise ValueError('jobs_v2_capability_unconfirmed')
+    from .execution_policies import revalidate_policy_dispatch
+    revalidate_policy_dispatch(job, occurrence)

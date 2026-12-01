@@ -32,7 +32,7 @@ let phase='initialization';
             return route.fulfill({body:fs.readFileSync(file),contentType:file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'application/octet-stream'});
         });
         await page.goto(server+'/jobs/?tab=automations');
-        const panel=page.locator('[data-automations-root]'),form=panel.locator('form');
+        const panel=page.locator('[data-automations-root]'),form=panel.locator('[data-automation-form]');
         assert.equal(await page.locator('h1.page-title').innerText(),'Políticas de Execução');
         assert.equal(await page.locator('.nav-item[href="/jobs/?tab=automations"]').evaluate(n=>n.classList.contains('active')),true);
         assert.equal(await panel.locator('table').first().locator('thead th').count(),7);

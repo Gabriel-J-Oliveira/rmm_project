@@ -77,6 +77,10 @@ jobs:
           node --test tests/frontend/test_alert_policies.cjs
           node --test tests/frontend/test_noc_refresh.cjs
           python manage.py test dashboard.test_alert_policies dashboard.test_execution_policies --noinput
+      - name: Intelligent execution policy regressions
+        run: >-
+          python manage.py test agents.test_execution_policies
+          --noinput --verbosity 2
       - name: Software package API and profile contracts
         run: >-
           python manage.py test
@@ -99,6 +103,7 @@ jobs:
           agents.test_manual_batch_postgresql
           dashboard.test_software_package_api.SoftwarePackageConcurrencyTests
           agents.test_software_publisher_policy_postgresql.PublisherPolicyPostgreSQLConcurrencyTests
+          agents.test_execution_policies.ExecutionPolicyPostgresConcurrencyTests
           --noinput --verbosity 2
 
   windows-e2e:
@@ -192,6 +197,19 @@ jobs:
         run: npm install --no-save --no-package-lock --ignore-scripts playwright@1.63.0
       - name: Install pinned Chrome for Testing
         run: ./scripts/Install-TestChrome.ps1
+      - name: Run intelligent execution policy desktop/mobile browser test
+        env:
+          NIGHTOWL_TEST_BROWSER_E2E: '1'
+        run: >-
+          python manage.py test agents.test_execution_policies_browser
+          --settings=config.settings_test_browser --noinput --verbosity 2
+      - name: Upload intelligent execution policy screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: intelligent-execution-policy-desktop-mobile
+          path: ${{ runner.temp }}/nightowl-execution-policies/*.png
+          if-no-files-found: warn
       - name: Run real browser and ConPTY on a clean runner
         run: ./scripts/Invoke-WindowsE2E.ps1 -BrowserOnly
       - name: Upload NOC desktop and mobile screenshots

@@ -10,7 +10,7 @@ from django.contrib.auth import authenticate
 from django.core.exceptions import ValidationError
 from django.core.cache import cache
 from django.http import HttpResponse
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.db.models import Q
 from django.urls import reverse
 from django.utils.dateparse import parse_datetime
@@ -1463,6 +1463,18 @@ class AgentJobsPullView(APIView):
             candidates = candidates.filter(job_type=AgentJob.TYPE_UNINSTALL_AGENT, payload__verified_removal=True)
         candidate_rows = list(candidates.order_by('queued_at').values(
             'pk', 'job_type', 'status', 'agent_release_id', 'payload')[:5])
+        from .models import AutomationDefinition, AutomationOccurrence
+        automation_refs = list(AutomationOccurrence.objects.filter(
+            job_id__in=[row['pk'] for row in candidate_rows],
+            definition__intelligent_policy__isnull=False).values('job_id', 'definition_id'))
+        automation_definition_ids = {row['definition_id'] for row in automation_refs}
+        definition_query = AutomationDefinition.objects.filter(pk__in=automation_definition_ids).order_by('pk')
+        locked_definitions = (definition_query.select_for_update(skip_locked=True).all()
+                              if connection.features.has_select_for_update_skip_locked
+                              else definition_query.select_for_update())
+        locked_definition_ids = set(locked_definitions.values_list('pk', flat=True))
+        deferred_automation_job_ids = {row['job_id'] for row in automation_refs
+                                       if row['definition_id'] not in locked_definition_ids}
         rollout_refs = {}
         for row in candidate_rows:
             if row['job_type'] != AgentJob.TYPE_UPDATE_AGENT or row['status'] != AgentJob.STATUS_QUEUED:
@@ -1517,6 +1529,8 @@ class AgentJobsPullView(APIView):
                     .select_for_update(skip_locked=True, of=('self',)).order_by('queued_at'))
         response_jobs = []
         for job in jobs:
+            if job.pk in deferred_automation_job_ids:
+                continue
             removal = None
             if job.job_type == AgentJob.TYPE_UNINSTALL_AGENT and job.payload.get('verified_removal') is True:
                 from .agent_removal import removal_block_reason, removal_identity_matches
@@ -1604,8 +1618,13 @@ class AgentJobsPullView(APIView):
             if not protocol_v2 and hasattr(job,'automation_occurrence'):
                 continue
             from .automation import validate_scheduled_dispatch
+            from .execution_policies import AutomationDispatchDeferred
             try:
                 validate_scheduled_dispatch(job)
+            except AutomationDispatchDeferred:
+                # A paused policy or condition changed before pull. Keep the
+                # same queued job for an in-window reevaluation; never deliver it.
+                continue
             except (PermissionError, ValueError):
                 job.status=AgentJob.STATUS_CANCELLED
                 job.error_code='AUTOMATION_AUTHORIZATION_REVOKED'
