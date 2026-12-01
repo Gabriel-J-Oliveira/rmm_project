@@ -13,6 +13,7 @@ let phase = 'initialization';
         'NIGHTOWL_TEST_CHROME must point to the verified browser executable');
     const endpointId = process.env.NIGHTOWL_E2E_ENDPOINT;
     assert(endpointId, 'Synthetic endpoint context is required');
+    const inventoryPath = '/api/agent/printer-inventory/' + endpointId + '/';
     const browser = await chromium.launch({headless: true, executablePath: chromePath});
     try {
         const context = await browser.newContext({viewport: {width: 1440, height: 1000}});
@@ -25,14 +26,14 @@ let phase = 'initialization';
         await page.route('**/api/agent/printer-inventory/**', async route => {
             const request = route.request();
             const url = new URL(request.url());
-            assert(url.pathname.startsWith('/api/agent/printer-inventory/' + endpointId + '/'));
-            if (request.method() === 'GET' && url.pathname.endsWith('/')) {
+            assert(url.pathname.startsWith(inventoryPath));
+            if (request.method() === 'GET' && url.pathname === inventoryPath) {
                 return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({
                     available: true, reason_code: '', can_request: true, machine_id: 'synthetic-machine-id',
                     inventory: null, received_at: null
                 })});
             }
-            if (request.method() === 'POST' && url.pathname.endsWith('/')) {
+            if (request.method() === 'POST' && url.pathname === inventoryPath) {
                 api.requests++;
                 api.csrf = request.headers()['x-csrftoken'] || '';
                 const body = request.postDataJSON();
@@ -42,7 +43,7 @@ let phase = 'initialization';
                     job_id: 'printer-job-synthetic-1', status: 'queued', request_id: body.request_id
                 })});
             }
-            if (request.method() === 'GET' && url.pathname.endsWith('/printer-job-synthetic-1/')) {
+            if (request.method() === 'GET' && url.pathname === inventoryPath + 'jobs/printer-job-synthetic-1/') {
                 api.polls++;
                 return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({
                     job_id: 'printer-job-synthetic-1', status: 'completed', finished_at: collectedAt,
