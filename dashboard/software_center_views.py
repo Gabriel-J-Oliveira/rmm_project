@@ -25,6 +25,9 @@ def software_center(request):
         'active_nav': 'software',
         'inventory_api_url': reverse('software-inventory-data'),
         'packages_api_url': reverse('software-packages-data'),
+        'publishers_api_url': reverse('software-publishers-data'),
+        'publisher_create_url': reverse('software-publisher-create'),
+        'publisher_reconcile_url': reverse('software-publisher-reconcile'),
         'package_create_url': reverse('software-package-create'),
         'package_max_upload_bytes': getattr(settings, 'NIGHTOWL_SOFTWARE_PACKAGE_MAX_UPLOAD_BYTES', 1024 * 1024 * 1024),
         'can_upload_packages': request.user.is_superuser or request.user.has_perm('agents.add_softwarepackagerecord'),
@@ -36,6 +39,7 @@ def software_center(request):
         'can_configure_software_profiles': request.user.is_superuser or request.user.has_perm('agents.configure_softwarepackageprofile'),
         'can_approve_software_profiles': request.user.is_superuser or request.user.has_perm('agents.approve_softwarepackageprofile'),
         'can_execute_software_operations': request.user.is_superuser or request.user.has_perm('agents.execute_softwarepackageoperation'),
+        'can_manage_publishers': request.user.is_superuser or request.user.has_perm('agents.add_softwarepublisherrecord'),
     })
 
 

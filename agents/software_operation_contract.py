@@ -109,6 +109,11 @@ def prepare_software_operation_snapshot(operator, endpoint_id, package_id, opera
         raise SoftwareOperationBlocked('execution_profile_not_approved_for_artifact')
     if not operation_is_configured(package.execution_profile, operation):
         raise SoftwareOperationBlocked('operation_not_configured')
+    try:
+        from .software_publisher_policy import operation_policy_snapshot
+        publisher_policy = operation_policy_snapshot(endpoint, package.package_type, operation)
+    except ValueError as exc:
+        raise SoftwareOperationBlocked(getattr(exc, 'code', str(exc))) from None
     if not _artifact_matches(package):
         raise SoftwareOperationBlocked('artifact_integrity_failed')
     if AgentJob.objects.filter(endpoint=endpoint, status__in=ACTIVE_STATES).exists():
@@ -144,6 +149,7 @@ def prepare_software_operation_snapshot(operator, endpoint_id, package_id, opera
             'id': str(operator.pk), 'username': operator.get_username(),
             'authorization': 'agents.execute_softwarepackageoperation',
         },
+        'publisher_policy': publisher_policy,
         'created_at': now.isoformat(),
     }
 
@@ -300,6 +306,16 @@ def validate_software_operation_dispatch(job, *, endpoint=None):
         raise SoftwareOperationBlocked('software_operation_snapshot_invalid')
 
     package = record.package
+    try:
+        from .software_publisher_policy import operation_policy_snapshot_still_authorized
+        publisher_policy_still_authorized = operation_policy_snapshot_still_authorized(
+            target, snapshot.get('publisher_policy', {'mode': 'legacy'}),
+            package.package_type, record.operation,
+        )
+    except ValueError as exc:
+        raise SoftwareOperationBlocked(getattr(exc, 'code', str(exc))) from None
+    if not publisher_policy_still_authorized:
+        raise SoftwareOperationBlocked('publisher_policy_changed')
     if (package.approval_status != SoftwarePackageRecord.STATUS_APPROVED
             or not package.approved_at or not package.approved_by_id
             or package.approved_at.isoformat() != record.snapshot.get('package', {}).get('artifact_approved_at')

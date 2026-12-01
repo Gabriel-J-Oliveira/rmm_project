@@ -9,6 +9,10 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.serialization import pkcs7
+from cryptography.x509.oid import NameOID
+
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
@@ -137,6 +141,69 @@ def stage_upload(uploaded_file) -> StagedPackage:
         except OSError:
             pass
         raise
+
+
+def extract_authenticode_signer_candidates(path: Path) -> list[dict]:
+    """Extract public certificate metadata from a PE certificate table only.
+
+    This does not validate the Authenticode digest, timestamp, chain, revocation,
+    or whether a certificate signed the executable. Callers must label results
+    as candidates and keep all approvals manual.
+    """
+    try:
+        file_size = path.stat().st_size
+        with path.open('rb') as stream:
+            dos = stream.read(64)
+            if len(dos) < 64 or dos[:2] != b'MZ':
+                return []
+            pe_offset = int.from_bytes(dos[0x3c:0x40], 'little')
+            if pe_offset < 64 or pe_offset > MAX_PE_HEADER_OFFSET or pe_offset + 24 > file_size:
+                return []
+            stream.seek(pe_offset)
+            if stream.read(4) != b'PE\0\0':
+                return []
+            coff = stream.read(20)
+            optional_size = int.from_bytes(coff[16:18], 'little')
+            optional = stream.read(optional_size)
+            if len(optional) != optional_size or len(optional) < 2:
+                return []
+            magic = int.from_bytes(optional[:2], 'little')
+            data_directory_offset = 96 if magic == 0x10b else 112 if magic == 0x20b else None
+            if data_directory_offset is None or data_directory_offset + (5 * 8) > len(optional):
+                return []
+            certificate_offset = int.from_bytes(optional[data_directory_offset + 32:data_directory_offset + 36], 'little')
+            certificate_size = int.from_bytes(optional[data_directory_offset + 36:data_directory_offset + 40], 'little')
+            if not certificate_offset or not certificate_size or certificate_size > 8 * 1024 * 1024:
+                return []
+            if certificate_offset + certificate_size > file_size:
+                return []
+            stream.seek(certificate_offset)
+            table = stream.read(certificate_size)
+        candidates = {}
+        offset = 0
+        while offset + 8 <= len(table) and len(candidates) < 16:
+            record_length = int.from_bytes(table[offset:offset + 4], 'little')
+            revision = int.from_bytes(table[offset + 4:offset + 6], 'little')
+            cert_type = int.from_bytes(table[offset + 6:offset + 8], 'little')
+            if record_length < 8 or offset + record_length > len(table):
+                return []
+            if revision == 0x0200 and cert_type == 0x0002:
+                for cert in pkcs7.load_der_pkcs7_certificates(table[offset + 8:offset + record_length]):
+                    fingerprint = cert.fingerprint(hashes.SHA256()).hex()
+                    candidates.setdefault(fingerprint, {
+                        'certificate_pem': cert.public_bytes(serialization.Encoding.PEM).decode('ascii'),
+                        'fingerprint_sha256': fingerprint,
+                        'subject': cert.subject.rfc4514_string()[:1000],
+                        'issuer': cert.issuer.rfc4514_string()[:1000],
+                        'serial_number': format(cert.serial_number, 'x')[:160],
+                        'not_before': cert.not_valid_before_utc.isoformat(),
+                        'not_after': cert.not_valid_after_utc.isoformat(),
+                        'extraction': 'pe_certificate_table_candidate_not_verified',
+                    })
+            offset += (record_length + 7) & ~7
+        return list(candidates.values())
+    except Exception:
+        return []
 
 
 def promote_staged(staged: StagedPackage, package_id) -> str:

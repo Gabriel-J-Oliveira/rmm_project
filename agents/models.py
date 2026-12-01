@@ -2084,6 +2084,7 @@ class AgentJob(models.Model):
     TYPE_CONFIGURE_TELEMETRY = 'configure_telemetry'
     TYPE_COLLECT_SERVICES = 'collect_services'
     TYPE_INSTALL_SOFTWARE = 'install_software'
+    TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY = 'sync_software_publisher_policy'
     TYPE_OPERATIONAL_ACTION = 'operational_action'
     TYPE_CHOICES = [
         (TYPE_FORCE_INVENTORY, 'Force inventory'),
@@ -2101,6 +2102,7 @@ class AgentJob(models.Model):
         (TYPE_CONFIGURE_TELEMETRY, 'Configure telemetry'),
         (TYPE_COLLECT_SERVICES, 'Collect services (internal)'),
         (TYPE_INSTALL_SOFTWARE, 'Install approved software (internal)'),
+        (TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY, 'Synchronize software publisher trust policy (internal)'),
         (TYPE_OPERATIONAL_ACTION, 'Approved operational action'),
     ]
 
@@ -2625,3 +2627,5 @@ class MaintenanceTaskResult(models.Model):
 
 
 from .rollout_models import AgentRolloutAttempt, AgentRolloutCampaign, AgentRolloutCoverageRound, AgentRolloutWave, AgentRolloutTarget
+from .software_publisher_models import (SoftwarePublisherGrant, SoftwarePublisherPolicyReconciliationState,
+                                        SoftwarePublisherPolicyRevision, SoftwarePublisherRecord)

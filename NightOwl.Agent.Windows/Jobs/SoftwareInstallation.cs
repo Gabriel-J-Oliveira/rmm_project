@@ -123,8 +123,11 @@ internal sealed class SoftwareInstallation
         && config.SoftwareMsiTrustedPublisherSha256.All(pin => Regex.IsMatch(pin ?? "", "^[0-9a-fA-F]{64}$"));
 
     internal static IEnumerable<string> Capabilities(AgentConfig config) =>
-        IsLocalPolicyReady(config) && config.AllowedJobTypes.Contains("install_software", StringComparer.OrdinalIgnoreCase)
-            ? OperationCapabilities : Array.Empty<string>();
+        config.SoftwareMsiOperationsEnabled && config.SoftwareMsiMaxArtifactBytes is > 0 and <= MaximumArtifactBytes
+            && config.AllowedJobTypes.Contains("install_software", StringComparer.OrdinalIgnoreCase)
+            ? new[] { ("install", "software_msi_install:1"), ("update", "software_msi_update:1"), ("uninstall", "software_msi_uninstall:1") }
+                .Where(item => SoftwarePublisherPolicyStore.IsUsableFor(config, "msi", item.Item1)).Select(item => item.Item2)
+            : Array.Empty<string>();
 
     internal static bool IsExeLocalPolicyReady(AgentConfig config) => config.SoftwareExeOperationsEnabled
         && config.SoftwareMsiMaxArtifactBytes is > 0 and <= MaximumArtifactBytes
@@ -132,8 +135,22 @@ internal sealed class SoftwareInstallation
         && config.SoftwareMsiTrustedPublisherSha256.All(pin => Regex.IsMatch(pin ?? "", "^[0-9a-fA-F]{64}$"));
 
     internal static IEnumerable<string> ExeCapabilities(AgentConfig config) =>
-        IsExeLocalPolicyReady(config) && config.AllowedJobTypes.Contains("install_software", StringComparer.OrdinalIgnoreCase)
-            ? ExeOperationCapabilities : Array.Empty<string>();
+        config.SoftwareExeOperationsEnabled && config.SoftwareMsiMaxArtifactBytes is > 0 and <= MaximumArtifactBytes
+            && config.AllowedJobTypes.Contains("install_software", StringComparer.OrdinalIgnoreCase)
+            ? new[] { ("install", "software_exe_install:1"), ("update", "software_exe_update:1"), ("uninstall", "software_exe_uninstall:1") }
+                .Where(item => SoftwarePublisherPolicyStore.IsUsableFor(config, "exe", item.Item1)).Select(item => item.Item2)
+            : Array.Empty<string>();
+
+    private string? FindTrustedSignerPin(AgentConfig config, string packageType, string operation, string path)
+    {
+        foreach (string pin in SoftwarePublisherPolicyStore.EffectivePins(config, packageType, operation))
+        {
+            if (pin is not null && Regex.IsMatch(pin, "^[0-9a-fA-F]{64}$")
+                && _authentic(path, pin.ToUpperInvariant()))
+                return pin;
+        }
+        return null;
+    }
 
     internal async Task<JobExecutionResult> ExecuteV2Async(AgentConfig config, AgentJobRequest job,
         ISoftwareOperationTransport transport, DateTimeOffset started, CancellationToken ct, CancellationToken hostCt)
@@ -145,7 +162,8 @@ internal sealed class SoftwareInstallation
         string? ownedOperationDirectory = null;
         try
         {
-            if (!IsLocalPolicyReady(config) && !IsExeLocalPolicyReady(config))
+            if (config.SoftwareMsiMaxArtifactBytes is < 1 or > MaximumArtifactBytes
+                || (!config.SoftwareMsiOperationsEnabled && !config.SoftwareExeOperationsEnabled))
                 throw new SoftwareOperationException("SOFTWARE_LOCAL_TRUST_POLICY_UNAVAILABLE");
             if (!Guid.TryParse(job.Id, out Guid jobId) || !Guid.TryParse(config.MachineId, out Guid machineId))
                 throw new SoftwareOperationException("SOFTWARE_OPERATION_IDENTITY_INVALID");
@@ -162,7 +180,8 @@ internal sealed class SoftwareInstallation
             {
                 return await ExecuteExeV2Async(config, job, transport, started, ct, hostCt, watch, envelope, profile);
             }
-            if (!IsLocalPolicyReady(config) || profile.PackageType != "msi")
+            if (!config.SoftwareMsiOperationsEnabled || profile.PackageType != "msi"
+                || !SoftwarePublisherPolicyStore.IsUsableFor(config, "msi", envelope.Operation))
                 throw new SoftwareOperationException("SOFTWARE_LOCAL_TRUST_POLICY_UNAVAILABLE");
             ValidateProfile(profile, envelope);
             string productCode = Guid.Parse(profile.ProductCode).ToString("B").ToUpperInvariant();
@@ -181,20 +200,17 @@ internal sealed class SoftwareInstallation
             string journalPath = Path.Combine(operationDirectory, "operation.json");
             WriteJournal(journalPath, job.Id, envelope, "profile_validated");
             string msi = Path.Combine(operationDirectory, "artifact.msi");
-            if (envelope.Operation is "install" or "update")
-            {
-                phase = "download";
-                WriteJournal(journalPath, job.Id, envelope, "downloading");
-                (long Size, string Sha256) downloaded = await transport.DownloadArtifactAsync(config, job.Id,
-                    envelope.ArtifactSha256, envelope.ArtifactRevision, profile.SizeBytes,
-                    Math.Min(config.SoftwareMsiMaxArtifactBytes, MaximumArtifactBytes), msi, ct);
-                if (downloaded.Size != profile.SizeBytes || !downloaded.Sha256.Equals(envelope.ArtifactSha256, StringComparison.OrdinalIgnoreCase))
-                    throw new SoftwareOperationException("SOFTWARE_ARTIFACT_HASH_INVALID");
-                phase = "signature";
-                bool trusted = config.SoftwareMsiTrustedPublisherSha256.Any(pin => _authentic(msi, pin.ToUpperInvariant()));
-                if (!trusted) throw new SoftwareOperationException("SOFTWARE_SIGNATURE_UNTRUSTED");
-                WriteJournal(journalPath, job.Id, envelope, "artifact_verified");
-            }
+            phase = "download";
+            WriteJournal(journalPath, job.Id, envelope, "downloading");
+            (long Size, string Sha256) downloaded = await transport.DownloadArtifactAsync(config, job.Id,
+                envelope.ArtifactSha256, envelope.ArtifactRevision, profile.SizeBytes,
+                Math.Min(config.SoftwareMsiMaxArtifactBytes, MaximumArtifactBytes), msi, ct);
+            if (downloaded.Size != profile.SizeBytes || !downloaded.Sha256.Equals(envelope.ArtifactSha256, StringComparison.OrdinalIgnoreCase))
+                throw new SoftwareOperationException("SOFTWARE_ARTIFACT_HASH_INVALID");
+            phase = "signature";
+            string? trustedSignerPin = FindTrustedSignerPin(config, "msi", envelope.Operation, msi);
+            if (trustedSignerPin is null) throw new SoftwareOperationException("SOFTWARE_SIGNATURE_UNTRUSTED");
+            WriteJournal(journalPath, job.Id, envelope, "artifact_verified");
 
             phase = "precondition";
             (bool? Installed, string Version) before = _detect(productCode);
@@ -207,6 +223,12 @@ internal sealed class SoftwareInstallation
                 return BuildVerifiedResult(job, started, watch, envelope, profile, 0, false, false, before.Version);
 
             phase = "msiexec";
+            // Re-read the signed local policy after download and detection. A
+            // revocation/expiry already received must stop a process not yet started.
+            if (!SoftwarePublisherPolicyStore.EffectivePins(config, "msi", envelope.Operation)
+                    .Contains(trustedSignerPin, StringComparer.OrdinalIgnoreCase)
+                || !_authentic(msi, trustedSignerPin.ToUpperInvariant()))
+                throw new SoftwareOperationException("SOFTWARE_PUBLISHER_AUTHORIZATION_REVOKED");
             WriteJournal(journalPath, job.Id, envelope, "process_started");
             string executable = Path.Combine(Environment.SystemDirectory, "msiexec.exe");
             string arguments = envelope.Operation == "uninstall"
@@ -296,9 +318,12 @@ internal sealed class SoftwareInstallation
         string? operationDirectory = null;
         bool preserveForRecovery = false;
         bool processMayHaveStarted = false;
+        string? trustedSignerPin = null;
         try
         {
-            if (!IsExeLocalPolicyReady(config)) throw new SoftwareOperationException("SOFTWARE_LOCAL_TRUST_POLICY_UNAVAILABLE");
+            if (!config.SoftwareExeOperationsEnabled
+                || !SoftwarePublisherPolicyStore.IsUsableFor(config, "exe", envelope.Operation))
+                throw new SoftwareOperationException("SOFTWARE_LOCAL_TRUST_POLICY_UNAVAILABLE");
             ValidateExeProfile(profile, envelope);
             JsonElement body = profile.Profile;
             JsonElement op = body.GetProperty(envelope.Operation);
@@ -349,12 +374,12 @@ internal sealed class SoftwareInstallation
                 string configuredPath = ValidateConfiguredExecutablePath(op.GetProperty("executable_path").GetString() ?? "");
                 string configuredExecutable = _resolveConfiguredExecutable(configuredPath);
                 // Verify the configured uninstaller against the same explicit local publisher pins as the package.
-                bool trustedUninstaller = config.SoftwareMsiTrustedPublisherSha256.Any(pin => _authentic(configuredExecutable, pin.ToUpperInvariant()));
-                if (!trustedUninstaller) throw new SoftwareOperationException("SOFTWARE_UNINSTALL_SIGNATURE_UNTRUSTED");
+                trustedSignerPin = FindTrustedSignerPin(config, "exe", envelope.Operation, configuredExecutable);
+                if (trustedSignerPin is null) throw new SoftwareOperationException("SOFTWARE_UNINSTALL_SIGNATURE_UNTRUSTED");
                 executable = Path.Combine(directory, "approved-uninstaller.exe");
                 File.Copy(configuredExecutable, executable, overwrite: false);
                 EnsureNoReparsePath(executable);
-                if (!config.SoftwareMsiTrustedPublisherSha256.Any(pin => _authentic(executable, pin.ToUpperInvariant())))
+                if (!_authentic(executable, trustedSignerPin.ToUpperInvariant()))
                     throw new SoftwareOperationException("SOFTWARE_UNINSTALL_SIGNATURE_UNTRUSTED");
             }
             else
@@ -369,7 +394,8 @@ internal sealed class SoftwareInstallation
                     || !downloaded.Sha256.Equals(envelope.ArtifactSha256, StringComparison.OrdinalIgnoreCase))
                     throw new SoftwareOperationException("SOFTWARE_ARTIFACT_HASH_INVALID");
                 phase = "signature";
-                if (!config.SoftwareMsiTrustedPublisherSha256.Any(pin => _authentic(artifact, pin.ToUpperInvariant())))
+                trustedSignerPin = FindTrustedSignerPin(config, "exe", envelope.Operation, artifact);
+                if (trustedSignerPin is null)
                     throw new SoftwareOperationException("SOFTWARE_SIGNATURE_UNTRUSTED");
                 executable = artifact;
                 WriteExeJournal(journal, job.Id, envelope, "artifact_verified");
@@ -378,6 +404,13 @@ internal sealed class SoftwareInstallation
             int[] accepted = IntArray(op.GetProperty("accepted_exit_codes"), required: true);
             int[] reboot = IntArray(op.GetProperty("reboot_exit_codes"), required: false);
             phase = "exe";
+            // Detection can take time. Revalidate the current signed policy and
+            // staged executable at the final boundary before process creation.
+            if (trustedSignerPin is null
+                || !SoftwarePublisherPolicyStore.EffectivePins(config, "exe", envelope.Operation)
+                    .Contains(trustedSignerPin, StringComparer.OrdinalIgnoreCase)
+                || !_authentic(executable, trustedSignerPin.ToUpperInvariant()))
+                throw new SoftwareOperationException("SOFTWARE_PUBLISHER_AUTHORIZATION_REVOKED");
             WriteExeJournal(journal, job.Id, envelope, "process_started");
             processMayHaveStarted = true;
             exitCode = await _runExe(executable, arguments, ct);

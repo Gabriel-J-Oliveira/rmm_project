@@ -9,7 +9,7 @@ namespace NightOwl.Agent.Windows.Services;
 
 public sealed class ConfigService
 {
-    internal const int CurrentConfigMigrationVersion = 6;
+    internal const int CurrentConfigMigrationVersion = 7;
     private const string UpdateTrustedReleaseKeysJobType = "update_trusted_release_keys";
     private const string UninstallAgentJobType = "uninstall_agent";
     private const string RepairAgentJobType = "repair_agent";
@@ -212,6 +212,15 @@ public sealed class ConfigService
                 addedAllowedJobTypes.Add("configure_telemetry");
             }
             workingVersion = 6;
+        }
+        if (workingVersion < 7)
+        {
+            if (!config.AllowedJobTypes.Contains("sync_software_publisher_policy", StringComparer.OrdinalIgnoreCase))
+            {
+                config.AllowedJobTypes.Add("sync_software_publisher_policy");
+                addedAllowedJobTypes.Add("sync_software_publisher_policy");
+            }
+            workingVersion = 7;
         }
         config.ConfigMigrationVersion = Math.Max(workingVersion, CurrentConfigMigrationVersion);
         return new ConfigMigrationResult(

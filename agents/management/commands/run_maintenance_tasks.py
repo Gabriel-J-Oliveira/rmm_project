@@ -35,6 +35,11 @@ TASKS = [
         'dry_run': True,
         'options': {},
     },
+    {
+        'name': 'reconcile_software_publisher_policies',
+        'dry_run': True,
+        'options': {'limit': 200},
+    },
 ]
 
 
