@@ -13,6 +13,7 @@
 <link rel="stylesheet" href="{% static 'css/endpoint_terminal.css' %}">
 {% endif %}
 <link rel="stylesheet" href="{% static 'css/endpoint_detail_refinement.css' %}?v=rc47-05-04b-2">
+<link rel="stylesheet" href="{% static 'css/endpoint_printer_inventory.css' %}?v=rc49-08a-1">
 {% if can_view_physical_assets %}<link rel="stylesheet" href="{% static 'css/endpoint_asset_records.css' %}?v=rc49-01a-1">{% endif %}
 {% endblock %}
 
@@ -215,6 +216,40 @@
                 </dl>
             </article>
         </div>
+
+        <section class="panel endpoint-dense-card printer-inventory" data-printer-inventory
+                 data-api-url="{% url 'printer-inventory' endpoint.id %}"
+                 data-can-refresh="{{ can_request_printer_inventory|yesno:'yes,no' }}">
+            <header class="printer-inventory__header">
+                <div><h2><i data-lucide="printer"></i>Impressoras</h2><p>Filas, drivers, portas e estado. O inventário não inclui conteúdo nem histórico de impressão.</p></div>
+                {% if can_request_printer_inventory %}<button type="button" class="printer-inventory__refresh" data-printer-refresh disabled><i data-lucide="refresh-ccw"></i>Atualizar inventário</button>{% endif %}
+            </header>
+            {% if printer_inventory_preview %}
+            <p class="printer-inventory__message">Inventário real de impressoras indisponível no modo de visualização. Nenhuma fila demonstrativa é apresentada.</p>
+            {% elif not can_view_printer_inventory %}
+            <p class="printer-inventory__message">Sem permissão para consultar o inventário de impressoras.</p>
+            {% else %}
+            <p class="printer-inventory__message" data-printer-message role="status" aria-live="polite">
+                {% if printer_inventory %}
+                    {% if printer_inventory.collection_status == 'identity_mismatch' %}A identidade do endpoint mudou após esta coleta. O inventário anterior não é apresentado como atual; solicite uma nova coleta.{% elif printer_inventory.collection_status == 'not_present' %}Coleta concluída: nenhuma fila de impressão configurada.{% elif printer_inventory.collection_status == 'unavailable' %}A fonte de inventário estava indisponível na última coleta.{% elif printer_inventory.collection_status == 'failed' %}A última coleta falhou ({{ printer_inventory.error_code|default:'sem código detalhado' }}).{% elif printer_inventory.collection_status == 'partial' %}Coleta parcial: {{ printer_inventory.printers|length }} de {{ printer_inventory.total_printers }} filas. {{ printer_inventory.error_code|default:'informações incompletas' }}{% else %}{{ printer_inventory.printers|length }} filas coletadas.{% endif %}
+                {% else %}Inventário de impressoras ainda não coletado.{% endif %}
+                {% if printer_inventory_collected_at %}<span data-printer-collected-at>Última coleta: {{ printer_inventory_collected_at|date:'d/m/Y H:i:s' }}{% if printer_inventory_stale %} · Dados antigos (mais de 7 dias){% endif %}</span>{% endif %}
+            </p>
+            <p class="printer-inventory__scope-note">Escopo da coleta: contexto de serviço da máquina. Filas visíveis somente na sessão interativa do usuário não são consultadas; sua ausência aqui não significa que o usuário não tenha impressoras. Esta etapa não usa impersonação.</p>
+            <div class="printer-inventory__facts" data-printer-facts>
+                {% if printer_inventory %}<span>Spooler: <strong>{{ printer_inventory.spooler.status|default:'desconhecido' }}</strong></span><span>Contexto: <strong>máquina</strong></span><span>Impressora padrão: <strong>indisponível no contexto de serviço</strong></span>{% endif %}
+            </div>
+            <div class="printer-inventory__table-wrap"><table><thead><tr><th>Fila</th><th>Tipo e compartilhamento</th><th>Driver</th><th>Porta</th><th>Estado</th><th>Origem comprovada</th></tr></thead><tbody data-printer-rows>
+                {% if printer_inventory %}{% for printer in printer_inventory.printers %}<tr>
+                    <td><strong>{{ printer.name|default:'-' }}</strong>{% if printer.share_name %}<small>Compartilhamento: {{ printer.share_name }}</small>{% endif %}</td>
+                    <td>{% if printer.queue_type == 'local' %}Fila local{% elif printer.queue_type == 'local_shared' %}Fila local compartilhada{% elif printer.queue_type == 'remote_connection' %}Conexão com servidor remoto{% elif printer.queue_type == 'shared' %}Compartilhamento (origem legada não especificada){% else %}Origem indisponível{% endif %}{% if printer.server %}<small>Servidor: {{ printer.server }}</small>{% endif %}</td>
+                    <td>{{ printer.driver.name|default:'-' }}<small>Versão: {{ printer.driver.version|default:'indisponível' }} · {{ printer.driver.architecture|default:'arquitetura indisponível' }}</small></td>
+                    <td>{{ printer.port.name|default:'-' }}<small>{{ printer.port.protocol|default:'Protocolo indisponível' }} · {{ printer.port.address|default:'Endereço indisponível' }}</small></td>
+                    <td>{{ printer.queue_status|default:'desconhecido' }}</td><td>Máquina · GPO: {{ printer.gpo_origin|default:'não comprovada' }}</td>
+                </tr>{% endfor %}{% endif %}
+            </tbody></table><p class="printer-inventory__empty" data-printer-empty {% if printer_inventory.printers %}hidden{% endif %}>Nenhuma fila armazenada para este endpoint.</p></div>
+            {% endif %}
+        </section>
 
         <section class="panel endpoint-dense-card endpoint-disk-panel">
             <header><h2><i data-lucide="hard-drive"></i>Discos</h2></header>
@@ -522,6 +557,7 @@
 <script src="{% static 'js/install_batch_client.js' %}?v=rc49-01b-removal-2"></script>
 <script src="{% static 'js/endpoint_detail.js' %}?v=rc47-04b-endpoint-policies-2-service-controls-1-rc49-downgrade-1-rc49-removal-2"></script>
 <script src="{% static 'js/endpoint_services.js' %}?v=services-v3-r48-1"></script>
+<script src="{% static 'js/endpoint_printer_inventory.js' %}?v=rc49-08a-1"></script>
 <script src="{% static 'js/endpoint_approved_scripts.js' %}?v=pilot-scope-1"></script>
 <script src="{% static 'js/endpoint_live.js' %}?v=rc47-hotfix-47-1"></script>
 {% if can_view_physical_assets %}<script src="{% static 'js/endpoint_asset_records.js' %}?v=rc49-01b-2"></script>{% endif %}

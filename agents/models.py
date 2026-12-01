@@ -2083,6 +2083,7 @@ class AgentJob(models.Model):
     TYPE_RESTART_AGENT = 'restart_agent'
     TYPE_CONFIGURE_TELEMETRY = 'configure_telemetry'
     TYPE_COLLECT_SERVICES = 'collect_services'
+    TYPE_COLLECT_PRINTERS = 'collect_printers'
     TYPE_INSTALL_SOFTWARE = 'install_software'
     TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY = 'sync_software_publisher_policy'
     TYPE_OPERATIONAL_ACTION = 'operational_action'

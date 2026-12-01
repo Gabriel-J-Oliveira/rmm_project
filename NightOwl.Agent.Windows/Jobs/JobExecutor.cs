@@ -178,6 +178,7 @@ public sealed class JobExecutor
                         : WindowsServicesCollector.Collect(
                             job.Payload.TryGetValue("names",out object? names) ? JsonSerializer.Deserialize<string[]>(JsonSerializer.Serialize(names))! : Array.Empty<string>(),
                             GetPayloadInt(job,"limit",50),GetPayloadBool(job,"include_details",false)), jobToken),
+                "collect_printers" => await RunCollectionAsync("printers", () => WindowsPrinterInventoryCollector.Collect(config.MachineId), jobToken),
                 "install_software" => await new SoftwareInstallation().InstallAsync(config,GetPayloadString(job,"package_id",""),jobToken),
                 _ => throw new NotSupportedException("unsupported_job_type")
             });

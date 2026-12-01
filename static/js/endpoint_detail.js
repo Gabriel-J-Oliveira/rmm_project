@@ -1517,7 +1517,12 @@
         Object.keys(renderers).forEach(function (name) {
             const target = panel(name);
             if (target) {
+                // The printer inventory section is server-rendered for its
+                // permission and persisted-snapshot context. Keep the live
+                // controller node while refreshing the rest of this panel.
+                const printerInventory = name === "inventory" ? target.querySelector("[data-printer-inventory]") : null;
                 target.innerHTML = renderers[name](endpointDetail);
+                if (printerInventory) target.appendChild(printerInventory);
             }
         });
         renderTaskPanel(endpointDetail);

@@ -15,6 +15,7 @@ public sealed class JobExecutionPolicy
     {
         "ping",
         "collect_services",
+        "collect_printers",
         "install_software",
         "operational_action",
         "force_inventory",
@@ -95,9 +96,10 @@ public sealed class JobExecutionPolicy
 
         try
         {
-            if (job.Type == "collect_services" && (StrictInt(job.Payload, "schema_version", 1) is 2 or 3) &&
+            if ((job.Type == "collect_services" && (StrictInt(job.Payload, "schema_version", 1) is 2 or 3)
+                 || job.Type == "collect_printers") &&
                 !string.Equals(GetString(job.Payload, "endpoint_machine_id", ""), config.MachineId, StringComparison.Ordinal))
-                throw new InvalidOperationException("Service job identity does not match this agent.");
+                throw new InvalidOperationException("Inventory job identity does not match this agent.");
             if (job.Type == "operational_action") OperationalActions.Validate(config, job);
             ValidateParameters(job);
         }
@@ -164,6 +166,7 @@ public sealed class JobExecutionPolicy
         "update_agent" => TimeSpan.FromSeconds(60),
         "update_trusted_release_keys" => TimeSpan.FromSeconds(180),
         "sync_software_publisher_policy" => TimeSpan.FromSeconds(120),
+        "collect_printers" => TimeSpan.FromSeconds(30),
         "repair_agent" => TimeSpan.FromSeconds(60),
         _ => TimeSpan.FromSeconds(120)
     };
@@ -182,6 +185,11 @@ public sealed class JobExecutionPolicy
                 break;
             case "operational_action":
                 // Full envelope and local permissions were checked by OperationalActions.Validate.
+                break;
+            case "collect_printers":
+                EnsureAllowedFields(p, "schema_version", "endpoint_machine_id");
+                if (StrictInt(p, "schema_version", 0) != 1 || GetString(p, "endpoint_machine_id", "").Length is < 1 or > 255)
+                    throw new InvalidOperationException("Invalid printer inventory envelope.");
                 break;
             case "collect_services":
                 int schemaVersion = StrictInt(p, "schema_version", 1);
