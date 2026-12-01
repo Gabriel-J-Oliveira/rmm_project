@@ -11,7 +11,8 @@ from agents.automation import (ALLOWED, authorize, save_definition, control_defi
                                cancel_occurrence, QUARANTINE, ACTIVE, endpoint_identity,
                                known_v2, online, validate_payload)
 from agents.models import (AgentMachine, AutomationDefinition, AutomationOccurrence,
-                           AutomationSchedulerHealth, AuditEvent)
+                           AutomationSchedulerHealth, AuditEvent, IntelligentExecutionPolicy,
+                           IntelligentExecutionPolicyRevision)
 from agents.telemetry_persisted_analysis import (
     _health_snapshot, recover_telemetry_analysis_scheduler)
 
@@ -35,10 +36,12 @@ def definition_row(item):
 def automations(request, definition_id=None):
     try:
         authorize(request.user)
+        if definition_id and IntelligentExecutionPolicy.objects.filter(automation_definition_id=definition_id).exists():
+            return JsonResponse({'error': 'not_found'}, status=404)
         if request.method=='GET':
             authorize(request.user,'view_agentjob')
             latest=AutomationOccurrence.objects.filter(definition_id=OuterRef('pk')).order_by('-scheduled_for','-created_at')
-            definitions=AutomationDefinition.objects.annotate(
+            definitions=AutomationDefinition.objects.filter(intelligent_policy__isnull=True).annotate(
                 latest_occurrence_at=Subquery(latest.values('scheduled_for')[:1]),
                 latest_occurrence_status=Subquery(latest.annotate(display_status=Case(
                     When(job__isnull=False,then=F('job__status')),
@@ -49,7 +52,8 @@ def automations(request, definition_id=None):
                     default=F('job__error_code'),output_field=CharField())).values('display_reason')[:1]),
                 latest_occurrence_endpoint=Subquery(latest.values('endpoint__hostname')[:1]),
             ).order_by('-created_at')[:200]
-            occurrences=AutomationOccurrence.objects.select_related('job','endpoint').order_by('-scheduled_for')
+            occurrences=AutomationOccurrence.objects.filter(
+                definition__intelligent_policy__isnull=True).select_related('job','endpoint').order_by('-scheduled_for')
             if definition_id:
                 occurrences=occurrences.filter(definition_id=definition_id)
             items=[]
@@ -150,7 +154,8 @@ def endpoint_policies(request, endpoint_id):
 
     definitions = []
     # Match the persisted assignment snapshot by UUID, never by hostname.
-    for definition in AutomationDefinition.objects.order_by('-updated_at').iterator(chunk_size=200):
+    for definition in AutomationDefinition.objects.filter(
+            intelligent_policy__isnull=True).order_by('-updated_at').iterator(chunk_size=200):
         snapshots = definition.targets if isinstance(definition.targets, list) else []
         matches = [target for target in snapshots if isinstance(target, dict) and target.get('id') == str(endpoint.pk)]
         if len(matches) != 1:
@@ -250,6 +255,167 @@ def targets(request):
     response=JsonResponse({'endpoints':rows,'limit':500})
     response['Cache-Control']='no-store'
     return response
+
+
+def _policy_occurrence_row(occurrence):
+    job = occurrence.job
+    snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
+    policy_snapshot = snapshot.get('policy_snapshot') if isinstance(snapshot.get('policy_snapshot'), dict) else {}
+    return {
+        'id': str(occurrence.pk), 'revision': occurrence.revision,
+        'policy_name': policy_snapshot.get('name') or occurrence.definition.name,
+        'timezone': policy_snapshot.get('timezone') or occurrence.snapshot.get('timezone', 'UTC'),
+        'scheduled_for': occurrence.scheduled_for.isoformat(),
+        'expires_at': occurrence.expires_at.isoformat(),
+        'created_at': occurrence.created_at.isoformat(),
+        'endpoint_id': str(occurrence.endpoint_id), 'hostname': occurrence.endpoint.hostname,
+        'status': job.status if job else occurrence.status,
+        'reason': (job.error_code or occurrence.reason) if job else occurrence.reason,
+        'job_id': str(job.pk) if job else None,
+        'evaluation': snapshot.get('policy_evaluation', {}),
+        'evaluation_history': snapshot.get('policy_evaluation_history', []),
+    }
+
+
+def _policy_row(policy, revision=None):
+    definition = policy.automation_definition
+    revision = revision or policy.revisions.order_by('-revision').first()
+    if not revision:
+        return None
+    return {
+        'id': str(policy.pk), 'definition_id': str(definition.pk), 'name': revision.name_snapshot,
+        'description': revision.description_snapshot, 'state': definition.state,
+        'revision': revision.revision, 'trigger': revision.trigger,
+        'action_id': revision.action_id, 'action_version': revision.action_version,
+        'parameters': revision.parameters, 'targets': revision.scope_snapshot,
+        'endpoint_ids': [target['id'] for target in revision.scope_snapshot],
+        'schedule': revision.schedule_snapshot, 'timezone': revision.timezone_name,
+        'starts_at': revision.starts_at.isoformat(),
+        'ends_at': revision.ends_at.isoformat() if revision.ends_at else None,
+        'window_seconds': revision.window_seconds, 'conditions': revision.conditions,
+        'concurrency_limit': revision.concurrency_limit,
+        'offline_policy': revision.offline_policy,
+        'condition_handling': revision.condition_handling,
+        'next_due_at': definition.next_due_at.isoformat() if definition.next_due_at else None,
+        'snapshot_sha256': revision.snapshot_sha256,
+    }
+
+
+@login_required
+@require_http_methods(['GET'])
+def intelligent_policy_signals(request):
+    from agents.execution_policies import serialize_signals
+    try:
+        authorize(request.user, 'view_intelligentexecutionpolicy')
+    except PermissionError:
+        return JsonResponse({'error': 'forbidden'}, status=403)
+    response = JsonResponse({'signals': serialize_signals(), 'catalog_version': 1,
+                             'read_only': True})
+    response['Cache-Control'] = 'no-store'
+    return response
+
+
+@login_required
+@require_http_methods(['GET', 'POST'])
+def intelligent_policies(request, policy_id=None):
+    from agents.execution_policies import (
+        control_execution_policy, preview_execution_policy, save_execution_policy)
+    try:
+        if request.method == 'GET':
+            authorize(request.user, 'view_intelligentexecutionpolicy')
+            page = max(1, int(request.GET.get('page', '1')))
+            page_size = min(50, max(1, int(request.GET.get('page_size', '25'))))
+            query = IntelligentExecutionPolicy.objects.select_related('automation_definition')
+            if policy_id:
+                query = query.filter(pk=policy_id)
+            total = query.count()
+            page_rows = list(query.order_by('-updated_at')[
+                (page - 1) * page_size:page * page_size])
+            latest_revisions = {}
+            for revision in IntelligentExecutionPolicyRevision.objects.filter(
+                    policy_id__in=[row.pk for row in page_rows]).order_by('policy_id', '-revision'):
+                latest_revisions.setdefault(revision.policy_id, revision)
+            rows = [_policy_row(item, latest_revisions.get(item.pk)) for item in page_rows]
+            occurrences = AutomationOccurrence.objects.filter(
+                definition__intelligent_policy__isnull=False).select_related(
+                    'definition', 'endpoint', 'job').order_by('-scheduled_for', '-created_at')
+            if policy_id:
+                occurrences = occurrences.filter(definition__intelligent_policy__pk=policy_id)
+            history_total = occurrences.count()
+            history_page = max(1, int(request.GET.get('history_page', '1')))
+            history_page_size = min(100, max(1, int(request.GET.get('history_page_size', '25'))))
+            history = [_policy_occurrence_row(row) for row in occurrences[
+                (history_page - 1) * history_page_size:history_page * history_page_size]]
+            revisions = []
+            if policy_id:
+                from agents.execution_policies import serialize_policy_revision
+                revisions = [serialize_policy_revision(row) for row in
+                             IntelligentExecutionPolicyRevision.objects.filter(policy_id=policy_id)
+                             .order_by('-revision')[:50]]
+            response = JsonResponse({'policies': [row for row in rows if row],
+                'pagination': {'page': page, 'page_size': page_size, 'total': total,
+                               'has_next': page * page_size < total, 'has_previous': page > 1},
+                'history': history,
+                'history_pagination': {'page': history_page, 'page_size': history_page_size,
+                                       'total': history_total,
+                                       'has_next': history_page * history_page_size < history_total,
+                                       'has_previous': history_page > 1},
+                'revisions': revisions,
+                'scheduler_enabled': bool(getattr(settings, 'NIGHTOWL_JOB_AUTOMATIONS_ENABLED', False))})
+            response['Cache-Control'] = 'no-store'
+            return response
+        if len(request.body) > 32768:
+            return JsonResponse({'error': 'request_too_large'}, status=400)
+        data = json.loads(request.body)
+        if not isinstance(data, dict):
+            raise ValueError('invalid_request')
+        if data.get('action') == 'preview':
+            if set(data) != {'action', 'policy'} or not isinstance(data.get('policy'), dict):
+                raise ValueError('invalid_request')
+            preview = preview_execution_policy(request.user, data['policy'])
+            response = JsonResponse(preview)
+            response['Cache-Control'] = 'no-store'
+            return response
+        if data.get('action') in ('pause', 'resume', 'cancel'):
+            if not policy_id or set(data) != {'action', 'revision'}:
+                raise ValueError('invalid_request')
+            definition = control_execution_policy(request.user, policy_id, data['action'], data['revision'])
+            return JsonResponse({'state': definition.state, 'revision': definition.revision})
+        expected_revision = data.pop('revision', None)
+        policy, definition, revision = save_execution_policy(
+            request.user, data, policy_id=policy_id, expected_revision=expected_revision)
+        return JsonResponse({'policy': _policy_row(policy, revision)}, status=200 if policy_id else 201)
+    except PermissionError:
+        return JsonResponse({'error': 'forbidden'}, status=403)
+    except (IntelligentExecutionPolicy.DoesNotExist, AutomationDefinition.DoesNotExist,
+            IntelligentExecutionPolicyRevision.DoesNotExist):
+        return JsonResponse({'error': 'not_found'}, status=404)
+    except (ValueError, TypeError, json.JSONDecodeError) as error:
+        code = str(error) if type(error) is ValueError and str(error).replace('_', '').isalnum() else 'invalid_request'
+        return JsonResponse({'error': code}, status=409 if code in ('revision_conflict', 'policy_not_active') else 400)
+
+
+@login_required
+@require_http_methods(['POST'])
+def intelligent_policy_run(request, policy_id):
+    from agents.execution_policies import run_execution_policy
+    if len(request.body) > 4096:
+        return JsonResponse({'error': 'request_too_large'}, status=400)
+    try:
+        data = json.loads(request.body)
+        if not isinstance(data, dict) or set(data) != {'revision', 'request_id'}:
+            raise ValueError('invalid_request')
+        rows = run_execution_policy(request.user, policy_id, data['revision'], data['request_id'])
+        response = JsonResponse({'occurrences': rows}, status=202)
+        response['Cache-Control'] = 'no-store'
+        return response
+    except PermissionError:
+        return JsonResponse({'error': 'forbidden'}, status=403)
+    except (IntelligentExecutionPolicy.DoesNotExist, AutomationDefinition.DoesNotExist):
+        return JsonResponse({'error': 'not_found'}, status=404)
+    except (ValueError, TypeError, json.JSONDecodeError) as error:
+        code = str(error) if type(error) is ValueError and str(error).replace('_', '').isalnum() else 'invalid_request'
+        return JsonResponse({'error': code}, status=409 if code in ('revision_conflict', 'policy_not_active') else 400)
 
 
 @login_required
