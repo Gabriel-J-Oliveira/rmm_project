@@ -30,6 +30,7 @@ internal static class SoftwareExeV2Tests
 
         await ExecutesEachTypedOperationAndRebootIsPending();
         await RejectsUntrustedPublisherAndArtifactHashMismatch();
+        await PublisherRevocationAfterDetectionBlocksExeLaunch();
         await ExistingExpectedVersionIsNotReexecuted();
         await UncertainResultBlocksASecondRequest();
         await ExplicitUninstallerIsCopiedAndPublisherChecked();
@@ -62,6 +63,38 @@ internal static class SoftwareExeV2Tests
             }
             finally { Directory.Delete(root, recursive: true); }
         }
+    }
+
+    private static async Task PublisherRevocationAfterDetectionBlocksExeLaunch()
+    {
+        string root = NewRoot();
+        try
+        {
+            byte[] artifact = "synthetic EXE bytes"u8.ToArray();
+            AgentConfig config = ReadyConfig(root);
+            AgentJobRequest job = Job("install", Guid.NewGuid(), artifact, "4.2.0", out JsonElement profile);
+            ExeTransport transport = new(job, config, artifact, profile);
+            int runs = 0;
+            int authenticodeChecks = 0;
+            SoftwareInstallation executor = new(authentic: (_, _) =>
+                {
+                    authenticodeChecks++;
+                    if (authenticodeChecks == 1) config.SoftwareMsiTrustedPublisherSha256.Clear();
+                    return true;
+                },
+                detectExe: _ =>
+                {
+                    return new(false, "", "absent", RegistryIdentity);
+                },
+                runExe: (_, _, _) => { runs++; return Task.FromResult(0); });
+            JobExecutionResult result = await executor.ExecuteV2Async(config, job, transport,
+                DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
+            Check(result.Status == "failed" && ErrorCode(result) == "SOFTWARE_PUBLISHER_AUTHORIZATION_REVOKED"
+                && transport.Downloads == 1 && runs == 0,
+                "An EXE trust revocation after precondition detection was not blocked: status=" + result.Status
+                + ", code=" + ErrorCode(result) + ", downloads=" + transport.Downloads + ", runs=" + runs + ".");
+        }
+        finally { Directory.Delete(root, recursive: true); }
     }
 
     private static async Task ExecutesEachTypedOperationAndRebootIsPending()
@@ -298,9 +331,11 @@ internal static class SoftwareExeV2Tests
 
     private static AgentConfig ReadyConfig(string root)
     {
+        string jobsPath = Path.Combine(root, "jobs");
+        Directory.CreateDirectory(jobsPath);
         AgentConfig config = new()
         {
-            MachineId = Guid.NewGuid().ToString("D"), StatePath = Path.Combine(root, "state.json"),
+            MachineId = Guid.NewGuid().ToString("D"), StatePath = Path.Combine(root, "state.json"), JobsPath = jobsPath,
             SoftwareExeOperationsEnabled = true,
             SoftwareMsiTrustedPublisherSha256 = new() { new string('A', 64) },
         };

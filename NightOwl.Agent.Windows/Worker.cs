@@ -588,6 +588,7 @@ public sealed class Worker : BackgroundService
             .Where(type => type is "configure_telemetry" or "collect_services" || type == "install_software" && config.SoftwareInstallEnabled)
             .Concat(SoftwareInstallation.Capabilities(config))
             .Concat(SoftwareInstallation.ExeCapabilities(config))
+            .Concat(SoftwarePublisherPolicyStore.SyncCapability(config))
             .Concat(OperationalActions.Capabilities(config))
             .Concat(config.AllowedJobTypes.Contains("uninstall_agent", StringComparer.Ordinal)
                 && UninstallerRunnerPayload.SupportsVerifiedRemoval(config.InstallPath)
@@ -599,6 +600,7 @@ public sealed class Worker : BackgroundService
             .Concat(config.RemoteTerminalTransportEnabled && config.TerminalConPtyEnabled && TerminalIdentity.ServiceGateOpen(config) && !string.IsNullOrEmpty(config.TerminalAuthorizedUserSid) &&
                 config.TerminalWindowsSessionId > 0 ? new[] { "remote_terminal_conpty:1" } : Array.Empty<string>())
             .Append("jobs_protocol_v2").Append("job_protocol_v2").ToArray();
+        payload.Agent["software_publisher_policy"] = SoftwarePublisherPolicyStore.HeartbeatState(config);
         TelemetrySettings? effectiveTelemetry = _telemetryRuntime.Effective;
         payload.Agent["telemetry_mode"] = config.TelemetryMode;
         if (config.TelemetryMode == "continuous")

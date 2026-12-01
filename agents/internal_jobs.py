@@ -124,10 +124,61 @@ def validate_internal_payload(kind, value):
         if value['package_id'] not in getattr(settings,'NIGHTOWL_APPROVED_SOFTWARE_IDS',()):
             raise ValueError('package_not_approved')
         return dict(value)
+    if kind == 'sync_software_publisher_policy':
+        if set(value) != {'schema_version', 'revision_id', 'sequence', 'policy_sha256', 'envelope'}:
+            raise ValueError('invalid_fields')
+        try:
+            import uuid
+            parsed_revision = str(uuid.UUID(value['revision_id']))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError('invalid_policy_revision') from None
+        envelope = value.get('envelope')
+        if (type(value.get('schema_version')) is not int or value['schema_version'] != 1
+                or parsed_revision != value['revision_id']
+                or type(value.get('sequence')) is not int or value['sequence'] < 1
+                or not re.fullmatch(r'[0-9a-f]{64}', str(value.get('policy_sha256', '')))
+                or not isinstance(envelope, dict) or set(envelope) != {'key_id', 'algorithm', 'payload', 'policy_sha256', 'signature'}
+                or envelope.get('algorithm') != 'rsa-pss-sha256'
+                or envelope.get('policy_sha256') != value['policy_sha256']
+                or not isinstance(envelope.get('key_id'), str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,100}', envelope['key_id'])
+                or not isinstance(envelope.get('signature'), str) or len(envelope['signature']) > 2048
+                or not isinstance(envelope.get('payload'), dict)):
+            raise ValueError('invalid_publisher_policy')
+        payload = envelope['payload']
+        from django.utils.dateparse import parse_datetime
+        target = payload.get('target')
+        publishers = payload.get('publishers')
+        issued = parse_datetime(payload.get('issued_at', '')) if isinstance(payload.get('issued_at'), str) else None
+        expires = parse_datetime(payload.get('expires_at', '')) if isinstance(payload.get('expires_at'), str) else None
+        seen = set()
+        if (set(payload) != {'schema_version', 'purpose', 'sequence', 'target', 'issued_at', 'expires_at', 'publishers'}
+                or payload.get('purpose') != 'nightowl.software-publisher-trust-policy'
+                or payload.get('schema_version') != 1 or payload.get('sequence') != value['sequence']
+                or not isinstance(target, dict) or set(target) != {'endpoint_uuid', 'machine_id'}
+                or not re.fullmatch(r'[0-9a-f-]{36}', str(target.get('endpoint_uuid', '')))
+                or not isinstance(target.get('machine_id'), str) or not 1 <= len(target['machine_id']) <= 255
+                or not issued or not timezone.is_aware(issued) or not expires or not timezone.is_aware(expires)
+                or expires <= issued or expires - issued > timedelta(hours=24)
+                or not isinstance(publishers, list) or len(publishers) > 256):
+            raise ValueError('invalid_publisher_policy')
+        for entry in publishers:
+            operations = entry.get('operations') if isinstance(entry, dict) else None
+            if (not isinstance(entry, dict) or set(entry) != {'certificate_sha256', 'operations'}
+                    or not re.fullmatch(r'[0-9a-f]{64}', str(entry.get('certificate_sha256', '')))
+                    or not isinstance(operations, list) or not operations
+                    or any(not isinstance(operation, str) for operation in operations)
+                    or len(operations) != len(set(operations))
+                    or set(operations) - {'msi:install','msi:update','msi:uninstall','exe:install','exe:update','exe:uninstall'}
+                    or entry['certificate_sha256'] in seen):
+                raise ValueError('invalid_publisher_policy')
+            seen.add(entry['certificate_sha256'])
+        return dict(value)
     raise ValueError('unsupported_internal_job')
 
 
 def required_internal_capability(kind, payload):
+    if kind == 'sync_software_publisher_policy':
+        return 'software_publisher_policy_sync:1'
     if kind == 'install_software' and isinstance(payload, dict) and payload.get('schema_version') == 2:
         operation = payload.get('operation')
         try:
@@ -264,6 +315,13 @@ def validate_internal_completion(job,result):
         elif (output.get('schema_version')!=1 or output.get('read_only') is not True or not isinstance(rows,list) or
               len(rows)>job.payload.get('limit',50) or any(not isinstance(row,dict) or not isinstance(row.get('name'),str) for row in rows)):
             raise ValueError('service_confirmation_invalid')
+    elif job.job_type == 'sync_software_publisher_policy':
+        payload = job.payload if isinstance(job.payload, dict) else {}
+        if (output.get('schema_version') != 1 or output.get('status') != 'applied'
+                or output.get('sequence') != payload.get('sequence')
+                or output.get('policy_sha256') != payload.get('policy_sha256')
+                or output.get('machine_id') != job.endpoint.machine_id):
+            raise ValueError('publisher_policy_confirmation_invalid')
     elif job.job_type=='install_software':
         if isinstance(job.payload, dict) and job.payload.get('schema_version') == 2:
             from .software_operation_contract import validate_software_operation_completion

@@ -108,6 +108,7 @@ try
         return;
     }
     if (args.Contains("--configuration-consolidation-only", StringComparer.Ordinal)) { ConfigurationConsolidationTests.Run(); await TrayProjectionTests.RunAsync(); return; }
+    if (args.Contains("--software-publisher-policy-only", StringComparer.Ordinal)) { await SoftwarePublisherPolicyTests.RunAsync(); return; }
     if (args.Contains("--heartbeat-contract", StringComparer.Ordinal)) { await LightweightHeartbeatTests.EmitHeartbeatContractAsync(); return; }
     if (args.Contains("--footprint-observation", StringComparer.Ordinal)) { await LightweightHeartbeatTests.EmitHeartbeatContractAsync(observeFootprint: true); return; }
     if (args.Contains("--cleanup-baseline", StringComparer.Ordinal)) { CleanupPhase1Tests.Run(baseline: true); return; }
@@ -123,6 +124,7 @@ try
         await TrayProjectionTests.RunAsync();
         await JobRuntimeTests.RunAsync();
         await ContinuousTelemetryTests.RunAsync();
+        await SoftwarePublisherPolicyTests.RunAsync();
     }
     HardwareCadenceTests.Run();
     if (args.Contains("--hardware-only", StringComparer.Ordinal))

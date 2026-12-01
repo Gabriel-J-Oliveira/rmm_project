@@ -27,7 +27,7 @@ const {chromium} = require('playwright');
         });
         await page.goto(server + '/software/');
         assert.equal(await page.getByRole('heading', {name: 'Central de Softwares'}).count(), 1);
-        assert.equal(await page.getByRole('tab').count(), 2);
+        assert.equal(await page.getByRole('tab').count(), 3);
         await page.getByText('Visual App', {exact: true}).waitFor();
         assert.equal(await page.locator('[data-software-inventory] .software-collected-card').count(), 2);
         assert.equal(await page.getByText('Visual Vendor', {exact: true}).count(), 1);
@@ -43,6 +43,16 @@ const {chromium} = require('playwright');
         await page.locator('[data-software-search-clear]').click();
         await page.getByText('Visual App', {exact: true}).waitFor();
         await page.screenshot({path: path.join(out, 'software-inventory-desktop.png'), fullPage: true});
+
+        await page.getByRole('tab', {name: 'Publishers confiáveis'}).click();
+        await page.getByRole('heading', {name: 'Publishers confiáveis'}).waitFor();
+        await page.getByText('Nenhum publisher cadastrado. Não há dados demonstrativos.', {exact: true}).waitFor();
+        await page.getByText(/Reconciliação pelo timer de manutenção existente: desabilitada; padrão seguro/).waitFor();
+        await page.getByRole('button', {name: 'Cadastrar certificado'}).click();
+        assert.equal(await page.locator('[data-publisher-replacement]').count(), 1,
+            'Certificate renewal links to an existing publisher record explicitly.');
+        assert.equal(await page.locator('[data-publisher-replacement] option').count(), 1,
+            'The empty synthetic fixture must not invent prior publishers.');
 
         await page.getByRole('tab', {name: 'Uploads'}).click();
         await page.getByRole('heading', {name: 'Instaladores cadastrados'}).waitFor();

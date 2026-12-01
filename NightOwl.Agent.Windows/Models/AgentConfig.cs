@@ -115,6 +115,7 @@ public sealed class AgentConfig
         "force_inventory",
         "update_agent",
         "update_trusted_release_keys",
+        "sync_software_publisher_policy",
         "repair_agent",
         "uninstall_agent",
         "restart_agent",

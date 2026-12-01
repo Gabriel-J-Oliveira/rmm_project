@@ -98,6 +98,7 @@ jobs:
           agents.test_enrollment_identity.IdentityAuditTests
           agents.test_manual_batch_postgresql
           dashboard.test_software_package_api.SoftwarePackageConcurrencyTests
+          agents.test_software_publisher_policy_postgresql.PublisherPolicyPostgreSQLConcurrencyTests
           --noinput --verbosity 2
 
   windows-e2e:

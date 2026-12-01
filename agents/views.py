@@ -1169,6 +1169,10 @@ class AgentHeartbeatView(APIView):
                     raw_payload=request.data,
                 )
                 machine.refresh_from_db(fields=['machine_id'])
+                from .software_publisher_policy import reconcile_policy_sync_heartbeat
+                transaction.on_commit(
+                    lambda: reconcile_policy_sync_heartbeat(machine.pk, snapshot.pk), robust=True,
+                )
                 transaction.on_commit(lambda: reconcile_pending_deployment_heartbeat(machine, snapshot), robust=True)
                 from dashboard.remote_install import reconcile_remote_install_heartbeat
                 transaction.on_commit(lambda: reconcile_remote_install_heartbeat(machine, snapshot), robust=True)
@@ -1398,6 +1402,9 @@ class AgentJobsPullView(APIView):
             job.finished_at = now
             job.error_message = 'Job expirou antes do pull do agente.'
             job.save(update_fields=['status', 'finished_at', 'error_message', 'updated_at'])
+            if job.job_type == AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY:
+                from .software_publisher_policy import _policy_revision_status_for_job
+                _policy_revision_status_for_job(job)
             if job.job_type == AgentJob.TYPE_UNINSTALL_AGENT:
                 uninstall_request = getattr(job, 'uninstall_request', None)
                 if uninstall_request and uninstall_request.status in {
@@ -1633,7 +1640,29 @@ class AgentJobsPullView(APIView):
                                   'operation_id': str(job.payload.get('operation_id', ''))},
                     )
                     continue
-            elif job.job_type in ('collect_services','install_software'):
+            if job.job_type == AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY:
+                if not protocol_v2 or not getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED', False):
+                    continue
+                from .software_publisher_policy import validate_policy_job_for_dispatch, PublisherPolicyError
+                try:
+                    validate_policy_job_for_dispatch(job, machine)
+                except (PublisherPolicyError, ValueError):
+                    job.status = AgentJob.STATUS_CANCELLED
+                    job.error_code = 'PUBLISHER_POLICY_AUTHORIZATION_REVOKED'
+                    job.finished_at = now
+                    job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
+                    from .software_publisher_policy import _policy_revision_status_for_job
+                    _policy_revision_status_for_job(job)
+                    create_audit_event(event_type='software_publisher.sync_blocked',
+                        title='Sincronização de confiança bloqueada',
+                        description='Identidade, capability, revisão ou escopo deixou de ser válido antes do pull.',
+                        severity=AuditEvent.SEVERITY_WARNING, actor_type=AuditEvent.ACTOR_SYSTEM,
+                        actor_name='Sistema', endpoint=machine,
+                        metadata={'job_id': str(job.pk), 'job_type': job.job_type})
+                    continue
+            elif (job.job_type == 'collect_services'
+                  or (job.job_type == 'install_software'
+                      and not (isinstance(job.payload, dict) and job.payload.get('schema_version') == 2))):
                 from .internal_jobs import validate_internal_payload, internal_capability, required_internal_capability
                 flag = 'NIGHTOWL_SERVICE_COLLECTION_ENABLED' if job.job_type=='collect_services' else 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED'
                 if job.job_type == 'collect_services':
@@ -1694,6 +1723,12 @@ class AgentJobsPullView(APIView):
             job.dispatched_at = now
             job.started_at = None if protocol_v2 else now
             job.save(update_fields=['status', 'dispatched_at', 'started_at', 'updated_at'])
+            if job.job_type == AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY:
+                from .models import SoftwarePublisherPolicyRevision
+                revision = getattr(job, 'software_publisher_policy_revision', None)
+                if revision:
+                    revision.status = SoftwarePublisherPolicyRevision.STATUS_SENT
+                    revision.save(update_fields=['status'])
             if job.job_type == AgentJob.TYPE_UNINSTALL_AGENT:
                 uninstall_request = getattr(job, 'uninstall_request', None)
                 if uninstall_request and uninstall_request.status in {
@@ -2143,6 +2178,9 @@ class AgentJobsResultView(APIView):
                 'result_received_at',
                 'updated_at',
             ])
+            if job.job_type == AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY and job.status in RESULT_FINAL_STATUSES:
+                from .software_publisher_policy import record_policy_sync_result
+                record_policy_sync_result(job, payload)
             if job.status == AgentJob.STATUS_COMPLETED and isinstance(job.result, dict):
                 collection_type = {
                     AgentJob.TYPE_FORCE_INVENTORY: 'full_inventory',
