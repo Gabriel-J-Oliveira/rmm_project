@@ -1,0 +1,46 @@
+name: RC49-07B-4 Stable coverage UI
+
+on:
+  pull_request:
+    paths:
+      - 'dashboard/stable_coverage.py'
+      - 'dashboard/stable_coverage_views.py'
+      - 'dashboard/fleet_views.py'
+      - 'dashboard/test_stable_coverage.py'
+      - 'config/urls.py'
+      - 'templates/dashboard/rollout_operations.html'
+      - 'templates/dashboard/stable_coverage_panel.html'
+      - 'static/css/stable_coverage.css'
+      - 'static/js/stable_coverage.js'
+      - 'static/js/rollout_operations.js'
+      - 'tests/frontend/test_stable_coverage_panel.cjs'
+      - 'scripts/Install-TestChrome.ps1'
+      - '.github/workflows/rc49-07b4-stable-coverage.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  stable-coverage-ui:
+    name: Stable coverage desktop/mobile browser check
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned Playwright runner
+        run: npm install --no-save --no-package-lock --ignore-scripts playwright@1.63.0
+      - name: Install pinned Chrome for Testing
+        shell: pwsh
+        run: ./scripts/Install-TestChrome.ps1
+      - name: Run Stable coverage browser check
+        run: node tests/frontend/test_stable_coverage_panel.cjs
+      - name: Upload desktop and mobile screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-coverage-desktop-mobile
+          path: artifacts/stable-coverage/*.png
+          if-no-files-found: warn
