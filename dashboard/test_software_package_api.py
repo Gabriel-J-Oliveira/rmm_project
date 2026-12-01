@@ -1344,6 +1344,30 @@ class SoftwarePackageApiTests(TransactionTestCase):
         self.assertEqual(result['admitted'], 0)
         self.assertEqual(AgentJob.objects.count(), 0)
 
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY=1,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_DEFAULT_CONCURRENCY=1,
+        NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+    )
+    def test_campaign_global_limit_counts_individually_created_software_jobs(self):
+        from uuid import uuid4
+        from agents.software_operation_contract import create_software_operation_job
+        package = self._approved_profile_package()
+        individual_endpoint = self._campaign_endpoint(7108)
+        create_software_operation_job(self.operator, individual_endpoint.pk, package.pk, 'install', uuid4())
+
+        campaign, target, run_round, now = self._running_campaign_fixture(7109)
+        result = run_round(now=now, dry_run=False)
+        target.refresh_from_db()
+        self.assertEqual(result['admitted'], 0)
+        self.assertEqual(target.state, 'ready')
+        self.assertEqual(AgentJob.objects.filter(job_type=AgentJob.TYPE_INSTALL_SOFTWARE,
+                                                 status__in=[AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT,
+                                                             AgentJob.STATUS_RUNNING]).count(), 1)
+
 
 @skipUnless(connection.vendor == 'postgresql', 'Row-lock concurrency requires the PostgreSQL CI gate.')
 class SoftwarePackageConcurrencyTests(TransactionTestCase):
@@ -1629,6 +1653,98 @@ class SoftwarePackageConcurrencyTests(TransactionTestCase):
         self.assertEqual(sum(admitted), 1)
         self.assertEqual(SoftwareDeploymentAttempt.objects.filter(target__campaign=campaign).count(), 1)
         self.assertEqual(AgentJob.objects.filter(endpoint=endpoint, job_type=AgentJob.TYPE_INSTALL_SOFTWARE).count(), 1)
+
+    def test_campaign_and_individual_job_race_respects_one_global_slot(self):
+        from datetime import timedelta
+        from uuid import uuid4
+        from agents.models import SoftwareDeploymentCampaign, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import _package_snapshot, process_software_deployment_campaigns
+
+        package = SoftwarePackageRecord.objects.get(pk=self.package_id)
+        self.assertEqual(self._client_post_package_action('software-package-approve', package, {
+            'revision': package.revision, 'reason': 'Global capacity race fixture',
+        }).status_code, 200)
+        package.refresh_from_db()
+        self.assertEqual(self._client_post_package_action('software-package-profile', package, {
+            'revision': package.revision, 'reason': 'Global capacity race fixture',
+            'execution_profile': valid_msi_profile(),
+        }).status_code, 200)
+        package.refresh_from_db()
+        self.assertEqual(self._client_post_package_action('software-package-profile-approve', package, {
+            'revision': package.revision, 'reason': 'Global capacity race fixture',
+        }).status_code, 200)
+        package.refresh_from_db()
+
+        endpoints = []
+        for suffix in ('campaign', 'individual'):
+            endpoint = AgentMachine.objects.create(
+                hostname='SOFTWARE-GLOBAL-' + suffix.upper(), machine_id='software-global-' + suffix,
+                agent_token_hash=hash_agent_token('global-capacity-' + suffix), status=AgentMachine.STATUS_ONLINE,
+                last_seen_at=timezone.now(), agent_version='03c-d-global-race',
+            )
+            InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname,
+                collected_at=timezone.now(), received_at=timezone.now(), raw_payload={
+                    'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                    'agent_version': endpoint.agent_version, 'agent': {'capabilities': ['software_msi_install:1']},
+                })
+            endpoints.append(endpoint)
+        campaign_endpoint, individual_endpoint = endpoints
+        now = timezone.now()
+        campaign = SoftwareDeploymentCampaign.objects.create(
+            request_id=uuid4(), state='running', package=package,
+            package_snapshot=_package_snapshot(package), operation='install', operator=self.operator,
+            operator_snapshot={'id': str(self.operator.pk)}, authorization='agents.execute_softwarepackageoperation',
+            target_selection_hash='g' * 64, preflight_summary={}, scheduled_at=now,
+            offline_deadline_at=now + timedelta(days=7), timezone_name='America/Sao_Paulo',
+            concurrency_limit=1, admission_limit=25, max_additional_retries=3,
+            retry_delays_seconds=[900, 3600, 14400],
+        )
+        SoftwareDeploymentTarget.objects.create(campaign=campaign, endpoint=campaign_endpoint,
+            endpoint_uuid_snapshot=campaign_endpoint.pk, machine_id_snapshot=campaign_endpoint.machine_id,
+            hostname_snapshot=campaign_endpoint.hostname, identity_snapshot={'endpoint_uuid': str(campaign_endpoint.pk),
+                'machine_id': campaign_endpoint.machine_id}, eligibility_snapshot={}, state='ready')
+        gate = Barrier(2)
+
+        def create_individual():
+            close_old_connections()
+            try:
+                operator = get_user_model().objects.get(pk=self.operator.pk)
+                gate.wait(timeout=10)
+                try:
+                    create_software_operation_job(operator, individual_endpoint.pk, package.pk, 'install', uuid4())
+                    return 'created'
+                except SoftwareOperationBlocked as exc:
+                    if exc.code == 'software_operation_global_capacity_reached':
+                        return 'blocked'
+                    raise
+            finally:
+                close_old_connections()
+
+        def run_campaign():
+            close_old_connections()
+            try:
+                gate.wait(timeout=10)
+                return process_software_deployment_campaigns(now=now, dry_run=False)['admitted']
+            finally:
+                close_old_connections()
+
+        with override_settings(
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY=1,
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_DEFAULT_CONCURRENCY=1,
+            NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+        ):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                individual_future = pool.submit(create_individual)
+                campaign_future = pool.submit(run_campaign)
+                individual_result = individual_future.result(timeout=45)
+                campaign_admitted = campaign_future.result(timeout=45)
+        self.assertIn(individual_result, {'created', 'blocked'})
+        self.assertEqual(int(individual_result == 'created') + campaign_admitted, 1)
+        self.assertEqual(AgentJob.objects.filter(job_type=AgentJob.TYPE_INSTALL_SOFTWARE,
+            status__in=[AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING]).count(), 1)
 
     def _client_post_package_action(self, name, package, body):
         client = Client()

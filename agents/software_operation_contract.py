@@ -170,6 +170,20 @@ def software_operation_payload(operation_record):
     }
 
 
+def _lock_global_software_operation_capacity():
+    """Serialize all software-job admissions against campaign scheduler rounds."""
+    from .models import SoftwareDeploymentSchedulerState
+
+    try:
+        limit = int(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY', 25))
+    except (TypeError, ValueError):
+        raise ImproperlyConfigured('Invalid global software operation concurrency.') from None
+    if not 1 <= limit <= 25:
+        raise ImproperlyConfigured('Global software operation concurrency must be between 1 and 25.')
+    SoftwareDeploymentSchedulerState.objects.get_or_create(key='fleet')
+    return SoftwareDeploymentSchedulerState.objects.select_for_update().get(key='fleet'), limit
+
+
 @transaction.atomic
 def create_software_operation_job(operator, endpoint_id, package_id, operation, request_id):
     """Create one approved operation and its AgentJob atomically, behind the dispatch gate."""
@@ -192,8 +206,12 @@ def create_software_operation_job(operator, endpoint_id, package_id, operation, 
             raise SoftwareOperationBlocked('request_id_conflict')
         return existing, False
 
-    # Lock the endpoint before the second idempotency lookup. Requests for the
-    # same endpoint then serialize before the active-job conflict check below.
+    # The shared scheduler lock must come before endpoint locks. Campaign rounds
+    # hold it while counting active jobs and admitting their bounded batch, so
+    # individual requests cannot race past the same global concurrency ceiling.
+    _capacity_lock, global_limit = _lock_global_software_operation_capacity()
+    # Requests for the same endpoint then serialize before the second
+    # idempotency lookup and active-job conflict check below.
     endpoint = AgentMachine.objects.select_for_update().get(pk=endpoint_id)
     existing = SoftwarePackageOperation.objects.select_related('job').filter(request_id=normalized_request_id).first()
     if existing:
@@ -202,6 +220,12 @@ def create_software_operation_job(operator, endpoint_id, package_id, operation, 
                 or existing.operation != operation or existing.operator_id != operator.pk):
             raise SoftwareOperationBlocked('request_id_conflict')
         return existing, False
+
+    active_software_jobs = AgentJob.objects.filter(
+        job_type=AgentJob.TYPE_INSTALL_SOFTWARE, status__in=ACTIVE_STATES,
+    ).count()
+    if active_software_jobs >= global_limit:
+        raise SoftwareOperationBlocked('software_operation_global_capacity_reached')
 
     snapshot = prepare_software_operation_snapshot(
         operator, endpoint_id, package_id, operation, normalized_request_id,
