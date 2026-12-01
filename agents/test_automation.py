@@ -76,8 +76,27 @@ class AutomationTests(AutomationFixture,TestCase):
         occurrence = AutomationOccurrence.objects.get()
         self.assertEqual(occurrence.snapshot['action_id'], 'collect_logs')
         self.assertEqual(occurrence.snapshot['action_version'], 1)
+        self.assertEqual(occurrence.job.timeout_seconds, 180)
         with mock.patch('agents.automation.timezone.now', return_value=occurrence.scheduled_for + timedelta(seconds=1)):
-            validate_scheduled_dispatch(occurrence.job)
+            from dataclasses import replace
+            from .native_actions import get_action
+            version_one=get_action('collect_logs',1)
+            version_two=replace(version_one,version=2,parameter_schema={
+                'type':'object','required':['new_limit'],'additionalProperties':False,
+                'properties':{'new_limit':{'type':'integer','minimum':1,'maximum':10},
+                              'max_lines':{'type':'integer','minimum':1,'maximum':10}},
+            })
+            def catalog_lookup(action_id,version=None):
+                if action_id!='collect_logs':
+                    return None
+                return version_one if version==1 else version_two
+            with mock.patch('agents.automation.get_action',side_effect=catalog_lookup) as lookup:
+                validate_scheduled_dispatch(occurrence.job)
+            self.assertIn(mock.call('collect_logs',1),lookup.call_args_list)
+            self.client.defaults['HTTP_AUTHORIZATION']='Bearer '+self.token
+            with mock.patch('agents.views.timezone.now',return_value=occurrence.scheduled_for+timedelta(seconds=1)):
+                pulled=self.client.get(reverse('agent-jobs-pull'),HTTP_X_NIGHTOWL_JOB_PROTOCOL='2').json()['jobs']
+            self.assertEqual(pulled[0]['timeout_seconds'],180)
             occurrence.snapshot = {**occurrence.snapshot, 'action_version': 99}
             occurrence.save(update_fields=['snapshot'])
             with self.assertRaisesRegex(ValueError, 'automation_action_version_unavailable'):

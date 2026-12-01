@@ -95,10 +95,10 @@ _actions = [
             display_in_quick_actions=True),
     _action('collect_disks', 1, 'Coletar discos', 'Atualiza os dados de volumes e discos.',
             'inventory', ('manual', 'automation'), capabilities=(), icon='hard-drive',
-            display_in_quick_actions=True, aliases=('check_disk',)),
+            timeout=120, display_in_quick_actions=True, aliases=('check_disk',)),
     _action('collect_security', 1, 'Coletar segurança', 'Consulta o estado de segurança disponível.',
             'inventory', ('manual', 'automation'), capabilities=(), icon='shield-check',
-            display_in_quick_actions=True, aliases=('check_defender',)),
+            timeout=120, display_in_quick_actions=True, aliases=('check_defender',)),
     _action('collect_software', 1, 'Inventário de software', 'Atualiza o inventário de software instalado.',
             'inventory', ('manual', 'automation'), capabilities=(), icon='package-search',
             display_in_quick_actions=True),
@@ -106,7 +106,7 @@ _actions = [
             'diagnostics', ('manual', 'automation'),
             {'max_lines': _field('integer', 'Linhas de log', minimum=1, maximum=500, default=120)},
             capabilities=(),
-            timeout=300, validator='log_limit', icon='file-text', display_in_quick_actions=True),
+            timeout=180, validator='log_limit', icon='file-text', display_in_quick_actions=True),
     _action('ping', 1, 'Ping do endpoint', 'Executa ping vinculado ao endpoint selecionado.',
             'diagnostics', ('manual', 'automation'),
             {'count': _field('integer', 'Quantidade', minimum=1, maximum=10, default=2)},
@@ -117,7 +117,7 @@ _actions = [
             display_in_quick_actions=True),
     _action('collect_services', 1, 'Consultar serviços', 'Consulta serviços pela coleta paginada autorizada.',
             'inventory', ('manual',), capabilities=(),
-            capability_any_of=(('collect_services_paged:2', 'collect_services_paged:3'),), timeout=900),
+            capability_any_of=(('collect_services_paged:2', 'collect_services_paged:3'),), timeout=120),
     _action('flush_dns', 1, 'Limpar cache DNS', 'Limpa o cache DNS local do endpoint.',
             'operations', ('manual',), properties={}, capabilities=('operational_action:flush_dns:1',),
             permissions=('agents.change_agentmachine',), risk='medium', confirmation=True, timeout=15,
@@ -200,6 +200,25 @@ def get_action(action_id, version=None):
     if version is None:
         return CURRENT_ACTIONS.get(action_id)
     return NATIVE_ACTIONS.get((action_id, version))
+
+
+def materialized_action_timeout(job):
+    """Use catalog timeouts only for jobs explicitly materialized to that contract."""
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    occurrence = getattr(job, 'automation_occurrence', None)
+    if occurrence:
+        snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
+        action_id = snapshot.get('action_id', snapshot.get('job_type'))
+        version = snapshot.get('action_version', 1)
+    elif job.job_type == 'operational_action':
+        action_id = payload.get('action_id')
+        version = payload.get('action_version')
+    else:
+        action_id, version = job.job_type, None
+    action = get_action(action_id, version)
+    if action and job.timeout_seconds == action.timeout_seconds:
+        return action.timeout_seconds
+    return None
 
 
 def serialize_action(action, mode=None):
@@ -349,7 +368,7 @@ class NativeActionCatalogView(APIView):
                 return {'enabled': False, 'reason': str(error)}
             if not known_v2(endpoint):
                 return {'enabled': False, 'reason': 'jobs_v2_capability_unconfirmed'}
-        elif action.display_in_quick_actions:
+        elif action.action_id in OPERATIONAL_ACTIONS:
             from dashboard.views import operational_action_availability
             current = operational_action_availability(endpoint, user).get(action.action_id, {})
             return {'enabled': bool(current.get('enabled')), 'reason': current.get('reason', ''),

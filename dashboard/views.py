@@ -4789,7 +4789,8 @@ def endpoint_job_create(request, pk, *, noc_alert=None, noc_job_type=None):
         payload=payload,
         correlation_id=noc_correlation or str(uuid.uuid4()),
         attempt=1,
-        timeout_seconds=payload.get('timeout_seconds') or 300,
+        timeout_seconds=(native_definition.timeout_seconds if native_definition else
+                         payload.get('timeout_seconds') or 300),
         expires_at=timezone.now() + timedelta(minutes=30),
     )
     job_metadata = {'job_id': str(job.id), 'job_type': selected_type, 'payload': payload}

@@ -30,6 +30,14 @@ class NativeActionSchemaTests(TestCase):
         self.assertIn('jobs_protocol_v2', serialize_action(get_action('collect_logs'), 'automation')['required_capabilities'])
         self.assertEqual(serialize_action(get_action('collect_logs'), 'manual')['required_capabilities'], [])
         self.assertEqual(serialize_action(get_action('collect_disks'))['aliases'], ['check_disk'])
+        self.assertEqual({action_id: get_action(action_id).timeout_seconds for action_id in (
+            'force_inventory', 'collect_disks', 'collect_security', 'collect_software',
+            'ping', 'collect_logs', 'windows_update_scan', 'collect_services',
+        )}, {
+            'force_inventory': 300, 'collect_disks': 120, 'collect_security': 120,
+            'collect_software': 300, 'ping': 30, 'collect_logs': 180,
+            'windows_update_scan': 900, 'collect_services': 120,
+        })
 
     def test_schema_validates_supported_types_defaults_and_conditions(self):
         schema = {
@@ -65,7 +73,7 @@ class NativeActionSchemaTests(TestCase):
 class NativeActionCatalogApiTests(TestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_superuser('native-catalog-test', password='synthetic-only')
-        self.endpoint, _ = AgentMachine.create_with_token(
+        self.endpoint, self.token = AgentMachine.create_with_token(
             hostname='SYNTHETIC-NATIVE-CATALOG', machine_id=str(uuid.uuid4()),
             last_seen_at=timezone.now())
         self.client.force_login(self.user)
@@ -122,6 +130,15 @@ class NativeActionCatalogApiTests(TestCase):
             self.assertEqual(services['availability']['reason'], 'service_collection_capability_unconfirmed')
         self.assertIsNotNone(snapshot.pk)
 
+    def test_endpoint_catalog_uses_each_standard_job_gate_not_operational_action_map(self):
+        response = self.client.get(reverse('native-action-catalog-endpoint', args=[self.endpoint.pk]))
+        self.assertEqual(response.status_code, 200)
+        actions = {item['id']: item for item in response.json()['actions']}
+        for action_id in ('force_inventory', 'collect_disks', 'collect_security', 'ping',
+                          'collect_software', 'collect_logs', 'windows_update_scan'):
+            with self.subTest(action=action_id):
+                self.assertTrue(actions[action_id]['availability']['enabled'])
+
     def test_manual_job_parameters_are_validated_and_audited_from_the_catalog(self):
         url = reverse('api-endpoint-job-create', args=[self.endpoint.pk])
         response = self.client.post(url, {'action': 'collect_logs', 'parameters': '{"max_lines": 42}'})
@@ -129,10 +146,24 @@ class NativeActionCatalogApiTests(TestCase):
         from .models import AgentJob, AuditEvent
         job = AgentJob.objects.get()
         self.assertEqual(job.payload, {'max_lines': 42})
+        self.assertEqual(job.timeout_seconds, 180)
         event = AuditEvent.objects.get(event_type='job.created', endpoint=self.endpoint)
         self.assertEqual(event.metadata['action_id'], 'collect_logs')
         self.assertEqual(event.metadata['action_version'], 1)
         self.assertEqual(event.metadata['parameters'], {'max_lines': 42})
+        self.client.defaults['HTTP_AUTHORIZATION'] = 'Bearer ' + self.token
+        pulled = self.client.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2').json()['jobs']
+        self.assertEqual(pulled[0]['timeout_seconds'], 180)
         rejected = self.client.post(url, {'action': 'collect_logs', 'parameters': '{"command":"whoami"}'})
         self.assertEqual(rejected.status_code, 400)
         self.assertEqual(AgentJob.objects.count(), 1)
+
+    def test_pull_preserves_legacy_timeout_for_pre_catalog_jobs(self):
+        from .models import AgentJob
+        legacy = AgentJob.objects.create(endpoint=self.endpoint, job_type='collect_logs',
+            payload={'max_lines': 24}, created_by='legacy-panel', timeout_seconds=300)
+        self.client.defaults['HTTP_AUTHORIZATION'] = 'Bearer ' + self.token
+        pulled = self.client.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2').json()['jobs']
+        self.assertEqual(len(pulled), 1)
+        self.assertEqual(pulled[0]['job_id'], str(legacy.pk))
+        self.assertEqual(pulled[0]['timeout_seconds'], 300)

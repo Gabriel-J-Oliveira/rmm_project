@@ -114,10 +114,10 @@ def latest_due(definition, now):
     return definition.next_due_at
 
 
-def validate_payload(kind, payload):
-    action = get_action(kind)
+def validate_payload(kind, payload, version=None):
+    action = get_action(kind, version)
     if not action or 'automation' not in action.execution_modes:
-        raise ValueError('job_not_schedulable')
+        raise ValueError('automation_action_version_unavailable' if version is not None else 'job_not_schedulable')
     try:
         return validate_schema(action.parameter_schema, payload,
             error_code=('invalid_log_limit' if action.validator == 'log_limit' else
@@ -266,13 +266,16 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
             raise ValueError('endpoint_not_assigned')
     for target in sorted(targets,key=lambda t:t['id']):
         endpoint=AgentMachine.objects.select_for_update().get(pk=target['id'])
+        action = get_action(definition.job_type)
+        if not action or 'automation' not in action.execution_modes:
+            raise ValueError('job_not_schedulable')
         identity = uuid.uuid5(definition.pk,invocation_key+str(endpoint.pk)) if invocation_key!='scheduled' else uuid.uuid5(definition.pk,f'{definition.revision}:{due.isoformat()}:{endpoint.pk}')
         occurrence,created=AutomationOccurrence.objects.get_or_create(pk=identity,
             defaults={'definition':definition,'revision':definition.revision,'scheduled_for':due,'endpoint':endpoint,
                 'invocation_key':invocation_key,'expires_at':expires,'status':'pending',
                 'snapshot':{'name':definition.name,'job_type':definition.job_type,
                             'action_id':definition.job_type,
-                            'action_version':get_action(definition.job_type).version,
+                            'action_version':action.version,
                             'payload':definition.payload,
                             'target':target,'owner_id':(operator or definition.owner).pk if (operator or definition.owner) else None,
                             'schedule':definition.schedule,'timezone':definition.timezone_name,
@@ -280,11 +283,17 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                             'coalesced_from':definition.next_due_at.isoformat() if definition.next_due_at and due>definition.next_due_at else None}})
         if not created:
             continue
+        snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
+        action_id = snapshot.get('action_id', snapshot.get('job_type'))
+        action_version = snapshot.get('action_version', 1)
+        action = get_action(action_id, action_version)
         try:
             actor=operator or definition.owner
             authorize(actor,'add_agentjob')
             endpoint_identity(endpoint,target)
-            payload=validate_payload(definition.job_type,definition.payload)
+            if action is None or action.action_id != definition.job_type:
+                raise ValueError('automation_action_version_unavailable')
+            payload=validate_payload(definition.job_type,snapshot.get('payload',{}),version=action_version)
             if not known_v2(endpoint):
                 raise ValueError('jobs_v2_capability_unconfirmed')
         except (PermissionError, ValueError) as error:
@@ -304,20 +313,21 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                 if definition.job_type=='ping':
                     payload['target']=endpoint.hostname.rstrip('.') + ('.'+endpoint.domain.rstrip('.') if endpoint.domain and not endpoint.hostname.lower().endswith('.'+endpoint.domain.lower()) else '')
                 job=AgentJob.objects.create(endpoint=endpoint,job_type=definition.job_type,payload=payload,
-                    created_by=actor.get_username(),expires_at=expires,correlation_id=str(occurrence.pk),timeout_seconds=300)
+                    created_by=actor.get_username(),expires_at=expires,correlation_id=str(occurrence.pk),
+                    timeout_seconds=action.timeout_seconds)
                 occurrence.job=job
                 occurrence.status='enqueued'
                 AuditEvent.objects.create(event_type='job.created',title='Job de automacao criado',description=definition.job_type,
                     endpoint=endpoint,actor_type=AuditEvent.ACTOR_USER if operator else AuditEvent.ACTOR_SCHEDULER,
                     actor_name=actor.get_username() if operator else 'process_job_automations',
                     metadata={'job_id':str(job.pk),'occurrence_id':str(occurrence.pk),
-                        'definition_id':str(definition.pk),'action_id':definition.job_type,
-                        'action_version':get_action(definition.job_type).version,
-                        'parameters':definition.payload})
+                        'definition_id':str(definition.pk),'action_id':action.action_id,
+                        'action_version':action.version,
+                        'parameters':snapshot.get('payload',{})})
         occurrence.save()
         audit(definition,'occurrence',operator,occurrence_id=str(occurrence.pk),endpoint_id=str(endpoint.pk),
-              action_id=definition.job_type,action_version=get_action(definition.job_type).version,
-              parameters=definition.payload,status=occurrence.status,reason=occurrence.reason)
+              action_id=action_id,action_version=action_version,
+              parameters=snapshot.get('payload',{}),status=occurrence.status,reason=occurrence.reason)
 
 
 @transaction.atomic
@@ -526,7 +536,7 @@ def validate_scheduled_dispatch(job):
     action = get_action(action_id, action_version)
     if action is None or action.action_id != job.job_type:
         raise ValueError('automation_action_version_unavailable')
-    payload=validate_payload(job.job_type,occurrence.snapshot.get('payload',{}))
+    payload=validate_payload(job.job_type,occurrence.snapshot.get('payload',{}),version=action_version)
     if job.job_type=='ping':
         endpoint=job.endpoint
         payload['target']=endpoint.hostname.rstrip('.') + ('.'+endpoint.domain.rstrip('.') if endpoint.domain and not endpoint.hostname.lower().endswith('.'+endpoint.domain.lower()) else '')
