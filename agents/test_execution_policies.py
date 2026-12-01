@@ -405,20 +405,20 @@ class ExecutionPolicyTests(PolicyFixture, TestCase):
         heartbeat.save(update_fields=['raw_payload'])
         observation_time = self.now - timedelta(minutes=1)
         inventory_snapshot = InventorySnapshot.objects.create(
-            machine=self.endpoint, collected_at=observation_time, received_at=self.now,
+            machine=self.endpoint, collected_at=observation_time, received_at=self.now + timedelta(seconds=1),
             disks=[{'size_bytes': 1000, 'free_bytes': 300}],
             raw_payload={
-                'snapshot_source': 'collection', 'machine_id': self.endpoint.machine_id,
+                'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
                 'agent_version': self.endpoint.agent_version,
-                'collections': {'disk': {'collected_at': observation_time.isoformat()}},
+                'heartbeat_inventory': {'observed_fields': ['disks']},
                 'inventory_observations': {'disk': {'status': 'success'}},
             })
-        disk = _read_signal(self.endpoint, 'inventory.disk_min_free_percent', self.now)
+        disk = _read_signal(self.endpoint, 'inventory.disk_min_free_percent', self.now + timedelta(seconds=2))
         self.assertEqual((disk['state'], disk.get('value')), ('known', 30.0), disk)
 
         inventory_snapshot.raw_payload['machine_id'] = 'stale-other-machine'
         inventory_snapshot.save(update_fields=['raw_payload'])
-        disk = _read_signal(self.endpoint, 'inventory.disk_min_free_percent', self.now)
+        disk = _read_signal(self.endpoint, 'inventory.disk_min_free_percent', self.now + timedelta(seconds=2))
         self.assertEqual(disk['state'], 'indeterminate')
         self.assertNotEqual(disk.get('value'), 30.0)
 
