@@ -117,7 +117,8 @@ let phase = 'initialization';
         }));
         assert(dimensions.panelWidth <= dimensions.viewport + 1 && dimensions.documentWidth <= dimensions.viewport + 1,
             'Printer inventory overflows mobile viewport: ' + JSON.stringify(dimensions));
-        assert(dimensions.tableScroll >= dimensions.tableClient, 'Printer table should stay inside its responsive scroll container.');
+        assert(dimensions.tableClient <= dimensions.panelWidth + 1 && dimensions.tableScroll > dimensions.tableClient,
+            'Wide printer table should scroll inside the panel without widening it: ' + JSON.stringify(dimensions));
         await page.screenshot({path: path.join(artifactDir, 'printer-inventory-mobile.png'), fullPage: true});
         assert.deepEqual(pageErrors, [], 'Endpoint page must not produce JavaScript errors.');
         console.log('PASS printer inventory browser: endpoint inventory tab, authenticated synthetic read-only refresh, collected queue details, desktop/mobile layout and no remote write operations. Screenshots: ' + artifactDir);

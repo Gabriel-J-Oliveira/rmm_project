@@ -1,4 +1,4 @@
-.printer-inventory { margin-top: 18px; padding: 18px; }
+.printer-inventory { box-sizing:border-box; min-width:0; width:100%; max-width:100%; margin-top: 18px; padding: 18px; }
 .printer-inventory__header { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin-bottom:12px; }
 .printer-inventory__header h2 { display:flex; align-items:center; gap:9px; margin:0; font-size:1.05rem; }
 .printer-inventory__header p { margin:6px 0 0; color:var(--text-muted,#8792a2); font-size:.84rem; }
@@ -7,15 +7,23 @@
 .printer-inventory__message { display:flex; flex-wrap:wrap; gap:8px 16px; margin:10px 0; color:var(--text-muted,#8792a2); font-size:.88rem; }
 .printer-inventory__facts { display:flex; flex-wrap:wrap; gap:8px 20px; margin:12px 0; font-size:.86rem; }
 .printer-inventory__facts strong { color:var(--text-primary,#eef2f7); }
-.printer-inventory__table-wrap { overflow:auto; border:1px solid var(--border-color,#293241); border-radius:10px; }
-.printer-inventory__table-wrap table { width:100%; min-width:850px; border-collapse:collapse; }
+.printer-inventory__table-wrap { box-sizing:border-box; min-width:0; width:100%; max-width:100%; overflow-x:auto; overflow-y:hidden; border:1px solid var(--border-color,#293241); border-radius:10px; }
+.printer-inventory__table-wrap table { width:max-content; min-width:850px; border-collapse:collapse; }
 .printer-inventory__table-wrap th,.printer-inventory__table-wrap td { padding:10px 12px; border-bottom:1px solid var(--border-color,#293241); text-align:left; vertical-align:top; font-size:.82rem; }
 .printer-inventory__table-wrap th { color:var(--text-muted,#8792a2); font-weight:600; }
 .printer-inventory__table-wrap td small { display:block; margin-top:4px; color:var(--text-muted,#8792a2); }
 .printer-inventory__table-wrap tr:last-child td { border-bottom:0; }
 .printer-inventory__empty { padding:14px; color:var(--text-muted,#8792a2); text-align:center; }
 @media (max-width:700px) {
-  .printer-inventory { padding:14px; }
+  .printer-inventory { min-width:0; padding:14px; }
   .printer-inventory__header { flex-direction:column; }
   .printer-inventory__refresh { width:100%; justify-content:center; }
+}
+
+/* Keep the wide, readable queue table scrollable without widening the endpoint page. */
+body.page-endpoint-detail .endpoint-detail-shell,
+body.page-endpoint-detail .endpoint-tab-panel,
+body.page-endpoint-detail [data-endpoint-tab-panel="inventory"],
+body.page-endpoint-detail .printer-inventory {
+  min-width:0;
 }
