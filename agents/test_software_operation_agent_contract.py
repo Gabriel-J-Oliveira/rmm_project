@@ -65,7 +65,7 @@ class SoftwareOperationAgentProfileTests(TestCase):
         self.assertNotIn('operator', body)
         self.assertNotIn('url', body)
         self.assertEqual(response['Cache-Control'], 'private, no-store')
-        revalidate.assert_called_once_with(self.job, endpoint=self.machine)
+        revalidate.assert_called_once_with(self.job, endpoint=self.machine, allow_dispatched=True)
 
     def test_profile_rejects_other_endpoint_queued_job_and_query_parameters(self):
         url = reverse('agent-software-operation-profile', args=[self.job.pk])
