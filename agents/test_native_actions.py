@@ -1,0 +1,138 @@
+import uuid
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
+
+from .models import AgentMachine, InventorySnapshot
+from .native_actions import (
+    AUTOMATION_ACTIONS, CURRENT_ACTIONS, get_action, serialize_action,
+    validate_schema,
+)
+
+
+class NativeActionSchemaTests(TestCase):
+    def test_catalog_definitions_are_versioned_closed_and_not_policy_executable(self):
+        self.assertTrue(CURRENT_ACTIONS)
+        self.assertEqual(len(CURRENT_ACTIONS), len(set(CURRENT_ACTIONS)))
+        for action in CURRENT_ACTIONS.values():
+            self.assertGreaterEqual(action.version, 1)
+            self.assertTrue(action.action_id)
+            self.assertFalse({'policy', 'automatic'} & set(action.execution_modes))
+            self.assertFalse(action.parameter_schema['additionalProperties'])
+            self.assertTrue(action.timeout_seconds > 0)
+        self.assertIsNone(get_action('create_local_user'))
+        self.assertNotIn('windows_update_install', CURRENT_ACTIONS)
+        self.assertNotIn('disk_cleanup', CURRENT_ACTIONS)
+        self.assertNotIn('reboot', CURRENT_ACTIONS)
+        self.assertTrue(all('automation' in action.execution_modes for action in AUTOMATION_ACTIONS))
+        self.assertIn('jobs_protocol_v2', serialize_action(get_action('collect_logs'), 'automation')['required_capabilities'])
+        self.assertEqual(serialize_action(get_action('collect_logs'), 'manual')['required_capabilities'], [])
+        self.assertEqual(serialize_action(get_action('collect_disks'))['aliases'], ['check_disk'])
+
+    def test_schema_validates_supported_types_defaults_and_conditions(self):
+        schema = {
+            'type': 'object', 'required': ['name', 'count', 'enabled', 'mode', 'targets'],
+            'additionalProperties': False,
+            'properties': {
+                'name': {'type': 'string', 'minLength': 2, 'maxLength': 12, 'default': 'safe'},
+                'count': {'type': 'integer', 'minimum': 1, 'maximum': 4},
+                'ratio': {'type': 'number', 'minimum': 0.0, 'maximum': 1.0},
+                'enabled': {'type': 'boolean'},
+                'mode': {'type': 'enum', 'choices': ['basic', 'advanced']},
+                'targets': {'type': 'multiselect', 'choices': ['a', 'b'], 'minItems': 1, 'maxItems': 2},
+                'detail': {'type': 'string', 'visible_when': [{'field': 'mode', 'equals': 'advanced'}]},
+            },
+        }
+        data = {'count': 3, 'ratio': 0.5, 'enabled': False, 'mode': 'advanced',
+                'targets': ['a', 'b'], 'detail': 'review'}
+        self.assertEqual(validate_schema(schema, data), {'name': 'safe', **data})
+        invalid = [
+            {**data, 'count': True}, {**data, 'count': 5}, {**data, 'ratio': float('inf')},
+            {**data, 'enabled': 1}, {**data, 'mode': 'unknown'}, {**data, 'targets': ['a', 'a']},
+            {**data, 'unexpected': 'value'}, {**data, 'detail': 3},
+        ]
+        for parameters in invalid:
+            with self.subTest(parameters=parameters), self.assertRaises(ValueError):
+                validate_schema(schema, parameters)
+        hidden = {**data, 'mode': 'basic', 'detail': ''}
+        self.assertNotIn('detail', validate_schema(schema, hidden))
+        with self.assertRaises(ValueError):
+            validate_schema(schema, {**hidden, 'detail': 'must not be accepted'})
+
+
+class NativeActionCatalogApiTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_superuser('native-catalog-test', password='synthetic-only')
+        self.endpoint, _ = AgentMachine.create_with_token(
+            hostname='SYNTHETIC-NATIVE-CATALOG', machine_id=str(uuid.uuid4()),
+            last_seen_at=timezone.now())
+        self.client.force_login(self.user)
+
+    def test_catalog_is_authenticated_permission_filtered_and_read_only(self):
+        url = reverse('native-action-catalog')
+        self.assertEqual(self.client.get(url).status_code, 200)
+        response = self.client.get(url, {'mode': 'automation'})
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body['read_only'])
+        self.assertEqual(body['catalog_version'], 1)
+        self.assertTrue(all('automation' in item['execution_modes'] for item in body['actions']))
+        self.assertNotIn('create_local_user', {item['id'] for item in body['actions']})
+        self.assertEqual(self.client.get(url, {'mode': 'policy'}).status_code, 400)
+        self.client.logout()
+        self.assertEqual(self.client.get(url).status_code, 403)
+
+    def test_catalog_filters_actions_by_each_required_permission(self):
+        from django.contrib.auth.models import Permission
+        user = get_user_model().objects.create_user('limited-native-operator')
+        user.user_permissions.add(Permission.objects.get(content_type__app_label='agents', codename='add_agentjob'))
+        self.client.force_login(user)
+        with self.settings(NIGHTOWL_TECHNICAL_USERNAMES=['limited-native-operator']):
+            response = self.client.get(reverse('native-action-catalog'))
+        self.assertEqual(response.status_code, 200)
+        ids = {item['id'] for item in response.json()['actions']}
+        self.assertIn('collect_logs', ids)
+        self.assertNotIn('flush_dns', ids)
+        self.assertNotIn('start_service', ids)
+
+    @override_settings(NIGHTOWL_SERVICE_COLLECTION_ENABLED=True,
+                       NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS=[])
+    def test_endpoint_catalog_reports_collection_gate_and_actual_capability(self):
+        url = reverse('native-action-catalog-endpoint', args=[self.endpoint.pk])
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        services = next(item for item in response.json()['actions'] if item['id'] == 'collect_services')
+        self.assertFalse(services['availability']['enabled'])
+        self.assertEqual(services['availability']['reason'], 'endpoint_not_allowed')
+
+        snapshot = InventorySnapshot.objects.create(
+            machine=self.endpoint, collected_at=timezone.now(), received_at=timezone.now(),
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
+                         'agent_version': self.endpoint.agent_version,
+                         'agent': {'capabilities': ['collect_services_paged:3']}})
+        with self.settings(NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            services = next(item for item in self.client.get(url).json()['actions'] if item['id'] == 'collect_services')
+            self.assertTrue(services['availability']['enabled'])
+            from unittest.mock import patch
+            with patch('agents.internal_jobs.internal_capability', return_value=False):
+                services = next(item for item in self.client.get(url).json()['actions'] if item['id'] == 'collect_services')
+            self.assertFalse(services['availability']['enabled'])
+            self.assertEqual(services['availability']['reason'], 'service_collection_capability_unconfirmed')
+        self.assertIsNotNone(snapshot.pk)
+
+    def test_manual_job_parameters_are_validated_and_audited_from_the_catalog(self):
+        url = reverse('api-endpoint-job-create', args=[self.endpoint.pk])
+        response = self.client.post(url, {'action': 'collect_logs', 'parameters': '{"max_lines": 42}'})
+        self.assertEqual(response.status_code, 201)
+        from .models import AgentJob, AuditEvent
+        job = AgentJob.objects.get()
+        self.assertEqual(job.payload, {'max_lines': 42})
+        event = AuditEvent.objects.get(event_type='job.created', endpoint=self.endpoint)
+        self.assertEqual(event.metadata['action_id'], 'collect_logs')
+        self.assertEqual(event.metadata['action_version'], 1)
+        self.assertEqual(event.metadata['parameters'], {'max_lines': 42})
+        rejected = self.client.post(url, {'action': 'collect_logs', 'parameters': '{"command":"whoami"}'})
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(AgentJob.objects.count(), 1)

@@ -19,7 +19,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .automation import (save_definition, scheduler_round, control_definition, cancel_occurrence,
-                         slot, parse_instant, materialize, known_v2)
+                         slot, parse_instant, materialize, known_v2, validate_scheduled_dispatch)
 from .models import (AgentMachine, AgentJob, AutomationDefinition, AutomationOccurrence,
                      AutomationSchedulerHealth, InventorySnapshot, AuditEvent)
 
@@ -73,6 +73,18 @@ class AutomationTests(AutomationFixture,TestCase):
         scheduler_round(now=definition.starts_at+timedelta(seconds=1))
         self.assertEqual(AgentJob.objects.count(),1)
         self.assertEqual(AutomationOccurrence.objects.count(),1)
+        occurrence = AutomationOccurrence.objects.get()
+        self.assertEqual(occurrence.snapshot['action_id'], 'collect_logs')
+        self.assertEqual(occurrence.snapshot['action_version'], 1)
+        with mock.patch('agents.automation.timezone.now', return_value=occurrence.scheduled_for + timedelta(seconds=1)):
+            validate_scheduled_dispatch(occurrence.job)
+            occurrence.snapshot = {**occurrence.snapshot, 'action_version': 99}
+            occurrence.save(update_fields=['snapshot'])
+            with self.assertRaisesRegex(ValueError, 'automation_action_version_unavailable'):
+                validate_scheduled_dispatch(occurrence.job)
+        created_audit = AuditEvent.objects.get(event_type='automation.created')
+        self.assertEqual(created_audit.metadata['action_id'], 'collect_logs')
+        self.assertEqual(created_audit.metadata['action_version'], 1)
         definition.refresh_from_db()
         self.assertEqual(definition.state,'finished')
         self.assertIsNotNone(AutomationSchedulerHealth.objects.get().last_success_at)

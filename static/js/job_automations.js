@@ -7,19 +7,23 @@
     const message = root.querySelector('[data-automation-message]');
     const definitions = new Map();
     const targets = new Map();
+    const actionSelect = root.querySelector('[data-native-action-select]');
+    const actionFields = root.querySelector('[data-native-action-fields]');
+    const nativeForm = window.NightOwlNativeActionForm;
+    const actions = new Map();
     let selected = new Set(), busy = false, refreshing = false, searchTimer;
     const labels = {active:'Ativa',paused:'Pausada',finished:'Agenda encerrada',cancelled:'Cancelada',enqueued:'Em fila',
         queued:'Em fila',sent:'Entregue',running:'Em execucao',completed:'Concluida',failed:'Falhou',skipped:'Ignorada',
         expired:'Expirada',blocked:'Bloqueada',interrupted:'Interrompida',timed_out:'Tempo esgotado',
         once:'Unica',daily:'Diaria',weekly:'Semanal',monthly:'Mensal',interval:'Intervalo'};
-    const jobTypes = {force_inventory:'Inventario completo',collect_disks:'Coleta de discos',collect_security:'Coleta de seguranca',
-        collect_software:'Inventario de software',collect_logs:'Coleta de logs',ping:'Ping do endpoint',windows_update_scan:'Consulta Windows Update'};
     const errors = {forbidden:'Sem permissao para esta operacao.',revision_conflict:'A automacao mudou. Atualize antes de editar.',
         scheduler_disabled:'Scheduler desabilitado.',invalid_schedule_range:'Revise o inicio e o termino.',
         jobs_v2_capability_unconfirmed:'Agente sem capacidade v2 comprovada.',endpoint_identity_changed:'Identidade do endpoint mudou.',
         overlap_blocked:'Outro job pendente ou em execucao.',endpoint_offline:'Endpoint offline na janela prevista.',
         window_elapsed:'Janela de validade encerrada.',operator_cancelled:'Cancelada pelo operador.',definition_cancelled:'Automacao cancelada.',
-        already_dispatched_or_final:'Execucao entregue ou finalizada; cancelamento nao aplicado.'};
+        already_dispatched_or_final:'Execucao entregue ou finalizada; cancelamento nao aplicado.',
+        invalid_log_limit:'Informe um limite entre 1 e 500.',invalid_ping_count:'Informe uma quantidade entre 1 e 10.',
+        invalid_action_parameters:'Os parâmetros não correspondem ao schema desta ação.'};
     function el(tag,text) { const node=document.createElement(tag); if(text!=null)node.textContent=String(text); return node; }
     function date(value,zone) { return value ? new Date(value).toLocaleString('pt-BR',{timeZone:zone||'UTC',timeZoneName:'short'}) : '--'; }
     function say(value) { message.textContent=errors[value] || value || ''; }
@@ -54,7 +58,14 @@
         root.querySelectorAll('[data-recurrence]').forEach(node=>node.hidden=node.dataset.recurrence!==kind);
         root.querySelectorAll('[data-schedule-time]').forEach(node=>node.hidden=kind==='immediate');
         field('starts_at').required=kind!=='immediate';
-        root.querySelectorAll('[data-parameter]').forEach(node=>node.hidden=node.dataset.parameter!==field('job_type').value);
+    }
+    function selectAction(actionId, initialValues) {
+        const action=actions.get(actionId);
+        field('job_type').value=actionId || '';
+        if(action && nativeForm) nativeForm.render(actionFields,action.parameter_schema,initialValues || {});
+        else actionFields.replaceChildren();
+        const description=action && action.description;
+        root.querySelector('[data-native-action-description]').textContent=description || '';
     }
     async function refresh() {
         if(refreshing)return;refreshing=true;
@@ -69,10 +80,11 @@
             data.definitions.forEach(item=>{
                 const option=el('option',item.name);option.value=item.id;history.append(option);
                 const row=el('tr');
-                const purpose=el('td');purpose.append(el('strong',item.name+' / r'+item.revision),el('small','Finalidade: '+(jobTypes[item.job_type]||item.job_type)));
+                const action=actions.get(item.job_type);
+                const purpose=el('td');purpose.append(el('strong',item.name+' / r'+item.revision),el('small','Finalidade: '+(action?action.name:item.job_type)+' v'+(action?action.version:'?')));
                 const state=el('td');state.append(el('span',(labels[item.state]||item.state)+(item.last_error?' / '+(errors[item.last_error]||item.last_error):'')));
                 if(item.last_error)state.append(el('small','Tentativas: '+item.retry_count));
-                const scope=el('td');scope.append(el('strong',jobTypes[item.job_type]||item.job_type));
+                const scope=el('td');scope.append(el('strong',action?action.name:item.job_type));
                 const endpointNames=(item.targets||[]).map(target=>target.hostname||target.id);
                 scope.append(el('small',endpointNames.length ? endpointNames.join(', ') : 'Sem endpoints atribuídos'));
                 const schedule=el('td');schedule.append(el('span',(labels[item.schedule.kind]||item.schedule.kind)+' / '+item.timezone));
@@ -114,13 +126,13 @@
     }
     function edit(item) {
         field('id').value=item.id;field('revision').value=item.revision;
-        ['name','job_type','offline_policy'].forEach(key=>field(key).value=item[key]);
+        ['name','offline_policy'].forEach(key=>field(key).value=item[key]);
+        selectAction(item.job_type,item.payload);
         field('timezone').value=item.timezone;field('kind').value=item.schedule.kind;field('validity').value=item.validity_seconds/60;
         const wall=value=>value ? new Intl.DateTimeFormat('sv-SE',{timeZone:item.timezone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(value)).replace(' ','T') : '';
         field('starts_at').value=wall(item.starts_at);field('ends_at').value=wall(item.ends_at);
         field('minutes').value=item.schedule.minutes||60;field('monthday').value=item.schedule.monthday||1;
         form.querySelectorAll('[name="weekday"]').forEach(node=>node.checked=(item.schedule.weekdays||[]).includes(Number(node.value)));
-        field('max_lines').value=item.payload.max_lines||120;field('count').value=item.payload.count||2;
         item.targets.forEach(target=>targets.set(target.id,target));selected=new Set(item.endpoint_ids);
         root.querySelector('[data-automation-submit]').textContent='Salvar revisao';targetOptions();controls();form.scrollIntoView({block:'start'});
     }
@@ -131,7 +143,11 @@
         if(kind==='weekly')schedule.weekdays=Array.from(form.querySelectorAll('[name="weekday"]:checked'),node=>Number(node.value));
         if(kind==='monthly')schedule.monthday=Number(field('monthday').value);
         if(kind==='interval')schedule.minutes=Number(field('minutes').value);
-        const payload=field('job_type').value==='collect_logs'?{max_lines:Number(field('max_lines').value)}:field('job_type').value==='ping'?{count:Number(field('count').value)}:{};
+        const action=actions.get(field('job_type').value);
+        if(!action){say('Selecione uma ação disponível.');return;}
+        let payload;
+        try{payload=nativeForm.read(actionFields,action.parameter_schema);}
+        catch(error){say(error.message);return;}
         const data={name:field('name').value,job_type:field('job_type').value,payload,endpoint_ids:Array.from(selected),schedule,
             timezone:field('timezone').value,starts_at:kind==='immediate'?new Date().toISOString():field('starts_at').value,
             ends_at:kind==='immediate'?null:field('ends_at').value||null,validity_seconds:Number(field('validity').value)*60,offline_policy:field('offline_policy').value};
@@ -139,9 +155,9 @@
         if(kind==='immediate'&&!confirm('Executar agora em '+selected.size+' endpoint(s)?'))return;
         perform(async()=>{await request(root.dataset.url+(field('id').value?field('id').value+'/':''),data);reset();});
     });
-    function reset(){form.reset();field('id').value='';field('revision').value='';selected.clear();root.querySelector('[data-automation-submit]').textContent='Criar execucao';targetOptions();controls();}
+    function reset(){form.reset();field('id').value='';field('revision').value='';selected.clear();root.querySelector('[data-automation-submit]').textContent='Criar execucao';if(actions.size)selectAction(actions.keys().next().value);targetOptions();controls();}
     field('targets').addEventListener('change',()=>{selected=new Set(Array.from(field('targets').selectedOptions,node=>node.value));targetOptions();});
-    field('kind').addEventListener('change',controls);field('job_type').addEventListener('change',controls);
+    field('kind').addEventListener('change',controls);actionSelect.addEventListener('change',()=>selectAction(actionSelect.value));
     root.querySelector('[data-automation-reset]').addEventListener('click',reset);
     root.querySelector('[data-automation-refresh]').addEventListener('click',refresh);
     root.querySelector('[data-automation-history]').addEventListener('change',refresh);
@@ -150,6 +166,13 @@
     },300);});
     const timer=setInterval(()=>{if(!document.hidden&&!root.hidden)refresh();},10000);
     window.addEventListener('pagehide',()=>clearInterval(timer));
-    request(root.dataset.targetsUrl).then(data=>{data.endpoints.forEach(t=>targets.set(t.id,t));targetOptions();}).catch(error=>say(error.message));
-    controls();refresh();
+    Promise.all([request(root.dataset.targetsUrl),request(root.dataset.catalogUrl)]).then(([targetData,catalogData])=>{
+        targetData.endpoints.forEach(t=>targets.set(t.id,t));
+        catalogData.actions.forEach(action=>{actions.set(action.id,action);const option=el('option',action.name);option.value=action.id;actionSelect.append(option);});
+        targetOptions();
+        if(actions.size){selectAction(actions.keys().next().value);}
+        if(!actions.size){say('Nenhuma ação disponível para esta conta.');}
+        refresh();
+    }).catch(error=>say(error.message));
+    controls();
 }());
