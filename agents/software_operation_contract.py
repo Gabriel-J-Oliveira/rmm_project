@@ -68,7 +68,8 @@ def _artifact_matches(package, *, handle=None):
 
 
 @transaction.atomic
-def prepare_software_operation_snapshot(operator, endpoint_id, package_id, operation, request_id):
+def prepare_software_operation_snapshot(operator, endpoint_id, package_id, operation, request_id,
+                                        *, _artifact_verified=False):
     """Validate a snapshot; a caller's outer transaction retains these row locks."""
     if not (operator and operator.is_authenticated and operator.is_active
             and is_nightowl_technical_user(operator)
@@ -114,7 +115,7 @@ def prepare_software_operation_snapshot(operator, endpoint_id, package_id, opera
         publisher_policy = operation_policy_snapshot(endpoint, package.package_type, operation)
     except ValueError as exc:
         raise SoftwareOperationBlocked(getattr(exc, 'code', str(exc))) from None
-    if not _artifact_matches(package):
+    if not _artifact_verified and not _artifact_matches(package):
         raise SoftwareOperationBlocked('artifact_integrity_failed')
     if AgentJob.objects.filter(endpoint=endpoint, status__in=ACTIVE_STATES).exists():
         raise SoftwareOperationBlocked('endpoint_job_conflict')
@@ -340,6 +341,23 @@ def validate_software_operation_dispatch(job, *, endpoint=None):
         raise SoftwareOperationBlocked('software_package_authorization_changed')
     if not getattr(settings, 'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', False):
         raise SoftwareOperationBlocked('software_dispatch_not_enabled')
+    # Campaign jobs are only dispatchable while their confirmed campaign is
+    # actively running. This closes the gap where a queued job could be pulled
+    # after an operator paused or cancelled the campaign.
+    from .models import SoftwareDeploymentAttempt
+    campaign_attempt = SoftwareDeploymentAttempt.objects.select_related('target__campaign').filter(job=job).first()
+    if campaign_attempt:
+        target_ref = campaign_attempt.target
+        campaign = target_ref.campaign
+        if (not getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False)
+                or not getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED', False)
+                or campaign.state != 'running'
+                or campaign.scheduled_at > timezone.now()
+                or target_ref.state != 'queued'
+                or target_ref.current_job_id != job.pk
+                or target_ref.endpoint_uuid_snapshot != target.pk
+                or target_ref.machine_id_snapshot != target.machine_id):
+            raise SoftwareOperationBlocked('software_campaign_dispatch_not_authorized')
     if not _artifact_matches(package):
         raise SoftwareOperationBlocked('artifact_integrity_failed')
     if AgentJob.objects.filter(endpoint=target, status__in=ACTIVE_STATES).exclude(pk=job.pk).exists():

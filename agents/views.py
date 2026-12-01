@@ -1615,6 +1615,14 @@ class AgentJobsPullView(APIView):
                 if not protocol_v2:
                     # Do not expose the versioned envelope to a legacy pull client.
                     continue
+                from .models import SoftwareDeploymentAttempt
+                is_campaign_job = SoftwareDeploymentAttempt.objects.filter(job=job).exists()
+                if is_campaign_job and not (
+                        getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False)
+                        and getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED', False)):
+                    # Keep authorized-but-not-enabled campaign jobs queued. The
+                    # campaign operator can still pause/cancel them safely.
+                    continue
                 if not getattr(settings, 'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', False):
                     # B1 may persist an authorized, expiring operation while dispatch
                     # remains disabled. Keep it queued; do not leak or cancel it.

@@ -3,7 +3,7 @@
 
 {% block title %}Central de Softwares | Night Owl{% endblock %}
 {% block body_class %}page-software{% endblock %}
-{% block styles %}<link rel="stylesheet" href="{% static 'css/software_center.css' %}?v=rc49-03c-a-1">{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{% static 'css/software_center.css' %}?v=rc49-03c-d-1">{% endblock %}
 
 {% block breadcrumbs %}
 <nav class="breadcrumbs" aria-label="Breadcrumb"><span>Night Owl</span><i data-lucide="chevron-right"></i><strong>Central de Softwares</strong></nav>
@@ -23,7 +23,19 @@
       data-can-configure-profile="{{ can_configure_software_profiles|yesno:'true,false' }}"
       data-can-approve-profile="{{ can_approve_software_profiles|yesno:'true,false' }}"
       data-can-execute-operations="{{ can_execute_software_operations|yesno:'true,false' }}"
-      data-can-download="{{ can_download_packages|yesno:'true,false' }}">
+      data-can-download="{{ can_download_packages|yesno:'true,false' }}"
+      data-software-campaign-endpoints-url="{% url 'software-campaign-endpoints' %}"
+      data-software-campaign-preview-url="{% url 'software-campaign-preview' %}"
+      data-software-campaign-create-url="{% url 'software-campaign-create' %}"
+      data-software-campaign-list-url="{% url 'software-campaign-list' %}"
+      data-software-campaign-detail-base="{% url 'software-campaign-detail' campaign_id='00000000-0000-0000-0000-000000000000' %}"
+      data-software-campaign-action-base="{% url 'software-campaign-action' campaign_id='00000000-0000-0000-0000-000000000000' action='pause' %}"
+      data-software-campaigns-enabled="{{ software_campaigns_enabled|yesno:'true,false' }}"
+      data-software-campaign-dispatch-enabled="{{ software_campaign_dispatch_enabled|yesno:'true,false' }}"
+      data-software-campaign-dry-run="{{ software_campaign_dry_run|yesno:'true,false' }}"
+      data-software-campaign-default-concurrency="{{ software_campaign_default_concurrency }}"
+      data-software-campaign-global-concurrency="{{ software_campaign_global_concurrency }}"
+      data-software-campaign-timezone="{{ software_campaign_default_timezone }}">
     <form hidden aria-hidden="true">{% csrf_token %}</form>
     <header class="page-header software-header">
         <div class="alerts-command-title">
@@ -45,6 +57,7 @@
         <button class="is-active" type="button" role="tab" aria-label="Softwares coletados" aria-selected="true" data-software-tab="inventory"><i data-lucide="boxes"></i>Softwares coletados</button>
         <button type="button" role="tab" aria-label="Uploads" aria-selected="false" data-software-tab="uploads"><i data-lucide="package-open"></i>Uploads</button>
         <button type="button" role="tab" aria-label="Publishers confiáveis" aria-selected="false" data-software-tab="publishers"><i data-lucide="badge-check"></i>Publishers confiáveis</button>
+        <button type="button" role="tab" aria-label="Distribuição" aria-selected="false" data-software-tab="campaigns"><i data-lucide="send"></i>Distribuição</button>
     </nav>
 
     <section class="software-tab-panel is-active" role="tabpanel" data-software-panel="inventory">
@@ -55,6 +68,31 @@
         </div>
         <div class="software-data-state" data-software-inventory-state role="status">Carregando inventário real…</div>
         <div class="software-inventory-list" data-software-inventory></div>
+    </section>
+
+    <section class="software-tab-panel" role="tabpanel" data-software-panel="campaigns" hidden>
+        <div class="software-publishers-heading"><div><h2>Campanhas de software</h2><p>Alvos congelados, despacho limitado e histórico por tentativa.</p></div>
+            <button type="button" class="refresh-button" data-campaign-refresh><i data-lucide="refresh-cw"></i>Atualizar campanhas</button></div>
+        <div class="software-campaign-safety" data-campaign-safety role="status"></div>
+        <form class="panel software-campaign-form" data-campaign-form>
+            {% csrf_token %}
+            <h3>Nova campanha</h3>
+            <label>Pacote aprovado<select name="package_id" data-campaign-packages required><option value="">Carregando pacotes…</option></select></label>
+            <label>Operação<select name="operation" required><option value="install">Instalar</option><option value="update">Atualizar</option><option value="uninstall">Desinstalar</option></select></label>
+            <label class="campaign-endpoint-search">Pesquisar endpoints<input type="search" data-campaign-endpoint-search placeholder="Hostname ou Machine ID"></label>
+            <div class="software-campaign-endpoints" data-campaign-endpoints role="group" aria-label="Endpoints selecionados"></div>
+            <label>Agendamento<select name="schedule_mode"><option value="immediate">Iniciar assim que habilitado</option><option value="scheduled">Agendar</option></select></label>
+            <label data-campaign-schedule-wrap hidden>Data e hora local<input type="datetime-local" name="scheduled_at"></label>
+            <label>Fuso horário<input name="timezone" value="{{ software_campaign_default_timezone }}" required></label>
+            <label>Concorrência por campanha<input name="concurrency_limit" type="number" min="1" max="{{ software_campaign_global_concurrency }}" value="{{ software_campaign_default_concurrency }}" required><small>O padrão é 5; use 1 para piloto. O limite global atual é {{ software_campaign_global_concurrency }}.</small></label>
+            <label>Motivo auditável<input name="reason" maxlength="500" required></label>
+            <div class="software-campaign-form-actions"><button type="button" class="refresh-button" data-campaign-preview>Pré-validar seleção</button><label class="software-campaign-confirm"><input type="checkbox" name="confirmation" required> Confirmo explicitamente esta campanha e seus alvos congelados.</label><button type="submit" class="refresh-button" data-campaign-submit disabled>Confirmar campanha</button></div>
+            <div data-campaign-preview-result class="software-campaign-preview" role="status"></div>
+            <p data-campaign-form-message class="software-form-message" role="status"></p>
+        </form>
+        <div data-campaign-list-state class="software-data-state" role="status">Campanhas não carregadas.</div>
+        <div data-campaign-list class="software-campaign-list"></div>
+        <div data-campaign-detail class="software-campaign-detail"></div>
     </section>
 
     <section class="software-tab-panel" role="tabpanel" data-software-panel="uploads" hidden>
@@ -91,4 +129,4 @@
 </main>
 {% endblock %}
 
-{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-03c-p-3"></script>{% endblock %}
+{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-03c-p-3"></script><script src="{% static 'js/software_campaigns.js' %}?v=rc49-03c-d-2"></script>{% endblock %}

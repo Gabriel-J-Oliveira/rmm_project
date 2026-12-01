@@ -106,17 +106,29 @@ class SoftwareCenterDataTests(TestCase):
         self.assertEqual(self.client.get(reverse('software-inventory-data'), {'publisher': 'Acme Ltd'}).json()['items'][0]['name'], 'Night Owl Support')
         self.assertEqual(self.client.get(reverse('software-inventory-data'), {'q': 'no-such-software'}).json()['items'], [])
 
-    def test_central_page_has_only_inventory_and_upload_sections_without_mock_dependency(self):
+    def test_central_page_exposes_campaign_tab_without_enabling_dispatch(self):
         response = self.client.get(reverse('software-inventory'))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'Softwares coletados')
         self.assertContains(response, 'Uploads')
+        self.assertContains(response, 'Distribuição')
+        self.assertContains(response, 'data-software-campaigns-enabled="false"')
+        self.assertContains(response, 'data-software-campaign-dispatch-enabled="false"')
+        self.assertContains(response, 'data-software-campaign-dry-run="true"')
         self.assertContains(response, 'Adicionar arquivo de instalação')
         self.assertContains(response, 'data-can-upload="true"')
         self.assertNotContains(response, 'data-software-add-upload disabled')
         self.assertNotContains(response, 'MockNightowlApi')
         self.assertNotContains(response, 'Nova implantação')
         self.assertNotContains(response, 'Criar pacote mockado')
+
+    def test_campaign_api_remains_fail_closed_by_default(self):
+        response = self.client.post(reverse('software-campaign-preview'), data='{}', content_type='application/json')
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()['error'], 'software_campaigns_disabled')
+        self.assertEqual(self.client.get(reverse('software-campaign-endpoints')).status_code, 200)
+        self.assertEqual(self.client.get(reverse('software-campaign-list') + '?page=invalid').status_code, 400)
+        self.assertEqual(self.client.get(reverse('software-campaign-list')).json()['page'], 1)
 
     def test_package_metadata_api_is_read_only_and_preserves_approval_audit_fields(self):
         record = SoftwarePackageRecord.objects.create(

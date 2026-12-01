@@ -30,6 +30,7 @@ from dashboard import capacity_views
 from dashboard import software_center_views
 from dashboard import software_package_views
 from dashboard import software_publisher_views
+from dashboard import software_campaign_views
 from agents import software_operation_views
 from dashboard import fleet_views
 from config import views as config_views
@@ -144,6 +145,12 @@ urlpatterns = [
     path('software/publishers/<uuid:pk>/grants/', software_publisher_views.software_publisher_grant_create, name='software-publisher-grant-create'),
     path('software/publisher-grants/<uuid:pk>/approve/', software_publisher_views.software_publisher_grant_approve, name='software-publisher-grant-approve'),
     path('software/publisher-grants/<uuid:pk>/revoke/', software_publisher_views.software_publisher_grant_revoke, name='software-publisher-grant-revoke'),
+    path('software/campaigns/endpoints/', software_campaign_views.software_campaign_endpoints, name='software-campaign-endpoints'),
+    path('software/campaigns/preview/', software_campaign_views.software_campaign_preview, name='software-campaign-preview'),
+    path('software/campaigns/', software_campaign_views.software_campaign_list, name='software-campaign-list'),
+    path('software/campaigns/create/', software_campaign_views.software_campaign_create, name='software-campaign-create'),
+    path('software/campaigns/<uuid:campaign_id>/', software_campaign_views.software_campaign_detail, name='software-campaign-detail'),
+    path('software/campaigns/<uuid:campaign_id>/<slug:action>/', software_campaign_views.software_campaign_action, name='software-campaign-action'),
     path('software/publishers/sync/<uuid:endpoint_id>/', software_publisher_views.software_publisher_sync_endpoint, name='software-publisher-sync-endpoint'),
     path('software/publishers/reconcile/', software_publisher_views.software_publisher_reconcile, name='software-publisher-reconcile'),
     path('policies/alerts/', alert_policy_views.alert_policies, name='alert-policies'),

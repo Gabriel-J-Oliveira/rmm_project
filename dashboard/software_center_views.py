@@ -39,6 +39,13 @@ def software_center(request):
         'can_configure_software_profiles': request.user.is_superuser or request.user.has_perm('agents.configure_softwarepackageprofile'),
         'can_approve_software_profiles': request.user.is_superuser or request.user.has_perm('agents.approve_softwarepackageprofile'),
         'can_execute_software_operations': request.user.is_superuser or request.user.has_perm('agents.execute_softwarepackageoperation'),
+        'software_campaigns_enabled': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False)),
+        'software_campaign_dispatch_enabled': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED', False)
+            and getattr(settings, 'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', False)),
+        'software_campaign_dry_run': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN', True)),
+        'software_campaign_default_concurrency': int(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_DEFAULT_CONCURRENCY', 5)),
+        'software_campaign_global_concurrency': int(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY', 25)),
+        'software_campaign_default_timezone': str(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_TIMEZONE', 'America/Sao_Paulo')),
         'can_manage_publishers': request.user.is_superuser or request.user.has_perm('agents.add_softwarepublisherrecord'),
     })
 
