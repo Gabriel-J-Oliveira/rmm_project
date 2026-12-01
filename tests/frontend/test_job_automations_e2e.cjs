@@ -14,6 +14,12 @@ let phase='initialization';
         const context=await browser.newContext({viewport:{width:1920,height:1080}});
         await context.addCookies([{name:'sessionid',value:process.env.NIGHTOWL_E2E_SESSION,url:server}]);
         const page=await context.newPage();
+        const apiFailures=[];
+        page.on('response',response=>{
+            if(response.url().includes('/jobs/automations/') && response.request().method()==='POST' && !response.ok()){
+                apiFailures.push({status:response.status(),url:new URL(response.url()).pathname});
+            }
+        });
         page.on('dialog',dialog=>dialog.accept());
         const root=path.resolve(__dirname,'../..');
         await page.route('**/*',async route=>{
@@ -66,7 +72,11 @@ let phase='initialization';
         phase='create_future';
         await form.locator('button[type="submit"]').click();
         const row=panel.locator('[data-automation-definitions] tr').filter({hasText:name});
-        await row.waitFor();
+        try{await row.waitFor({timeout:10000});}
+        catch(error){
+            const message=await panel.locator('[data-automation-message]').textContent();
+            throw new Error(`Future policy was not rendered; UI message=${JSON.stringify(message)}; API failures=${JSON.stringify(apiFailures)}; ${error.message}`);
+        }
         assert((await row.innerText()).includes('Sem execução registrada'),'New future policy must not display a fabricated execution result');
         assert.equal(await panel.locator('img').count(),0,'Untrusted names must remain text');
         await row.getByRole('button',{name:'Pausar',exact:true}).click();
