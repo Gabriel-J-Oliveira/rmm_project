@@ -160,3 +160,31 @@ body.page-software .software-grant-form fieldset legend{color:var(--text-muted);
 body.page-software .software-grant-form fieldset label{align-items:center;display:flex;gap:5px}
 body.page-software .software-publisher-sync h3:not(:first-child){font-size:15px;margin-top:5px}
 @media(max-width:760px){body.page-software .software-publisher-create-panel form{grid-template-columns:1fr}body.page-software .software-publisher-create-panel form > label,body.page-software .software-publisher-create-panel form > .software-form-actions,body.page-software .software-publisher-create-panel form > [data-publisher-create-message]{grid-column:auto}}
+body.page-software .software-campaign-safety,body.page-software .software-campaign-preview{background:var(--surface-muted,#f7f9fc);border:1px solid var(--border);border-radius:9px;color:var(--text-secondary);display:grid;gap:6px;margin:12px 0;padding:12px 14px}
+body.page-software .software-campaign-preview-targets{display:grid;gap:6px;margin:4px 0;padding-left:22px}
+body.page-software .software-campaign-preview-targets li{overflow-wrap:anywhere}
+body.page-software .software-campaign-preview-targets small{display:block}
+body.page-software .software-campaign-safety[data-state="warning"]{border-color:var(--warning,#d89114);color:var(--text-primary)}
+body.page-software .software-campaign-form{background:var(--card);border:1px solid var(--border);border-radius:12px;display:grid;gap:13px;grid-template-columns:repeat(2,minmax(0,1fr));margin:14px 0;padding:18px}
+body.page-software .software-campaign-form h3,body.page-software .software-campaign-form .campaign-endpoint-search,body.page-software .software-campaign-form .software-campaign-endpoints,body.page-software .software-campaign-form .software-campaign-form-actions,body.page-software .software-campaign-form .software-campaign-preview,body.page-software .software-campaign-form [data-campaign-form-message]{grid-column:1/-1}
+body.page-software .software-campaign-form label{color:var(--text-secondary);display:grid;font-size:12px;gap:6px}
+body.page-software .software-campaign-form input:not([type=checkbox]),body.page-software .software-campaign-form select{background:var(--card);border:1px solid var(--border);border-radius:8px;color:var(--text-primary);min-height:39px;padding:8px 10px;width:100%}
+body.page-software .software-campaign-form small,body.page-software .software-campaign-endpoint small{color:var(--text-muted);font-size:11px;overflow-wrap:anywhere}
+body.page-software .software-campaign-endpoints{border:1px solid var(--border);border-radius:9px;display:grid;gap:7px;grid-template-columns:repeat(2,minmax(0,1fr));max-height:250px;overflow:auto;padding:9px}
+body.page-software .software-campaign-endpoint{align-items:flex-start;background:var(--surface-muted,#f7f9fc);border:1px solid var(--border);border-radius:7px;display:flex!important;gap:8px;padding:8px}
+body.page-software .software-campaign-endpoint span{display:grid;min-width:0;overflow-wrap:anywhere}
+body.page-software .software-campaign-form-actions{align-items:center;display:flex;flex-wrap:wrap;gap:10px}
+body.page-software .software-campaign-confirm{align-items:center;display:flex!important;gap:7px}
+body.page-software .software-campaign-list{display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr));margin:14px 0}
+body.page-software .software-campaign-card,body.page-software .software-campaign-detail-card{background:var(--card);border:1px solid var(--border);border-radius:10px;display:grid;gap:9px;min-width:0;padding:14px}
+body.page-software .software-campaign-card h3,body.page-software .software-campaign-detail-card h3{color:var(--text-primary);font-size:15px;margin:0;overflow-wrap:anywhere}
+body.page-software .software-campaign-card p,body.page-software .software-campaign-card small,body.page-software .software-campaign-detail-card p,body.page-software .software-campaign-detail-card small{color:var(--text-secondary);font-size:12px;margin:0;overflow-wrap:anywhere}
+body.page-software .software-campaign-state{border:1px solid var(--border);border-radius:999px;color:var(--text-secondary);font-size:11px;padding:4px 8px}
+body.page-software .software-campaign-detail-card header{align-items:flex-start;display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between}
+body.page-software .software-campaign-table-wrap{max-width:100%;overflow:auto}
+body.page-software .software-campaign-table-wrap table{border-collapse:collapse;min-width:850px;width:100%}
+body.page-software .software-campaign-table-wrap th,body.page-software .software-campaign-table-wrap td{border-bottom:1px solid var(--border);color:var(--text-secondary);font-size:12px;padding:9px;text-align:left;vertical-align:top}
+body.page-software .software-campaign-table-wrap th{color:var(--text-primary)}
+body.page-software .software-campaign-table-wrap td small{display:block;margin-top:3px}
+body.page-software .software-campaign-table-wrap details ol{padding-left:20px}
+@media(max-width:760px){body.page-software .software-campaign-form{grid-template-columns:1fr;padding:13px}body.page-software .software-campaign-form h3,body.page-software .software-campaign-form .campaign-endpoint-search,body.page-software .software-campaign-form .software-campaign-endpoints,body.page-software .software-campaign-form .software-campaign-form-actions,body.page-software .software-campaign-form .software-campaign-preview,body.page-software .software-campaign-form [data-campaign-form-message]{grid-column:auto}body.page-software .software-campaign-endpoints,body.page-software .software-campaign-list{grid-template-columns:1fr}body.page-software .software-campaign-detail-card header{display:grid}}

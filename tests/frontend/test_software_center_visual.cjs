@@ -27,7 +27,7 @@ const {chromium} = require('playwright');
         });
         await page.goto(server + '/software/');
         assert.equal(await page.getByRole('heading', {name: 'Central de Softwares'}).count(), 1);
-        assert.equal(await page.getByRole('tab').count(), 3);
+        assert.equal(await page.getByRole('tab').count(), 4);
         await page.getByText('Visual App', {exact: true}).waitFor();
         assert.equal(await page.locator('[data-software-inventory] .software-collected-card').count(), 2);
         assert.equal(await page.getByText('Visual Vendor', {exact: true}).count(), 1);
@@ -183,13 +183,33 @@ const {chromium} = require('playwright');
         await drawer.getByText('Não verificada', {exact: true}).waitFor();
         await drawer.getByText('Instalador aprovado', {exact: true}).waitFor();
         await page.screenshot({path: path.join(out, 'software-uploads-desktop.png'), fullPage: true});
+        await drawer.locator('[data-software-drawer-close]').click();
+        const campaignsTab = page.getByRole('tab', {name: 'Distribuição'});
+        await campaignsTab.click();
+        await page.getByRole('heading', {name: 'Campanhas de software'}).waitFor();
+        await page.getByText(/Campanhas desabilitadas por configuração/).waitFor();
+        assert.equal(await page.locator('[data-campaign-preview]').isDisabled(), true,
+            'Campaign creation remains disabled when the server flag is off');
+        await page.screenshot({path: path.join(out, 'software-campaigns-desktop.png'), fullPage: true});
         await page.keyboard.press('Escape');
 
         await page.setViewportSize({width: 390, height: 844});
+        assert.equal(await campaignsTab.getAttribute('aria-selected'), 'true',
+            'The selected campaigns panel remains active when switching to the mobile viewport');
+        await page.getByRole('heading', {name: 'Campanhas de software'}).waitFor();
+        const endpointColumns = await page.locator('[data-campaign-endpoints]').evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
+        assert.equal(endpointColumns, 1, 'Campaign endpoint selection must collapse to one mobile column');
+        const campaignBounds = await page.locator('[data-software-root]').evaluate(node => ({width: node.clientWidth, scroll: node.scrollWidth}));
+        await page.screenshot({path: path.join(out, 'software-campaigns-mobile.png'), fullPage: true});
+        assert.ok(campaignBounds.scroll <= campaignBounds.width + 1,
+            'Campaign UI must not overflow horizontally on mobile: ' + JSON.stringify(campaignBounds));
         const mobileGridColumns = await uploadGrid.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
         assert.equal(mobileGridColumns, 1, 'Uploads must use one column on mobile');
         const mobileBounds = await page.locator('[data-software-root]').evaluate(node => ({width: node.clientWidth, scroll: node.scrollWidth}));
         await page.screenshot({path: path.join(out, 'software-uploads-mobile.png'), fullPage: true});
+        const uploadsTab = page.getByRole('tab', {name: 'Uploads'});
+        await uploadsTab.scrollIntoViewIfNeeded();
+        await uploadsTab.click();
         await uploadGrid.getByRole('link', {name: 'E2E Package MSI'}).click();
         await drawer.locator('[data-profile-state="draft"]').waitFor();
         await page.screenshot({path: path.join(out, 'software-profile-mobile.png'), fullPage: true});

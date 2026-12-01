@@ -515,6 +515,7 @@ class SoftwarePackageApiTests(TransactionTestCase):
 
     def test_versioned_software_operation_materializes_one_immutable_job_and_replays_idempotently(self):
         from uuid import uuid4
+        from django.db.models import Count
         package = self._approved_profile_package()
         endpoint = self._endpoint_with_software_capability()
         request_id = str(uuid4())
@@ -969,6 +970,837 @@ class SoftwarePackageApiTests(TransactionTestCase):
         self.assertEqual(event.metadata['before']['sha256'], old_hash)
         self.assertEqual(event.description, 'Cadastro criado por engano')
 
+    def _campaign_endpoint(self, index, *, online=True, capability='software_msi_install:1'):
+        from django.utils import timezone
+        token = f'campaign-agent-token-{index}'
+        endpoint = AgentMachine.objects.create(
+            hostname=f'SOFTWARE-CAMPAIGN-{index:04d}', machine_id=f'software-campaign-machine-{index:04d}',
+            agent_token_hash=hash_agent_token(token), status=AgentMachine.STATUS_ONLINE if online else AgentMachine.STATUS_OFFLINE,
+            last_seen_at=timezone.now() if online else None, agent_version='03c-d-test',
+        )
+        if online:
+            InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname,
+                collected_at=timezone.now(), received_at=timezone.now(),
+                raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                    'agent_version': endpoint.agent_version,
+                    'agent': {'capabilities': [capability]}})
+        return endpoint
+
+    def _approved_exe_profile_package(self):
+        package, _ = self.create_package(filename='campaign-setup.exe', content=exe_bytes(),
+                                         friendly_name='Synthetic campaign EXE')
+        self.assertEqual(self.approve_package(package).status_code, 200)
+        package.refresh_from_db()
+        profile = {
+            'schema_version': 2,
+            'install': {'method': 'exe', 'arguments': ['/quiet'], 'timeout_seconds': 90,
+                        'accepted_exit_codes': [0], 'reboot_exit_codes': []},
+            'update': None, 'uninstall': None,
+            'detection': {'method': 'registry_value', 'hive': 'HKLM', 'view': 'registry64',
+                          'key': r'SOFTWARE\Vendor\Campaign', 'value_name': 'DisplayVersion'},
+            'expected_version': '2.0.0', 'reboot_behavior': 'report_only',
+        }
+        self.assertEqual(self.configure_msi_profile(package, profile=profile).status_code, 200)
+        package.refresh_from_db()
+        self.assertEqual(self.approve_profile(package).status_code, 200)
+        return SoftwarePackageRecord.objects.get(pk=package.pk)
+
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=False,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=True,
+    )
+    def test_campaign_requires_signed_preflight_freezes_targets_and_does_not_materialize_jobs(self):
+        from uuid import uuid4
+        package = self._approved_profile_package()
+        online = self._campaign_endpoint(1)
+        offline = self._campaign_endpoint(2, online=False)
+        base = {
+            'package_id': str(package.pk), 'operation': 'install',
+            'endpoint_ids': [str(online.pk), str(offline.pk)], 'scheduled_at': 'immediate',
+            'timezone': 'America/Sao_Paulo', 'concurrency_limit': 1,
+        }
+        preview_url = reverse('software-campaign-preview')
+        created_url = reverse('software-campaign-create')
+        preview = self.client.post(preview_url, json.dumps(base), content_type='application/json')
+        self.assertEqual(preview.status_code, 200, preview.content)
+        self.assertEqual(preview.json()['summary']['queued'], 1)
+        self.assertEqual(preview.json()['summary']['waiting_online'], 1)
+        token = preview.json()['preflight_token']
+        snapshot_sha256 = preview.json()['preflight_snapshot_sha256']
+        tampered = {**base, 'endpoint_ids': [str(offline.pk)], 'request_id': str(uuid4()),
+                    'confirmation': True, 'reason': 'Teste', 'preflight_token': token,
+                    'preflight_snapshot_sha256': snapshot_sha256}
+        rejected = self.client.post(created_url, json.dumps(tampered), content_type='application/json')
+        self.assertEqual(rejected.status_code, 409)
+        self.assertEqual(rejected.json()['error'], 'campaign_preflight_mismatch')
+        self.assertEqual(AgentJob.objects.count(), 0)
+
+        payload = {**base, 'request_id': str(uuid4()), 'confirmation': True,
+                   'reason': 'Campanha sintética de teste', 'preflight_token': token,
+                   'preflight_snapshot_sha256': snapshot_sha256}
+        first = self.client.post(created_url, json.dumps(payload), content_type='application/json')
+        replay = self.client.post(created_url, json.dumps(payload), content_type='application/json')
+        self.assertEqual(first.status_code, 201, first.content)
+        self.assertEqual(replay.status_code, 200, replay.content)
+        self.assertFalse(replay.json()['created'])
+        self.assertEqual(first.json()['campaign']['id'], replay.json()['campaign']['id'])
+        campaign_id = first.json()['campaign']['id']
+        targets = list(__import__('agents.models', fromlist=['SoftwareDeploymentTarget']).SoftwareDeploymentTarget.objects
+            .filter(campaign_id=campaign_id).order_by('hostname_snapshot'))
+        self.assertEqual([target.state for target in targets], ['ready', 'waiting_online'])
+        self.assertEqual(AgentJob.objects.count(), 0)
+        self.assertEqual(targets[0].identity_snapshot['endpoint_uuid'], str(online.pk))
+        self.assertEqual(targets[0].machine_id_snapshot, online.machine_id)
+
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+        NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+    )
+    def test_campaign_full_pull_profile_download_ack_and_completion_for_msi_and_exe(self):
+        from uuid import uuid4
+        from agents.models import SoftwareDeploymentCampaign, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import process_software_deployment_campaigns
+        from agents.software_operation_contract import _exe_detection_identity
+
+        fixtures = [
+            ('msi', self._approved_profile_package(), 'software_msi_install:1', msi_bytes()),
+            ('exe', self._approved_exe_profile_package(), 'software_exe_install:1', exe_bytes()),
+        ]
+        for index, (kind, package, capability, artifact_bytes) in enumerate(fixtures, start=40):
+            with self.subTest(package_type=kind):
+                endpoint = self._campaign_endpoint(index, capability=capability)
+                body = {'package_id': str(package.pk), 'operation': 'install',
+                        'endpoint_ids': [str(endpoint.pk)], 'scheduled_at': 'immediate',
+                        'timezone': 'America/Sao_Paulo', 'concurrency_limit': 1}
+                preview = self.client.post(reverse('software-campaign-preview'), json.dumps(body),
+                                           content_type='application/json')
+                self.assertEqual(preview.status_code, 200, preview.content)
+                create = {**body, 'request_id': str(uuid4()), 'confirmation': True,
+                          'reason': f'Contract cycle {kind}',
+                          'preflight_token': preview.json()['preflight_token'],
+                          'preflight_snapshot_sha256': preview.json()['preflight_snapshot_sha256']}
+                created = self.client.post(reverse('software-campaign-create'), json.dumps(create),
+                                           content_type='application/json')
+                self.assertEqual(created.status_code, 201, created.content)
+                campaign = SoftwareDeploymentCampaign.objects.get(pk=created.json()['campaign']['id'])
+                target = campaign.targets.get()
+                self.assertEqual(process_software_deployment_campaigns(dry_run=False)['admitted'], 1)
+                target.refresh_from_db()
+                job = target.current_job
+                self.assertEqual(job.status, AgentJob.STATUS_QUEUED)
+
+                agent = Client(HTTP_AUTHORIZATION=f'Bearer campaign-agent-token-{index}')
+                profile_url = reverse('agent-software-operation-profile', kwargs={'job_id': job.pk})
+                artifact_url = reverse('agent-software-operation-artifact', kwargs={'job_id': job.pk})
+                self.assertEqual(agent.get(profile_url).status_code, 404,
+                                 'A queued operation cannot expose its profile before dispatch.')
+                pulled = agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+                self.assertEqual(pulled.status_code, 200, pulled.content)
+                self.assertEqual(len(pulled.json()['jobs']), 1)
+                job.refresh_from_db()
+                self.assertEqual(job.status, AgentJob.STATUS_SENT)
+
+                # Turning off dispatch flags stops new pulls; it must not
+                # strand an operation the agent has already received.
+                with override_settings(
+                    NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=False,
+                    NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=False,
+                    NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=False,
+                ):
+                    profile_response = agent.get(profile_url)
+                    self.assertEqual(profile_response.status_code, 200, profile_response.content)
+                    self.assertEqual(profile_response.json()['package_type'], kind)
+                    artifact_response = agent.get(artifact_url)
+                    self.assertEqual(artifact_response.status_code, 200)
+                    self.assertEqual(b''.join(artifact_response.streaming_content), artifact_bytes)
+                    artifact_response.close()
+
+                process_software_deployment_campaigns(dry_run=False)
+                target.refresh_from_db()
+                self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_SENT)
+                self.assertEqual(target.attempt_count, 1)
+                payload = job.payload
+                if kind == SoftwarePackageRecord.TYPE_MSI:
+                    detection = {'method': 'msi_product_code',
+                                 'product_code': package.execution_profile['detection']['product_code'],
+                                 'version': package.execution_profile['expected_version'], 'installed': True}
+                else:
+                    exe_detection = package.execution_profile['detection']
+                    detection = {'method': exe_detection['method'],
+                                 'identity': _exe_detection_identity(exe_detection), 'state': 'present',
+                                 'version': package.execution_profile['expected_version'], 'installed': True}
+                output = {**payload, 'phase': 'verified', 'verified': True, 'success': True,
+                          'exit_code': 0, 'reboot_pending': False, 'evidence': detection}
+                ack_payload = {'job_id': str(job.pk), 'machine_id': endpoint.machine_id, 'status': 'completed',
+                    'result': {'machine_id': endpoint.machine_id, 'output': output,
+                               'output_truncated': False, 'agent_version': endpoint.agent_version}}
+                ack = agent.post(reverse('agent-jobs-result'), ack_payload, content_type='application/json',
+                                 HTTP_IDEMPOTENCY_KEY=f'campaign-cycle-{kind}-{index}')
+                self.assertEqual(ack.status_code, 200, ack.content)
+                process_software_deployment_campaigns(dry_run=False)
+                target.refresh_from_db()
+                campaign.refresh_from_db()
+                self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_SUCCEEDED)
+                self.assertEqual(campaign.state, SoftwareDeploymentCampaign.STATE_COMPLETED)
+
+    @override_settings(NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True)
+    def test_campaign_confirmation_rejects_changed_endpoint_preflight_snapshot(self):
+        from uuid import uuid4
+        package = self._approved_profile_package()
+        endpoint = self._campaign_endpoint(41)
+        body = {'package_id': str(package.pk), 'operation': 'install',
+                'endpoint_ids': [str(endpoint.pk)], 'scheduled_at': 'immediate',
+                'timezone': 'America/Sao_Paulo', 'concurrency_limit': 1}
+        preview = self.client.post(reverse('software-campaign-preview'), json.dumps(body),
+                                   content_type='application/json')
+        self.assertEqual(preview.status_code, 200, preview.content)
+        endpoint.status = AgentMachine.STATUS_OFFLINE
+        endpoint.save(update_fields=['status'])
+        create = {**body, 'request_id': str(uuid4()), 'confirmation': True, 'reason': 'Rejeitar estado alterado',
+                  'preflight_token': preview.json()['preflight_token'],
+                  'preflight_snapshot_sha256': preview.json()['preflight_snapshot_sha256']}
+        response = self.client.post(reverse('software-campaign-create'), json.dumps(create),
+                                    content_type='application/json')
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertEqual(response.json()['error'], 'campaign_preflight_snapshot_changed')
+
+    def test_campaign_never_uses_inventory_from_a_different_machine_identity(self):
+        from agents.software_deployment_campaigns import _already_satisfied, _current_inventory_snapshot
+        package = self._approved_profile_package()
+        endpoint = self._campaign_endpoint(42)
+        snapshot = InventorySnapshot.objects.get(machine=endpoint)
+        snapshot.raw_payload = {**snapshot.raw_payload, 'machine_id': 'former-machine-id'}
+        snapshot.installed_software = [{'product_code': valid_msi_profile()['detection']['product_code'],
+                                        'version': valid_msi_profile()['expected_version']}]
+        snapshot.save(update_fields=['raw_payload', 'installed_software'])
+        self.assertIsNone(_current_inventory_snapshot(endpoint))
+        self.assertFalse(_already_satisfied(endpoint, package, 'install'))
+
+    def test_ambiguous_reconciliation_uses_frozen_profile_and_requires_post_attempt_inventory(self):
+        from datetime import timedelta
+        from uuid import uuid4
+        from agents.models import SoftwareDeploymentAttempt, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import _reconcile_inconclusive_inventory
+
+        campaign, target, _run_round, now = self._running_campaign_fixture(7210)
+        InventorySnapshot.objects.filter(machine=target.endpoint).delete()
+        dispatch_at = now - timedelta(minutes=5)
+        attempt = SoftwareDeploymentAttempt.objects.create(
+            target=target, ordinal=1, request_id=uuid4(), outcome='inconclusive',
+            dispatched_at=dispatch_at,
+        )
+        target.state = SoftwareDeploymentTarget.STATE_INCONCLUSIVE
+        target.last_result_snapshot = {'job_status': AgentJob.STATUS_TIMED_OUT}
+        target.save(update_fields=['state', 'last_result_snapshot'])
+        frozen_profile = campaign.package_snapshot['profile']
+
+        # A matching sample from before dispatch is insufficient.
+        InventorySnapshot.objects.create(machine=target.endpoint, hostname=target.hostname_snapshot,
+            collected_at=dispatch_at - timedelta(seconds=1), received_at=now - timedelta(seconds=2),
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': target.machine_id_snapshot},
+            installed_software=[{'product_code': frozen_profile['detection']['product_code'],
+                                 'version': frozen_profile['expected_version']}])
+        self.assertFalse(_reconcile_inconclusive_inventory(target, now))
+
+        # The live package profile can change after the campaign; reconciliation
+        # must still evaluate the profile frozen in package_snapshot.
+        package = campaign.package
+        SoftwarePackageRecord.objects.filter(pk=package.pk).update(
+            execution_profile={**package.execution_profile, 'expected_version': '9.9.9'})
+        InventorySnapshot.objects.create(machine=target.endpoint, hostname=target.hostname_snapshot,
+            collected_at=dispatch_at + timedelta(seconds=1), received_at=now,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': target.machine_id_snapshot},
+            installed_software=[{'product_code': frozen_profile['detection']['product_code'],
+                                 'version': frozen_profile['expected_version']}])
+        reconciled = _reconcile_inconclusive_inventory(target, now)
+        self.assertTrue(reconciled, {
+            'target_state': target.state, 'snapshot': target.last_result_snapshot,
+            'package_snapshot': campaign.package_snapshot, 'dispatch_at': attempt.dispatched_at.isoformat(),
+            'inventories': list(InventorySnapshot.objects.filter(machine=target.endpoint).values(
+                'collected_at', 'received_at', 'raw_payload', 'installed_software')),
+        })
+        target.refresh_from_db()
+        attempt.refresh_from_db()
+        self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_ALREADY_SATISFIED)
+        self.assertEqual(attempt.result_snapshot['reconciliation_evidence']['expected_version'],
+                         frozen_profile['expected_version'])
+
+    def test_generic_inventory_absence_does_not_prove_campaign_uninstall(self):
+        from datetime import timedelta
+        from uuid import uuid4
+        from agents.models import SoftwareDeploymentAttempt, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import _reconcile_inconclusive_inventory
+
+        campaign, target, _run_round, now = self._running_campaign_fixture(7211, operation='uninstall')
+        dispatch_at = now - timedelta(minutes=2)
+        attempt = SoftwareDeploymentAttempt.objects.create(
+            target=target, ordinal=1, request_id=uuid4(), outcome='inconclusive',
+            dispatched_at=dispatch_at,
+        )
+        target.state = SoftwareDeploymentTarget.STATE_INCONCLUSIVE
+        target.last_result_snapshot = {'job_status': AgentJob.STATUS_TIMED_OUT}
+        target.save(update_fields=['state', 'last_result_snapshot'])
+        InventorySnapshot.objects.create(machine=target.endpoint, hostname=target.hostname_snapshot,
+            collected_at=dispatch_at + timedelta(seconds=1), received_at=now,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': target.machine_id_snapshot},
+            installed_software=[])
+
+        self.assertFalse(_reconcile_inconclusive_inventory(target, now))
+        target.refresh_from_db()
+        attempt.refresh_from_db()
+        self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_INCONCLUSIVE)
+        self.assertEqual(target.reason_code, 'operator_intervention_required')
+        self.assertTrue(target.last_result_snapshot['intervention_required'])
+        self.assertEqual(attempt.reason_code, 'uninstall_absence_not_proven_by_generic_inventory')
+
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+        NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+    )
+    def test_retry_receipt_conflict_after_materialization_blocks_agent_pull(self):
+        from datetime import timedelta
+        from agents.models import SoftwareDeploymentAttempt, SoftwareDeploymentTarget
+
+        campaign, target, run_round, now = self._running_campaign_fixture(7212)
+        self.assertEqual(run_round(now=now, dry_run=False)['admitted'], 1)
+        target.refresh_from_db()
+        first_job = target.current_job
+        agent = Client(HTTP_AUTHORIZATION='Bearer campaign-agent-token-7212')
+        self.assertEqual(agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2').status_code, 200)
+        failure_output = {**first_job.payload, 'phase': 'download', 'verified': False, 'success': False,
+            'error_code': 'SOFTWARE_DOWNLOAD_FAILED', 'exit_code': 1, 'reboot_pending': False,
+            'evidence': {'method': 'msi_product_code', 'product_code': '', 'version': '', 'installed': False}}
+        ack = agent.post(reverse('agent-jobs-result'), {
+            'job_id': str(first_job.pk), 'machine_id': target.machine_id_snapshot, 'status': 'failed',
+            'result': {'machine_id': target.machine_id_snapshot, 'output': failure_output,
+                       'output_truncated': False, 'agent_version': '03c-d-test'},
+        }, content_type='application/json', HTTP_IDEMPOTENCY_KEY='campaign-retry-late-conflict')
+        self.assertEqual(ack.status_code, 200, ack.content)
+        run_round(now=now + timedelta(minutes=1), dry_run=False)
+        target.refresh_from_db()
+        retry_at = target.next_retry_at
+        endpoint = target.endpoint
+        endpoint.last_seen_at = retry_at
+        endpoint.status = AgentMachine.STATUS_ONLINE
+        endpoint.save(update_fields=['last_seen_at', 'status'])
+        InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname,
+            collected_at=retry_at, received_at=retry_at,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                'agent_version': endpoint.agent_version,
+                'agent': {'capabilities': ['software_msi_install:1']}})
+        scheduled = run_round(now=retry_at + timedelta(seconds=1), dry_run=False)
+        target.refresh_from_db()
+        self.assertEqual(scheduled['admitted'], 1, {**scheduled, 'target_state': target.state,
+            'reason': target.reason_code, 'retry_at': target.next_retry_at.isoformat() if target.next_retry_at else None,
+            'last_seen': target.endpoint.last_seen_at.isoformat() if target.endpoint.last_seen_at else None})
+        target.refresh_from_db()
+        retry_job = target.current_job
+        self.assertEqual(retry_job.status, AgentJob.STATUS_QUEUED)
+        receipt = AgentJobResultReceipt.objects.get(result_id='campaign-retry-late-conflict')
+        receipt.conflict_count = 1
+        receipt.save(update_fields=['conflict_count'])
+
+        pulled = agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+        self.assertEqual(pulled.status_code, 200, pulled.content)
+        self.assertFalse(any(item.get('id') == str(retry_job.pk) for item in pulled.json()['jobs']))
+        retry_job.refresh_from_db()
+        self.assertEqual(retry_job.status, AgentJob.STATUS_CANCELLED)
+        self.assertEqual(retry_job.error_code, 'SOFTWARE_CAMPAIGN_RETRY_EVIDENCE_INVALID')
+
+        run_round(now=retry_at + timedelta(minutes=2), dry_run=False)
+        target.refresh_from_db()
+        attempts = list(SoftwareDeploymentAttempt.objects.filter(target=target).order_by('ordinal'))
+        self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_INCONCLUSIVE)
+        self.assertEqual(target.reason_code, 'retry_evidence_no_longer_valid')
+        self.assertEqual([item.outcome for item in attempts], ['inconclusive', 'inconclusive'])
+        self.assertEqual(target.attempt_count, 1)
+
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=False,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=True,
+    )
+    def test_campaign_dry_run_and_dispatch_flags_are_fail_closed(self):
+        from datetime import timedelta
+        from uuid import uuid4
+        from agents.models import SoftwareDeploymentCampaign, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import process_software_deployment_campaigns
+        from django.utils import timezone
+        package = self._approved_profile_package()
+        endpoint = self._campaign_endpoint(3)
+        now = timezone.now()
+        campaign = SoftwareDeploymentCampaign.objects.create(
+            request_id=uuid4(), state='running', package=package,
+            package_snapshot={'artifact_sha256': package.sha256, 'artifact_revision': package.artifact_revision,
+                'profile_revision': package.execution_profile_revision, 'profile_sha256': package.execution_profile_sha256,
+                'profile': package.execution_profile}, operation='install', operator=self.operator,
+            operator_snapshot={'id': str(self.operator.pk)}, authorization='agents.execute_softwarepackageoperation',
+            target_selection_hash='a' * 64, preflight_summary={}, scheduled_at=now,
+            offline_deadline_at=now + timedelta(days=7), timezone_name='America/Sao_Paulo',
+            concurrency_limit=1, admission_limit=25, max_additional_retries=3,
+            retry_delays_seconds=[900, 3600, 14400],
+        )
+        target = SoftwareDeploymentTarget.objects.create(campaign=campaign, endpoint=endpoint,
+            endpoint_uuid_snapshot=endpoint.pk, machine_id_snapshot=endpoint.machine_id,
+            hostname_snapshot=endpoint.hostname, identity_snapshot={'endpoint_uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id},
+            eligibility_snapshot={}, state=SoftwareDeploymentTarget.STATE_READY)
+        result = process_software_deployment_campaigns(now=now)
+        self.assertTrue(result['dry_run'])
+        target.refresh_from_db()
+        self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_READY)
+        self.assertEqual(AgentJob.objects.count(), 0)
+        # Explicitly disabling the campaign dispatch gate must never materialize.
+        result = process_software_deployment_campaigns(now=now, dry_run=False)
+        self.assertEqual(result['reason'], 'dispatch_disabled')
+        self.assertEqual(AgentJob.objects.count(), 0)
+
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+        NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY=25,
+    )
+    def test_campaign_admission_processes_1000_synthetic_targets_across_bounded_rounds(self):
+        from datetime import timedelta
+        from django.db.models import Count
+        from agents.models import SoftwareDeploymentAttempt, SoftwareDeploymentCampaign, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import _package_snapshot, process_software_deployment_campaigns
+        from django.utils import timezone
+        from uuid import uuid4
+        package = self._approved_profile_package()
+        now = timezone.now()
+        endpoints = [self._campaign_endpoint(i + 100, online=False) for i in range(1000)]
+        for endpoint in endpoints[:3]:
+            endpoint.status = AgentMachine.STATUS_ONLINE
+            endpoint.last_seen_at = now
+            endpoint.save(update_fields=['status', 'last_seen_at'])
+            InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname,
+                collected_at=now, received_at=now,
+                raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                    'agent_version': endpoint.agent_version, 'agent': {'capabilities': ['software_msi_install:1']}})
+        campaign = SoftwareDeploymentCampaign.objects.create(
+            request_id=uuid4(), state='running', package=package,
+            package_snapshot=_package_snapshot(package), operation='install', operator=self.operator,
+            operator_snapshot={'id': str(self.operator.pk)}, authorization='agents.execute_softwarepackageoperation',
+            target_selection_hash='b' * 64, preflight_summary={'waiting_online': 1000}, scheduled_at=now,
+            offline_deadline_at=now + timedelta(days=7), timezone_name='America/Sao_Paulo',
+            concurrency_limit=1, admission_limit=25, max_additional_retries=3,
+            retry_delays_seconds=[900, 3600, 14400],
+        )
+        SoftwareDeploymentTarget.objects.bulk_create([SoftwareDeploymentTarget(
+            campaign=campaign, endpoint=endpoint, endpoint_uuid_snapshot=endpoint.pk,
+            machine_id_snapshot=endpoint.machine_id, hostname_snapshot=endpoint.hostname,
+            identity_snapshot={'endpoint_uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id,
+                               'hostname': endpoint.hostname}, eligibility_snapshot={},
+            state=SoftwareDeploymentTarget.STATE_WAITING_ONLINE) for endpoint in endpoints])
+        self.assertEqual(SoftwareDeploymentTarget.objects.filter(campaign=campaign).count(), 1000)
+        for round_number in range(3):
+            result = process_software_deployment_campaigns(now=now + timedelta(minutes=round_number), limit=25, dry_run=False)
+            self.assertEqual(result['admitted'], 1, {**result, 'state_counts': list(SoftwareDeploymentTarget.objects.filter(campaign=campaign).values('state').annotate(n=Count('pk'))), 'blocked': list(SoftwareDeploymentTarget.objects.filter(campaign=campaign, state='blocked').values_list('reason_code', flat=True)[:5])})
+            target = SoftwareDeploymentTarget.objects.filter(campaign=campaign, current_job__isnull=False).order_by('created_at').first()
+            job = target.current_job
+            job.status = AgentJob.STATUS_COMPLETED
+            job.result = {'output': {'phase': 'verified', 'verified': True, 'success': True,
+                                     'reboot_pending': False, 'evidence': {'installed': True}}}
+            job.save(update_fields=['status', 'result', 'updated_at'])
+        self.assertEqual(SoftwareDeploymentAttempt.objects.filter(target__campaign=campaign).count(), 3)
+        self.assertEqual(SoftwareDeploymentTarget.objects.filter(campaign=campaign, state='succeeded').count(), 2)
+        self.assertEqual(SoftwareDeploymentTarget.objects.filter(campaign=campaign, state='queued').count(), 1)
+
+    def _running_campaign_fixture(self, suffix, *, operation='install'):
+        from datetime import timedelta
+        from uuid import uuid4
+        from agents.models import SoftwareDeploymentCampaign, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import _package_snapshot, process_software_deployment_campaigns
+        package = self._approved_profile_package()
+        endpoint = self._campaign_endpoint(suffix)
+        now = timezone.now()
+        campaign = SoftwareDeploymentCampaign.objects.create(
+            request_id=uuid4(), state='running', package=package,
+            package_snapshot=_package_snapshot(package), operation=operation, operator=self.operator,
+            operator_snapshot={'id': str(self.operator.pk)}, authorization='agents.execute_softwarepackageoperation',
+            target_selection_hash='c' * 64, preflight_summary={}, scheduled_at=now,
+            offline_deadline_at=now + timedelta(days=7), timezone_name='America/Sao_Paulo',
+            concurrency_limit=1, admission_limit=25, max_additional_retries=3,
+            retry_delays_seconds=[900, 3600, 14400],
+        )
+        target = SoftwareDeploymentTarget.objects.create(
+            campaign=campaign, endpoint=endpoint, endpoint_uuid_snapshot=endpoint.pk,
+            machine_id_snapshot=endpoint.machine_id, hostname_snapshot=endpoint.hostname,
+            identity_snapshot={'endpoint_uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id},
+            eligibility_snapshot={}, state=SoftwareDeploymentTarget.STATE_READY,
+        )
+        return campaign, target, process_software_deployment_campaigns, now
+
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+        NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+    )
+    def test_campaign_pause_withdraws_only_queued_job_and_cancel_tracks_dispatched_job(self):
+        from datetime import timedelta
+        from agents.models import SoftwareDeploymentCampaign, SoftwareDeploymentTarget
+        from agents.software_operation_contract import SoftwareOperationBlocked, validate_software_operation_dispatch
+        from agents.software_deployment_campaigns import change_software_campaign
+
+        campaign, target, run_round, now = self._running_campaign_fixture(7101)
+        self.assertEqual(run_round(now=now, dry_run=False)['admitted'], 1)
+        target.refresh_from_db()
+        queued_job = target.current_job
+        self.assertEqual(queued_job.status, AgentJob.STATUS_QUEUED)
+        validate_software_operation_dispatch(queued_job, endpoint=target.endpoint)
+        with override_settings(NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=False):
+            with self.assertRaises(SoftwareOperationBlocked) as blocked:
+                validate_software_operation_dispatch(queued_job, endpoint=target.endpoint)
+            self.assertEqual(blocked.exception.code, 'software_campaign_dispatch_not_authorized')
+        change_software_campaign(self.operator, campaign.pk, 'pause', 'Pausa antes do despacho')
+        queued_job.refresh_from_db()
+        target.refresh_from_db()
+        campaign.refresh_from_db()
+        self.assertEqual(queued_job.status, AgentJob.STATUS_CANCELLED)
+        self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_READY)
+        self.assertEqual(campaign.state, SoftwareDeploymentCampaign.STATE_PAUSED)
+
+        campaign2, target2, run_round2, now2 = self._running_campaign_fixture(7102)
+        self.assertEqual(run_round2(now=now2, dry_run=False)['admitted'], 1)
+        target2.refresh_from_db()
+        sent_job = target2.current_job
+        sent_job.status = AgentJob.STATUS_SENT
+        sent_job.dispatched_at = now2
+        sent_job.save(update_fields=['status', 'dispatched_at', 'updated_at'])
+        change_software_campaign(self.operator, campaign2.pk, 'cancel', 'Cancelar novos despachos')
+        campaign2.refresh_from_db()
+        self.assertEqual(campaign2.state, SoftwareDeploymentCampaign.STATE_CANCEL_REQUESTED,
+                         'A campanha não pode afirmar cancelamento efetivo após o envio ao agente.')
+        self.assertEqual(sent_job.status, AgentJob.STATUS_SENT, 'Processo já enviado permanece em acompanhamento.')
+        run_round2(now=now2 + timedelta(minutes=1), dry_run=False)
+        campaign2.refresh_from_db()
+        self.assertEqual(campaign2.state, SoftwareDeploymentCampaign.STATE_CANCEL_REQUESTED)
+        sent_job.status = AgentJob.STATUS_COMPLETED
+        sent_job.result = {'output': {'phase': 'verified', 'verified': True, 'success': True,
+                                      'reboot_pending': False, 'evidence': {'installed': True}}}
+        sent_job.save(update_fields=['status', 'result', 'updated_at'])
+        run_round2(now=now2 + timedelta(minutes=2), dry_run=False)
+        campaign2.refresh_from_db()
+        target2.refresh_from_db()
+        self.assertEqual(campaign2.state, SoftwareDeploymentCampaign.STATE_CANCELLED)
+        self.assertEqual(target2.state, SoftwareDeploymentTarget.STATE_SUCCEEDED)
+
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+        NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+    )
+    def test_campaign_retries_only_definite_pre_execution_download_failure(self):
+        from datetime import timedelta
+        from agents.models import SoftwareDeploymentAttempt, SoftwareDeploymentTarget
+
+        campaign, target, run_round, now = self._running_campaign_fixture(7103)
+        self.assertEqual(run_round(now=now, dry_run=False)['admitted'], 1)
+        target.refresh_from_db()
+        job = target.current_job
+        agent = Client(HTTP_AUTHORIZATION=f'Bearer campaign-agent-token-7103')
+        self.assertEqual(agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2').status_code, 200)
+        operation_payload = job.payload
+        failure_output = {**operation_payload, 'phase': 'download', 'verified': False, 'success': False,
+            'error_code': 'SOFTWARE_DOWNLOAD_FAILED', 'exit_code': 1, 'reboot_pending': False,
+            'evidence': {'method': 'msi_product_code', 'product_code': '', 'version': '', 'installed': False}}
+        failure = {'job_id': str(job.pk), 'machine_id': target.machine_id_snapshot, 'status': 'failed',
+            'result': {'machine_id': target.machine_id_snapshot, 'output': failure_output,
+                       'output_truncated': False, 'agent_version': '03c-d-test'}}
+        ack = agent.post(reverse('agent-jobs-result'), failure, content_type='application/json',
+                         HTTP_IDEMPOTENCY_KEY='campaign-retry-proof-7103')
+        self.assertEqual(ack.status_code, 200, ack.content)
+        run_round(now=now + timedelta(minutes=1), dry_run=False)
+        target.refresh_from_db()
+        attempt = SoftwareDeploymentAttempt.objects.get(target=target, ordinal=1)
+        self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_RETRY_WAIT)
+        self.assertEqual(target.retry_count, 1)
+        self.assertEqual(attempt.outcome, 'retry_scheduled')
+        self.assertEqual((attempt.retry_after - (now + timedelta(minutes=1))).total_seconds(), 15 * 60)
+        run_round(now=now + timedelta(minutes=2), dry_run=False)
+        target.refresh_from_db()
+        self.assertEqual(target.attempt_count, 1, 'Retry must wait for its configured backoff.')
+        endpoint = target.endpoint
+        endpoint.last_seen_at = now + timedelta(minutes=16)
+        endpoint.save(update_fields=['last_seen_at'])
+        InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname,
+            collected_at=endpoint.last_seen_at, received_at=endpoint.last_seen_at,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                'agent_version': endpoint.agent_version, 'agent': {'capabilities': ['software_msi_install:1']}})
+        run_round(now=now + timedelta(minutes=16), dry_run=False)
+        target.refresh_from_db()
+        self.assertEqual(target.attempt_count, 1,
+                         'Creating the retry job does not count until the agent actually pulls it.')
+        self.assertEqual(target.retry_count, 1)
+        self.assertEqual(target.attempts.count(), 2)
+        retry_agent = Client(HTTP_AUTHORIZATION='Bearer campaign-agent-token-7103')
+        self.assertEqual(len(retry_agent.get(reverse('agent-jobs-pull'),
+            HTTP_X_NIGHTOWL_JOB_PROTOCOL='2').json()['jobs']), 1)
+        run_round(now=now + timedelta(minutes=17), dry_run=False)
+        target.refresh_from_db()
+        self.assertEqual(target.attempt_count, 2)
+
+        campaign3, target3, run_round3, now3 = self._running_campaign_fixture(7110)
+        self.assertEqual(run_round3(now=now3, dry_run=False)['admitted'], 1)
+        target3.refresh_from_db()
+        conflict_job = target3.current_job
+        agent3 = Client(HTTP_AUTHORIZATION='Bearer campaign-agent-token-7110')
+        agent3.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+        conflict_output = {**conflict_job.payload, 'phase': 'download', 'verified': False, 'success': False,
+            'error_code': 'SOFTWARE_DOWNLOAD_FAILED', 'exit_code': 1, 'reboot_pending': False,
+            'evidence': {'method': 'msi_product_code', 'product_code': '', 'version': '', 'installed': False}}
+        conflict_ack = agent3.post(reverse('agent-jobs-result'), {
+            'job_id': str(conflict_job.pk), 'machine_id': target3.machine_id_snapshot, 'status': 'failed',
+            'result': {'machine_id': target3.machine_id_snapshot, 'output': conflict_output,
+                       'output_truncated': False, 'agent_version': '03c-d-test'},
+        }, content_type='application/json', HTTP_IDEMPOTENCY_KEY='campaign-retry-proof-conflict')
+        self.assertEqual(conflict_ack.status_code, 200, conflict_ack.content)
+        receipt = AgentJobResultReceipt.objects.get(result_id='campaign-retry-proof-conflict')
+        receipt.conflict_count = 1
+        receipt.save(update_fields=['conflict_count'])
+        run_round3(now=now3 + timedelta(minutes=16), dry_run=False)
+        target3.refresh_from_db()
+        self.assertEqual(target3.state, SoftwareDeploymentTarget.STATE_INCONCLUSIVE)
+        self.assertEqual(target3.attempt_count, 1)
+        self.assertEqual(target3.retry_count, 0)
+
+        campaign4, target4, run_round4, now4 = self._running_campaign_fixture(7112)
+        self.assertEqual(run_round4(now=now4, dry_run=False)['admitted'], 1)
+        target4.refresh_from_db()
+        scheduled_job = target4.current_job
+        agent4 = Client(HTTP_AUTHORIZATION='Bearer campaign-agent-token-7112')
+        agent4.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+        scheduled_output = {**scheduled_job.payload, 'phase': 'download', 'verified': False, 'success': False,
+            'error_code': 'SOFTWARE_DOWNLOAD_FAILED', 'exit_code': 1, 'reboot_pending': False,
+            'evidence': {'method': 'msi_product_code', 'product_code': '', 'version': '', 'installed': False}}
+        scheduled_ack = agent4.post(reverse('agent-jobs-result'), {
+            'job_id': str(scheduled_job.pk), 'machine_id': target4.machine_id_snapshot, 'status': 'failed',
+            'result': {'machine_id': target4.machine_id_snapshot, 'output': scheduled_output,
+                       'output_truncated': False, 'agent_version': '03c-d-test'},
+        }, content_type='application/json', HTTP_IDEMPOTENCY_KEY='campaign-retry-proof-recheck')
+        self.assertEqual(scheduled_ack.status_code, 200, scheduled_ack.content)
+        run_round4(now=now4 + timedelta(minutes=1), dry_run=False)
+        target4.refresh_from_db()
+        self.assertEqual(target4.state, SoftwareDeploymentTarget.STATE_RETRY_WAIT)
+        recheck = AgentJobResultReceipt.objects.get(result_id='campaign-retry-proof-recheck')
+        recheck.conflict_count = 1
+        recheck.save(update_fields=['conflict_count'])
+        endpoint4 = target4.endpoint
+        endpoint4.last_seen_at = target4.next_retry_at
+        endpoint4.save(update_fields=['last_seen_at'])
+        InventorySnapshot.objects.create(machine=endpoint4, hostname=endpoint4.hostname,
+            collected_at=endpoint4.last_seen_at, received_at=endpoint4.last_seen_at,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint4.machine_id,
+                         'agent_version': endpoint4.agent_version,
+                         'agent': {'capabilities': ['software_msi_install:1']}})
+        run_round4(now=target4.next_retry_at + timedelta(seconds=1), dry_run=False)
+        target4.refresh_from_db()
+        self.assertEqual(target4.state, SoftwareDeploymentTarget.STATE_INCONCLUSIVE)
+        self.assertEqual(target4.reason_code, 'retry_evidence_no_longer_valid')
+        self.assertEqual(target4.attempt_count, 1)
+        self.assertEqual(target4.attempts.count(), 1,
+                         'A conflicting receipt invalidates the scheduled retry before any new job is created.')
+
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+        NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+    )
+    def test_pause_of_materialized_retry_preserves_backoff_and_does_not_consume_execution_attempt(self):
+        from datetime import timedelta
+        from agents.models import SoftwareDeploymentAttempt, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import change_software_campaign
+
+        campaign, target, run_round, now = self._running_campaign_fixture(7111)
+        self.assertEqual(run_round(now=now, dry_run=False)['admitted'], 1)
+        target.refresh_from_db()
+        first_job = target.current_job
+        agent = Client(HTTP_AUTHORIZATION='Bearer campaign-agent-token-7111')
+        agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+        output = {**first_job.payload, 'phase': 'download', 'verified': False, 'success': False,
+            'error_code': 'SOFTWARE_DOWNLOAD_FAILED', 'exit_code': 1, 'reboot_pending': False,
+            'evidence': {'method': 'msi_product_code', 'product_code': '', 'version': '', 'installed': False}}
+        ack = agent.post(reverse('agent-jobs-result'), {
+            'job_id': str(first_job.pk), 'machine_id': target.machine_id_snapshot, 'status': 'failed',
+            'result': {'machine_id': target.machine_id_snapshot, 'output': output,
+                       'output_truncated': False, 'agent_version': '03c-d-test'},
+        }, content_type='application/json', HTTP_IDEMPOTENCY_KEY='campaign-pause-retry-first')
+        self.assertEqual(ack.status_code, 200, ack.content)
+        run_round(now=now + timedelta(minutes=1), dry_run=False)
+        target.refresh_from_db()
+        original_retry_at = target.next_retry_at
+        self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_RETRY_WAIT)
+        self.assertEqual(target.retry_count, 1)
+        self.assertEqual(target.attempt_count, 1)
+
+        endpoint = target.endpoint
+        endpoint.last_seen_at = original_retry_at
+        endpoint.status = AgentMachine.STATUS_ONLINE
+        endpoint.save(update_fields=['last_seen_at', 'status'])
+        InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname,
+            collected_at=original_retry_at, received_at=original_retry_at,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                         'agent_version': endpoint.agent_version,
+                         'agent': {'capabilities': ['software_msi_install:1']}})
+        self.assertEqual(run_round(now=original_retry_at + timedelta(seconds=1), dry_run=False)['admitted'], 1)
+        target.refresh_from_db()
+        queued_retry_job = target.current_job
+        self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_QUEUED)
+        self.assertEqual(target.attempt_count, 1, 'Job materialization must not count as an execution.')
+        change_software_campaign(self.operator, campaign.pk, 'pause', 'Pause retry before agent pull')
+        queued_retry_job.refresh_from_db()
+        target.refresh_from_db()
+        self.assertEqual(queued_retry_job.status, AgentJob.STATUS_CANCELLED)
+        self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_RETRY_WAIT)
+        self.assertEqual(target.next_retry_at, original_retry_at)
+        self.assertEqual(target.retry_count, 1)
+        self.assertEqual(target.attempt_count, 1)
+
+        change_software_campaign(self.operator, campaign.pk, 'resume', 'Resume after preserving backoff')
+        target.refresh_from_db()
+        self.assertEqual(target.state, SoftwareDeploymentTarget.STATE_RETRY_WAIT)
+        self.assertEqual(target.next_retry_at, original_retry_at)
+        self.assertEqual(run_round(now=original_retry_at - timedelta(seconds=1), dry_run=False)['admitted'], 0)
+        self.assertEqual(run_round(now=original_retry_at + timedelta(minutes=1), dry_run=False)['admitted'], 1)
+        target.refresh_from_db()
+        self.assertEqual(target.attempt_count, 1)
+        self.assertEqual(target.attempts.count(), 3,
+                         'Materialized retries remain in immutable history, separate from dispatched attempts.')
+
+        campaign2, target2, run_round2, now2 = self._running_campaign_fixture(7104)
+        self.assertEqual(run_round2(now=now2, dry_run=False)['admitted'], 1)
+        target2.refresh_from_db()
+        timeout_job = target2.current_job
+        timeout_job.status = AgentJob.STATUS_TIMED_OUT
+        timeout_job.save(update_fields=['status', 'updated_at'])
+        run_round2(now=now2 + timedelta(minutes=1), dry_run=False)
+        target2.refresh_from_db()
+        self.assertEqual(target2.state, SoftwareDeploymentTarget.STATE_INCONCLUSIVE)
+        self.assertEqual(target2.retry_count, 0)
+        self.assertEqual(target2.attempts.count(), 1)
+
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+        NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+    )
+    def test_campaign_revalidates_package_revocation_and_expires_offline_target(self):
+        from datetime import timedelta
+        from agents.models import SoftwareDeploymentCampaign, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import _package_snapshot, process_software_deployment_campaigns
+        from uuid import uuid4
+
+        package = self._approved_profile_package()
+        online = self._campaign_endpoint(7105)
+        now = timezone.now()
+        campaign = SoftwareDeploymentCampaign.objects.create(
+            request_id=uuid4(), state='running', package=package,
+            package_snapshot=_package_snapshot(package), operation='install', operator=self.operator,
+            operator_snapshot={'id': str(self.operator.pk)}, authorization='agents.execute_softwarepackageoperation',
+            target_selection_hash='d' * 64, preflight_summary={}, scheduled_at=now,
+            offline_deadline_at=now + timedelta(days=7), timezone_name='America/Sao_Paulo',
+            concurrency_limit=1, admission_limit=25, max_additional_retries=3,
+            retry_delays_seconds=[900, 3600, 14400],
+        )
+        revoked_target = SoftwareDeploymentTarget.objects.create(
+            campaign=campaign, endpoint=online, endpoint_uuid_snapshot=online.pk,
+            machine_id_snapshot=online.machine_id, hostname_snapshot=online.hostname,
+            identity_snapshot={'endpoint_uuid': str(online.pk), 'machine_id': online.machine_id},
+            eligibility_snapshot={}, state=SoftwareDeploymentTarget.STATE_READY,
+        )
+        package.approval_status = SoftwarePackageRecord.STATUS_REVOKED
+        package.save(update_fields=['approval_status', 'updated_at'])
+        process_software_deployment_campaigns(now=now, dry_run=False)
+        revoked_target.refresh_from_db()
+        self.assertEqual(revoked_target.state, SoftwareDeploymentTarget.STATE_BLOCKED)
+        self.assertEqual(AgentJob.objects.filter(endpoint=online, job_type=AgentJob.TYPE_INSTALL_SOFTWARE).count(), 0)
+
+        offline_campaign = SoftwareDeploymentCampaign.objects.create(
+            request_id=uuid4(), state='running', package=package,
+            package_snapshot={}, operation='install', operator=self.operator,
+            operator_snapshot={'id': str(self.operator.pk)}, authorization='agents.execute_softwarepackageoperation',
+            target_selection_hash='e' * 64, preflight_summary={}, scheduled_at=now,
+            offline_deadline_at=now - timedelta(seconds=1), timezone_name='America/Sao_Paulo',
+            concurrency_limit=1, admission_limit=25, max_additional_retries=3,
+            retry_delays_seconds=[900, 3600, 14400],
+        )
+        offline = self._campaign_endpoint(7106, online=False)
+        offline_target = SoftwareDeploymentTarget.objects.create(
+            campaign=offline_campaign, endpoint=offline, endpoint_uuid_snapshot=offline.pk,
+            machine_id_snapshot=offline.machine_id, hostname_snapshot=offline.hostname,
+            identity_snapshot={'endpoint_uuid': str(offline.pk), 'machine_id': offline.machine_id},
+            eligibility_snapshot={}, state=SoftwareDeploymentTarget.STATE_WAITING_ONLINE,
+        )
+        process_software_deployment_campaigns(now=now, dry_run=False)
+        offline_target.refresh_from_db()
+        self.assertEqual(offline_target.state, SoftwareDeploymentTarget.STATE_EXPIRED)
+
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+        NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+    )
+    def test_future_campaign_is_scheduled_and_does_not_materialize_early(self):
+        from datetime import timedelta
+        from uuid import uuid4
+        from agents.models import SoftwareDeploymentCampaign
+        from agents.software_deployment_campaigns import process_software_deployment_campaigns
+
+        package = self._approved_profile_package()
+        endpoint = self._campaign_endpoint(7107)
+        scheduled = timezone.now() + timedelta(days=1)
+        body = {'package_id': str(package.pk), 'operation': 'install',
+                'endpoint_ids': [str(endpoint.pk)], 'scheduled_at': scheduled.isoformat(),
+                'timezone': 'America/Sao_Paulo', 'concurrency_limit': 1}
+        preview = self.client.post(reverse('software-campaign-preview'), json.dumps(body), content_type='application/json')
+        self.assertEqual(preview.status_code, 200, preview.content)
+        create_body = {**body, 'request_id': str(uuid4()), 'confirmation': True,
+                       'reason': 'Teste de agendamento futuro', 'preflight_token': preview.json()['preflight_token'],
+                       'preflight_snapshot_sha256': preview.json()['preflight_snapshot_sha256']}
+        created = self.client.post(reverse('software-campaign-create'), json.dumps(create_body), content_type='application/json')
+        self.assertEqual(created.status_code, 201, created.content)
+        campaign = SoftwareDeploymentCampaign.objects.get(pk=created.json()['campaign']['id'])
+        self.assertEqual(campaign.state, SoftwareDeploymentCampaign.STATE_SCHEDULED)
+        result = process_software_deployment_campaigns(now=timezone.now(), dry_run=False)
+        self.assertEqual(result['admitted'], 0)
+        self.assertEqual(AgentJob.objects.count(), 0)
+
+    @override_settings(
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY=1,
+        NIGHTOWL_SOFTWARE_DEPLOYMENT_DEFAULT_CONCURRENCY=1,
+        NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+    )
+    def test_campaign_global_limit_counts_individually_created_software_jobs(self):
+        from uuid import uuid4
+        from agents.software_operation_contract import create_software_operation_job
+        package = self._approved_profile_package()
+        individual_endpoint = self._campaign_endpoint(7108)
+        create_software_operation_job(self.operator, individual_endpoint.pk, package.pk, 'install', uuid4())
+
+        campaign, target, run_round, now = self._running_campaign_fixture(7109)
+        result = run_round(now=now, dry_run=False)
+        target.refresh_from_db()
+        self.assertEqual(result['admitted'], 0)
+        self.assertEqual(target.state, 'ready')
+        self.assertEqual(AgentJob.objects.filter(job_type=AgentJob.TYPE_INSTALL_SOFTWARE,
+                                                 status__in=[AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT,
+                                                             AgentJob.STATUS_RUNNING]).count(), 1)
+
 
 @skipUnless(connection.vendor == 'postgresql', 'Row-lock concurrency requires the PostgreSQL CI gate.')
 class SoftwarePackageConcurrencyTests(TransactionTestCase):
@@ -1186,6 +2018,296 @@ class SoftwarePackageConcurrencyTests(TransactionTestCase):
         job = AgentJob.objects.get(pk=results[0][1])
         self.assertEqual(job.timeout_seconds, 90)
         self.assertEqual(job.payload['operation'], 'install')
+
+    def test_concurrent_campaign_rounds_admit_only_one_job_for_single_target(self):
+        from datetime import timedelta
+        from uuid import uuid4
+        from agents.models import SoftwareDeploymentAttempt, SoftwareDeploymentCampaign, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import _package_snapshot, process_software_deployment_campaigns
+
+        package = SoftwarePackageRecord.objects.get(pk=self.package_id)
+        self.assertEqual(self._client_post_package_action('software-package-approve', package, {
+            'revision': package.revision, 'reason': 'Campaign scheduler concurrency fixture',
+        }).status_code, 200)
+        package.refresh_from_db()
+        self.assertEqual(self._client_post_package_action('software-package-profile', package, {
+            'revision': package.revision, 'reason': 'Campaign scheduler concurrency fixture',
+            'execution_profile': valid_msi_profile(),
+        }).status_code, 200)
+        package.refresh_from_db()
+        self.assertEqual(self._client_post_package_action('software-package-profile-approve', package, {
+            'revision': package.revision, 'reason': 'Campaign scheduler concurrency fixture',
+        }).status_code, 200)
+        package.refresh_from_db()
+
+        endpoint = AgentMachine.objects.create(
+            hostname='SOFTWARE-CAMPAIGN-RACE', machine_id='software-campaign-race-machine',
+            agent_token_hash=hash_agent_token('campaign-scheduler-race-token'), status=AgentMachine.STATUS_ONLINE,
+            last_seen_at=timezone.now(), agent_version='03c-d-concurrency-test',
+        )
+        InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname,
+            collected_at=timezone.now(), received_at=timezone.now(), raw_payload={
+                'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                'agent_version': endpoint.agent_version, 'agent': {'capabilities': ['software_msi_install:1']},
+            })
+        now = timezone.now()
+        campaign = SoftwareDeploymentCampaign.objects.create(
+            request_id=uuid4(), state='running', package=package,
+            package_snapshot=_package_snapshot(package), operation='install', operator=self.operator,
+            operator_snapshot={'id': str(self.operator.pk)}, authorization='agents.execute_softwarepackageoperation',
+            target_selection_hash='f' * 64, preflight_summary={}, scheduled_at=now,
+            offline_deadline_at=now + timedelta(days=7), timezone_name='America/Sao_Paulo',
+            concurrency_limit=5, admission_limit=25, max_additional_retries=3,
+            retry_delays_seconds=[900, 3600, 14400],
+        )
+        SoftwareDeploymentTarget.objects.create(campaign=campaign, endpoint=endpoint,
+            endpoint_uuid_snapshot=endpoint.pk, machine_id_snapshot=endpoint.machine_id,
+            hostname_snapshot=endpoint.hostname, identity_snapshot={'endpoint_uuid': str(endpoint.pk),
+                'machine_id': endpoint.machine_id}, eligibility_snapshot={}, state='ready')
+        gate = Barrier(2)
+
+        def run():
+            close_old_connections()
+            try:
+                gate.wait(timeout=10)
+                return process_software_deployment_campaigns(now=now, dry_run=False)['admitted']
+            finally:
+                close_old_connections()
+
+        with override_settings(
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY=25,
+            NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+        ):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                admitted = [future.result(timeout=45) for future in [pool.submit(run), pool.submit(run)]]
+        self.assertEqual(sum(admitted), 1)
+        self.assertEqual(SoftwareDeploymentAttempt.objects.filter(target__campaign=campaign).count(), 1)
+        self.assertEqual(AgentJob.objects.filter(endpoint=endpoint, job_type=AgentJob.TYPE_INSTALL_SOFTWARE).count(), 1)
+
+    def test_campaign_and_individual_job_race_respects_one_global_slot(self):
+        from datetime import timedelta
+        from uuid import uuid4
+        from agents.models import SoftwareDeploymentCampaign, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import _package_snapshot, process_software_deployment_campaigns
+
+        package = SoftwarePackageRecord.objects.get(pk=self.package_id)
+        self.assertEqual(self._client_post_package_action('software-package-approve', package, {
+            'revision': package.revision, 'reason': 'Global capacity race fixture',
+        }).status_code, 200)
+        package.refresh_from_db()
+        self.assertEqual(self._client_post_package_action('software-package-profile', package, {
+            'revision': package.revision, 'reason': 'Global capacity race fixture',
+            'execution_profile': valid_msi_profile(),
+        }).status_code, 200)
+        package.refresh_from_db()
+        self.assertEqual(self._client_post_package_action('software-package-profile-approve', package, {
+            'revision': package.revision, 'reason': 'Global capacity race fixture',
+        }).status_code, 200)
+        package.refresh_from_db()
+
+        endpoints = []
+        for suffix in ('campaign', 'individual'):
+            endpoint = AgentMachine.objects.create(
+                hostname='SOFTWARE-GLOBAL-' + suffix.upper(), machine_id='software-global-' + suffix,
+                agent_token_hash=hash_agent_token('global-capacity-' + suffix), status=AgentMachine.STATUS_ONLINE,
+                last_seen_at=timezone.now(), agent_version='03c-d-global-race',
+            )
+            InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname,
+                collected_at=timezone.now(), received_at=timezone.now(), raw_payload={
+                    'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                    'agent_version': endpoint.agent_version, 'agent': {'capabilities': ['software_msi_install:1']},
+                })
+            endpoints.append(endpoint)
+        campaign_endpoint, individual_endpoint = endpoints
+        now = timezone.now()
+        campaign = SoftwareDeploymentCampaign.objects.create(
+            request_id=uuid4(), state='running', package=package,
+            package_snapshot=_package_snapshot(package), operation='install', operator=self.operator,
+            operator_snapshot={'id': str(self.operator.pk)}, authorization='agents.execute_softwarepackageoperation',
+            target_selection_hash='g' * 64, preflight_summary={}, scheduled_at=now,
+            offline_deadline_at=now + timedelta(days=7), timezone_name='America/Sao_Paulo',
+            concurrency_limit=1, admission_limit=25, max_additional_retries=3,
+            retry_delays_seconds=[900, 3600, 14400],
+        )
+        SoftwareDeploymentTarget.objects.create(campaign=campaign, endpoint=campaign_endpoint,
+            endpoint_uuid_snapshot=campaign_endpoint.pk, machine_id_snapshot=campaign_endpoint.machine_id,
+            hostname_snapshot=campaign_endpoint.hostname, identity_snapshot={'endpoint_uuid': str(campaign_endpoint.pk),
+                'machine_id': campaign_endpoint.machine_id}, eligibility_snapshot={}, state='ready')
+        gate = Barrier(2)
+
+        def create_individual():
+            close_old_connections()
+            try:
+                operator = get_user_model().objects.get(pk=self.operator.pk)
+                gate.wait(timeout=10)
+                try:
+                    create_software_operation_job(operator, individual_endpoint.pk, package.pk, 'install', uuid4())
+                    return 'created'
+                except SoftwareOperationBlocked as exc:
+                    if exc.code == 'software_operation_global_capacity_reached':
+                        return 'blocked'
+                    raise
+            finally:
+                close_old_connections()
+
+        def run_campaign():
+            close_old_connections()
+            try:
+                gate.wait(timeout=10)
+                return process_software_deployment_campaigns(now=now, dry_run=False)['admitted']
+            finally:
+                close_old_connections()
+
+        with override_settings(
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY=1,
+            NIGHTOWL_SOFTWARE_DEPLOYMENT_DEFAULT_CONCURRENCY=1,
+            NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+        ):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                individual_future = pool.submit(create_individual)
+                campaign_future = pool.submit(run_campaign)
+                individual_result = individual_future.result(timeout=45)
+                campaign_admitted = campaign_future.result(timeout=45)
+        self.assertIn(individual_result, {'created', 'blocked'})
+        self.assertEqual(int(individual_result == 'created') + campaign_admitted, 1)
+        self.assertEqual(AgentJob.objects.filter(job_type=AgentJob.TYPE_INSTALL_SOFTWARE,
+            status__in=[AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING]).count(), 1)
+
+    def test_postgres_pull_pause_cancel_and_scheduler_races_preserve_dispatch_boundary(self):
+        from datetime import timedelta
+        from uuid import uuid4
+        from agents.models import SoftwareDeploymentCampaign, SoftwareDeploymentTarget
+        from agents.software_deployment_campaigns import (
+            _package_snapshot, change_software_campaign, process_software_deployment_campaigns,
+        )
+
+        package = SoftwarePackageRecord.objects.get(pk=self.package_id)
+        self.assertEqual(self._client_post_package_action('software-package-approve', package, {
+            'revision': package.revision, 'reason': 'Dispatch race fixture',
+        }).status_code, 200)
+        package.refresh_from_db()
+        self.assertEqual(self._client_post_package_action('software-package-profile', package, {
+            'revision': package.revision, 'reason': 'Dispatch race fixture',
+            'execution_profile': valid_msi_profile(),
+        }).status_code, 200)
+        package.refresh_from_db()
+        self.assertEqual(self._client_post_package_action('software-package-profile-approve', package, {
+            'revision': package.revision, 'reason': 'Dispatch race fixture',
+        }).status_code, 200)
+        package.refresh_from_db()
+
+        for offset, action in enumerate(('pause', 'cancel'), start=1):
+            endpoint = AgentMachine.objects.create(
+                hostname=f'SOFTWARE-DISPATCH-RACE-{action.upper()}',
+                machine_id=f'software-dispatch-race-{action}',
+                agent_token_hash=hash_agent_token(f'dispatch-race-{action}'),
+                status=AgentMachine.STATUS_ONLINE, last_seen_at=timezone.now(), agent_version='03c-d-race',
+            )
+            InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname,
+                collected_at=timezone.now(), received_at=timezone.now(), raw_payload={
+                    'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                    'agent_version': endpoint.agent_version,
+                    'agent': {'capabilities': ['software_msi_install:1']},
+                })
+            now = timezone.now()
+            campaign = SoftwareDeploymentCampaign.objects.create(
+                request_id=uuid4(), state='running', package=package,
+                package_snapshot=_package_snapshot(package), operation='install', operator=self.operator,
+                operator_snapshot={'id': str(self.operator.pk)},
+                authorization='agents.execute_softwarepackageoperation', target_selection_hash=str(offset) * 64,
+                preflight_summary={}, scheduled_at=now, offline_deadline_at=now + timedelta(days=7),
+                timezone_name='America/Sao_Paulo', concurrency_limit=1, admission_limit=25,
+                max_additional_retries=3, retry_delays_seconds=[900, 3600, 14400],
+            )
+            target = SoftwareDeploymentTarget.objects.create(
+                campaign=campaign, endpoint=endpoint, endpoint_uuid_snapshot=endpoint.pk,
+                machine_id_snapshot=endpoint.machine_id, hostname_snapshot=endpoint.hostname,
+                identity_snapshot={'endpoint_uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id},
+                eligibility_snapshot={'publisher_policy_snapshot': {'mode': 'legacy'}}, state='ready',
+            )
+            with override_settings(
+                NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
+                NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=True,
+                NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN=False,
+                NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY=25,
+                NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True,
+            ):
+                self.assertEqual(process_software_deployment_campaigns(now=now, dry_run=False)['admitted'], 1)
+                target.refresh_from_db()
+                job_id = target.current_job_id
+                gate = Barrier(3)
+
+                def pull():
+                    close_old_connections()
+                    try:
+                        gate.wait(timeout=10)
+                        client = Client(HTTP_AUTHORIZATION=f'Bearer dispatch-race-{action}')
+                        response = client.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+                        return response.status_code, response.json()
+                    finally:
+                        close_old_connections()
+
+                def control():
+                    close_old_connections()
+                    try:
+                        gate.wait(timeout=10)
+                        operator = get_user_model().objects.get(pk=self.operator.pk)
+                        change_software_campaign(operator, campaign.pk, action, f'Concurrent {action}')
+                        return True
+                    finally:
+                        close_old_connections()
+
+                def scheduler():
+                    close_old_connections()
+                    try:
+                        gate.wait(timeout=10)
+                        return process_software_deployment_campaigns(now=now, dry_run=False)['admitted']
+                    finally:
+                        close_old_connections()
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    futures = [pool.submit(pull), pool.submit(control), pool.submit(scheduler)]
+                    pull_result = futures[0].result(timeout=45)
+                    self.assertTrue(futures[1].result(timeout=45))
+                    self.assertEqual(futures[2].result(timeout=45), 0)
+                process_software_deployment_campaigns(now=timezone.now(), dry_run=False)
+
+            job = AgentJob.objects.get(pk=job_id)
+            target.refresh_from_db()
+            campaign.refresh_from_db()
+            self.assertIn(job.status, {AgentJob.STATUS_CANCELLED, AgentJob.STATUS_SENT})
+            self.assertNotEqual(job.status, AgentJob.STATUS_QUEUED)
+            if job.status == AgentJob.STATUS_SENT:
+                self.assertEqual(len(pull_result[1].get('jobs', [])), 1)
+                self.assertEqual(target.attempt_count, 1)
+                client = Client(HTTP_AUTHORIZATION=f'Bearer dispatch-race-{action}')
+                profile = client.get(reverse('agent-software-operation-profile', kwargs={'job_id': job.pk}))
+                if profile.status_code != 200:
+                    from agents.software_operation_contract import validate_software_operation_profile
+                    try:
+                        validate_software_operation_profile(endpoint, job.pk)
+                    except Exception as exc:
+                        code = getattr(exc, 'code', type(exc).__name__)
+                    else:
+                        code = 'profile_view_rejected_without_contract_error'
+                    self.fail(f'Already-dispatched campaign job lost profile access after {action}: '
+                              f'{code}; campaign={campaign.state}; target={target.state}; job={job.status}; '
+                              f'dispatched_at={job.dispatched_at}; response={profile.content!r}')
+                self.assertEqual(campaign.state, SoftwareDeploymentCampaign.STATE_PAUSED if action == 'pause'
+                                 else SoftwareDeploymentCampaign.STATE_CANCEL_REQUESTED)
+            else:
+                self.assertEqual(target.attempt_count, 0)
+                expected_cancel = ('SOFTWARE_CAMPAIGN_PAUSED' if action == 'pause'
+                                   else 'SOFTWARE_CAMPAIGN_CANCELLED')
+                self.assertEqual(job.error_code, expected_cancel,
+                                 'An operator pause/cancel must not be recorded as authorization revocation.')
+                self.assertNotIn(str(job.pk), {row.get('job_id') for row in pull_result[1].get('jobs', [])})
 
     def _client_post_package_action(self, name, package, body):
         client = Client()

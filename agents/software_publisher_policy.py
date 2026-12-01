@@ -295,8 +295,14 @@ def authorized_publishers_for_operation(endpoint, package_type, operation):
     """Current, approved pins; operation dispatch still requires an applied policy heartbeat."""
     if endpoint_policy_sync_status(endpoint).get('state') != 'current':
         return []
+    return _approved_publisher_pins_for_operation(endpoint, package_type, operation)
+
+
+def _approved_publisher_pins_for_operation(endpoint, package_type, operation):
+    """Resolve server-side grant pins without claiming they are applied locally."""
     if package_type not in {'msi', 'exe'} or operation not in {'install', 'update', 'uninstall'}:
         return []
+    identity = _endpoint_identity(endpoint)
     required = f'{package_type}:{operation}'
     now = timezone.now()
     grants = SoftwarePublisherGrant.objects.select_related('publisher').filter(
@@ -305,7 +311,7 @@ def authorized_publishers_for_operation(endpoint, package_type, operation):
         publisher__not_before__lte=now, publisher__not_after__gt=now,
     ).filter(Q(scope=SoftwarePublisherGrant.SCOPE_GLOBAL) | Q(
         scope=SoftwarePublisherGrant.SCOPE_ENDPOINT,
-        endpoint_uuid_snapshot=endpoint.pk, machine_id_snapshot=endpoint.machine_id,
+        endpoint_uuid_snapshot=identity['endpoint_uuid'], machine_id_snapshot=identity['machine_id'],
     ))
     return sorted({grant.publisher.fingerprint_sha256 for grant in grants
                    if isinstance(grant.operation_scopes, list) and required in grant.operation_scopes})
@@ -343,17 +349,61 @@ def operation_policy_snapshot(endpoint, package_type, operation):
             'publisher_sha256': pins}
 
 
+def campaign_operation_policy_snapshot(endpoint, package_type, operation):
+    """Freeze the confirmed grant scope even when a selected endpoint is offline.
+
+    Offline endpoints cannot prove which signed revision is applied. For them,
+    capture only the currently approved server grant pins; dispatch still waits
+    for a fresh, valid applied policy containing those pins.
+    """
+    status = endpoint_policy_sync_status(endpoint)
+    try:
+        return operation_policy_snapshot(endpoint, package_type, operation)
+    except PublisherPolicyError:
+        if status.get('state') != 'offline':
+            raise
+    has_revision = SoftwarePublisherPolicyRevision.objects.filter(
+        endpoint_uuid_snapshot=endpoint.pk,
+    ).exists()
+    has_central_scope = SoftwarePublisherGrant.objects.filter(
+        status__in=[SoftwarePublisherGrant.STATUS_APPROVED, SoftwarePublisherGrant.STATUS_REVOKED],
+    ).filter(Q(scope=SoftwarePublisherGrant.SCOPE_GLOBAL) | Q(
+        scope=SoftwarePublisherGrant.SCOPE_ENDPOINT,
+        endpoint_uuid_snapshot=endpoint.pk, machine_id_snapshot=endpoint.machine_id,
+    )).exists()
+    if not has_revision and not has_central_scope:
+        return {'mode': 'legacy'}
+    pins = _approved_publisher_pins_for_operation(endpoint, package_type, operation)
+    if not pins:
+        raise PublisherPolicyError('publisher_not_authorized_for_operation')
+    return {'mode': 'central_pending', 'publisher_sha256': pins}
+
+
 def operation_policy_snapshot_still_authorized(endpoint, snapshot, package_type, operation):
     """Allow harmless signed renewal while refusing removed or newly unauthorized pins."""
     if not isinstance(snapshot, dict):
         return False
+    mode = snapshot.get('mode')
     try:
         current = operation_policy_snapshot(endpoint, package_type, operation)
     except PublisherPolicyError:
-        return False
-    if snapshot.get('mode') == current.get('mode') == 'legacy':
+        # A confirmed campaign keeps its originally approved publisher pins
+        # while the endpoint is offline or waiting for its first/renewed
+        # signed policy. This does not authorize dispatch: materialization and
+        # pull still require a current applied policy. Invalid reported
+        # policies and removed grants remain fail-closed.
+        status = endpoint_policy_sync_status(endpoint).get('state')
+        if mode not in {'central', 'central_pending'} or status == 'invalid':
+            return False
+        old_pins = snapshot.get('publisher_sha256')
+        if (not isinstance(old_pins, list) or not old_pins
+                or any(not re.fullmatch(r'[0-9a-f]{64}', str(pin)) for pin in old_pins)):
+            return False
+        current_pins = _approved_publisher_pins_for_operation(endpoint, package_type, operation)
+        return set(old_pins).issubset(set(current_pins))
+    if mode == current.get('mode') == 'legacy':
         return True
-    if snapshot.get('mode') != 'central' or current.get('mode') != 'central':
+    if mode not in {'central', 'central_pending'} or current.get('mode') != 'central':
         return False
     old_pins = snapshot.get('publisher_sha256')
     current_pins = current.get('publisher_sha256')

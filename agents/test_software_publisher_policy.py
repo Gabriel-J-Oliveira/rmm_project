@@ -18,7 +18,7 @@ from .models import (AgentMachine, AgentJob, AuditEvent, InventorySnapshot,
                      SoftwarePublisherGrant, SoftwarePublisherPolicyRevision,
                      SoftwarePublisherRecord, SoftwarePublisherPolicyReconciliationState)
 from .software_publisher_policy import (POLICY_PURPOSE, build_policy_payload,
-    canonical_json, endpoint_policy_sync_status, operation_policy_snapshot,
+    campaign_operation_policy_snapshot, canonical_json, endpoint_policy_sync_status, operation_policy_snapshot,
     operation_policy_snapshot_still_authorized, reconcile_publisher_policy_sync,
     reconcile_policy_sync_heartbeat, sign_policy_payload, verify_policy_signature,
     PublisherPolicyError)
@@ -406,6 +406,28 @@ class PublisherPolicyContractTests(TestCase):
         grant.status = SoftwarePublisherGrant.STATUS_REVOKED
         grant.save(update_fields=['status'])
         self.assertFalse(operation_policy_snapshot_still_authorized(self.machine, snapshot, 'msi', 'install'))
+
+    def test_offline_campaign_binds_first_central_policy_without_reconfirmation(self):
+        now = timezone.now()
+        publisher = SoftwarePublisherRecord.objects.create(
+            friendly_name='Offline campaign publisher', certificate_pem='public-only',
+            fingerprint_sha256='c' * 64, subject='CN=Offline', issuer='CN=CA', serial_number='07',
+            not_before=now - timedelta(days=1), not_after=now + timedelta(days=30),
+            status=SoftwarePublisherRecord.STATUS_APPROVED)
+        grant = SoftwarePublisherGrant.objects.create(
+            publisher=publisher, scope=SoftwarePublisherGrant.SCOPE_ENDPOINT,
+            endpoint_uuid_snapshot=str(self.machine.pk), machine_id_snapshot=self.machine.machine_id,
+            operation_scopes=['msi:install'], status=SoftwarePublisherGrant.STATUS_APPROVED)
+        self.machine.status = AgentMachine.STATUS_OFFLINE
+        self.machine.last_seen_at = None
+        self.machine.save(update_fields=['status', 'last_seen_at'])
+
+        frozen = campaign_operation_policy_snapshot(self.machine, 'msi', 'install')
+        self.assertEqual(frozen, {'mode': 'central_pending', 'publisher_sha256': ['c' * 64]})
+        self.assertTrue(operation_policy_snapshot_still_authorized(self.machine, frozen, 'msi', 'install'))
+        grant.status = SoftwarePublisherGrant.STATUS_REVOKED
+        grant.save(update_fields=['status'])
+        self.assertFalse(operation_policy_snapshot_still_authorized(self.machine, frozen, 'msi', 'install'))
 
 
 class PublisherCertificateTests(TestCase):
