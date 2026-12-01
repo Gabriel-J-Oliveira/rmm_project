@@ -16,6 +16,10 @@ from .models import (AgentJob, AgentMachine, AutomationDefinition, AutomationOcc
 FRESH_MINUTES = 15
 MAX_RULES = 12
 MAX_TARGETS = 50
+
+
+class AutomationDispatchDeferred(Exception):
+    """Keep a queued policy job pending without returning it to the endpoint."""
 NUMERIC_COMPARATORS = {'eq', 'ne', 'gt', 'gte', 'lt', 'lte'}
 BOOLEAN_COMPARATORS = {'eq', 'ne'}
 SIGNALS = {
@@ -89,6 +93,22 @@ def _known(signal, value, observed_at, now):
             'observed_at': observed_at.isoformat(), 'age_seconds': int(age), 'source': signal['source']}
 
 
+def _current_identity_heartbeat(endpoint, now):
+    if not endpoint.machine_id or not endpoint.agent_version:
+        return None
+    from .identity import machine_id_matches, machine_name_matches
+    if (machine_id_matches(endpoint.machine_id).count() != 1
+            or machine_name_matches(endpoint.hostname, endpoint.domain).count() != 1):
+        return None
+    return InventorySnapshot.objects.filter(
+        machine=endpoint, raw_payload__snapshot_source='heartbeat',
+        raw_payload__machine_id=endpoint.machine_id,
+        raw_payload__agent_version=endpoint.agent_version,
+        received_at__gte=now - timedelta(seconds=FRESH_MINUTES * 60),
+        received_at__lte=now,
+    ).order_by('-received_at', '-pk').first()
+
+
 def _read_signal(endpoint, signal_id, now):
     signal = SIGNALS[signal_id]
     if signal_id == 'endpoint.online':
@@ -100,9 +120,12 @@ def _read_signal(endpoint, signal_id, now):
             return _unknown(signal, 'endpoint_status_conflict', observed, now)
         return reading
     if signal_id in ('telemetry.cpu_percent', 'telemetry.memory_used_percent'):
+        heartbeat = _current_identity_heartbeat(endpoint, now)
+        if not heartbeat:
+            return _unknown(signal, 'endpoint_identity_unconfirmed', now=now)
         row = EndpointPerformanceSample.objects.filter(
             endpoint=endpoint, schema_version=2, window_end_at__isnull=False,
-            window_end_at__lte=now,
+            window_end_at__lte=now, created_at__gte=heartbeat.received_at,
         ).order_by('-window_end_at', '-created_at').first()
         if not row:
             return _unknown(signal, 'signal_missing', now=now)
@@ -112,9 +135,14 @@ def _read_signal(endpoint, signal_id, now):
             return _unknown(signal, 'signal_invalid', row.window_end_at, now)
         return _known(signal, float(value), row.window_end_at, now)
     if signal_id == 'inventory.disk_min_free_percent':
-        snapshot = InventorySnapshot.objects.filter(machine=endpoint).order_by('-received_at', '-pk').first()
+        if not _current_identity_heartbeat(endpoint, now):
+            return _unknown(signal, 'endpoint_identity_unconfirmed', now=now)
+        snapshot = InventorySnapshot.objects.filter(
+            machine=endpoint, raw_payload__machine_id=endpoint.machine_id,
+            raw_payload__agent_version=endpoint.agent_version,
+        ).order_by('-received_at', '-pk').first()
         if not snapshot:
-            return _unknown(signal, 'signal_missing', now=now)
+            return _unknown(signal, 'endpoint_identity_unconfirmed', now=now)
         from .alert_policy_engine import _inventory_timestamp
         observed = _inventory_timestamp(SimpleNamespace(metric='disk'), snapshot)
         if not observed:
@@ -370,6 +398,59 @@ def _audit_policy(policy, event, user, revision, **metadata):
                   'revision': revision.revision, 'snapshot_sha256': revision.snapshot_sha256, **metadata})
 
 
+def _invalidate_incompatible_pending_occurrences(policy, old_revision, new_revision, actor):
+    if not old_revision:
+        return 0
+    action_changed = (old_revision.action_id, old_revision.action_version) != (
+        new_revision.action_id, new_revision.action_version)
+    new_scope = {row.get('id') for row in new_revision.scope_snapshot if isinstance(row, dict)}
+    pending = AutomationOccurrence.objects.filter(
+        definition_id=policy.automation_definition_id,
+        revision__lt=new_revision.revision,
+        status__in=('pending', 'enqueued', 'waiting_condition', 'waiting_online'),
+    ).select_related('endpoint').order_by('pk')
+    refs = list(pending.values('pk', 'endpoint_id', 'job_id', 'revision', 'status'))
+    queued_jobs = {job.pk: job for job in AgentJob.objects.select_for_update().filter(
+        pk__in=[row['job_id'] for row in refs if row['job_id']], status=AgentJob.STATUS_QUEUED).order_by('pk')}
+    locked_occurrences = {item.pk: item for item in AutomationOccurrence.objects.select_for_update()
+                          .filter(pk__in=[row['pk'] for row in refs]).order_by('pk')}
+    invalidated = 0
+    for ref in refs:
+        occurrence = locked_occurrences.get(ref['pk'])
+        if not occurrence or occurrence.status not in ('pending', 'enqueued', 'waiting_condition', 'waiting_online'):
+            continue
+        reason = ('policy_action_changed' if action_changed else
+                  'policy_scope_changed' if str(occurrence.endpoint_id) not in new_scope else '')
+        if not reason:
+            continue
+        if occurrence.job_id:
+            job = queued_jobs.get(occurrence.job_id)
+            if not job:
+                # It may have been pulled while this edit waited for the job lock.
+                # A dispatched result is historical and cannot be retroactively revoked.
+                if AgentJob.objects.filter(pk=occurrence.job_id).exclude(status=AgentJob.STATUS_QUEUED).exists():
+                    continue
+            else:
+                job.status = AgentJob.STATUS_CANCELLED
+                job.error_code = reason.upper()
+                job.finished_at = timezone.now()
+                job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
+                AuditEvent.objects.create(
+                    event_type='job.cancelled', title='Job de politica invalidado',
+                    description='A revisao atual deixou de autorizar a ocorrencia.',
+                    endpoint=job.endpoint, actor_type=AuditEvent.ACTOR_USER,
+                    actor_name=actor.get_username(), metadata={'job_id': str(job.pk),
+                        'occurrence_id': str(occurrence.pk), 'reason': reason,
+                        'policy_revision': new_revision.revision})
+        occurrence.status, occurrence.reason = 'blocked', reason
+        occurrence.save(update_fields=['status', 'reason'])
+        _audit_policy(policy, 'occurrence_invalidated', actor, new_revision,
+                      occurrence_id=str(occurrence.pk), endpoint_id=str(occurrence.endpoint_id),
+                      occurrence_revision=occurrence.revision, reason=reason)
+        invalidated += 1
+    return invalidated
+
+
 @transaction.atomic
 def save_execution_policy(user, data, policy_id=None, expected_revision=None, now=None):
     from .automation import authorize, save_definition
@@ -377,12 +458,17 @@ def save_execution_policy(user, data, policy_id=None, expected_revision=None, no
     authorize(user, 'add_intelligentexecutionpolicy' if policy_id is None else 'change_intelligentexecutionpolicy')
     normalized = _normalize_policy_data(user, data, now, editing=policy_id is not None)
     _validated_values(user, normalized, now)
+    old_revision = None
+    previous_owner_id = None
     if policy_id:
         policy_stub = IntelligentExecutionPolicy.objects.only('automation_definition_id').get(pk=policy_id)
         definition = AutomationDefinition.objects.select_for_update().get(pk=policy_stub.automation_definition_id)
         policy = IntelligentExecutionPolicy.objects.select_for_update().get(pk=policy_id)
         if type(expected_revision) is not int or expected_revision != definition.revision:
             raise ValueError('revision_conflict')
+        old_revision = IntelligentExecutionPolicyRevision.objects.filter(
+            policy=policy, revision=definition.revision).first()
+        previous_owner_id = definition.owner_id
         definition = save_definition(user, normalized['definition_data'], definition.pk,
                                     expected_revision=expected_revision, now=now)
         policy.description = normalized['description']
@@ -409,9 +495,16 @@ def save_execution_policy(user, data, policy_id=None, expected_revision=None, no
         conditions=normalized['conditions'], concurrency_limit=normalized['concurrency_limit'],
         offline_policy=normalized['offline_policy'], condition_handling=normalized['condition_handling'],
         snapshot_sha256=hashlib.sha256(canonical.encode('utf-8')).hexdigest(), created_by=user)
+    invalidated = _invalidate_incompatible_pending_occurrences(policy, old_revision, revision, user)
     _audit_policy(policy, event, user, revision, action_id=revision.action_id,
                   action_version=revision.action_version, parameters=revision.parameters,
-                  endpoint_count=len(revision.scope_snapshot), trigger=revision.trigger)
+                  endpoint_count=len(revision.scope_snapshot), trigger=revision.trigger,
+                  owner_changed=previous_owner_id is not None and previous_owner_id != definition.owner_id,
+                  pending_occurrences_invalidated=invalidated,
+                  pending_operator_snapshots_preserved=max(
+                      0, AutomationOccurrence.objects.filter(definition=definition,
+                          revision__lt=revision.revision,
+                          status__in=('pending', 'enqueued', 'waiting_condition', 'waiting_online')).count()))
     return policy, definition, revision
 
 
@@ -425,7 +518,7 @@ def control_execution_policy(user, policy_id, action, revision_number):
     if not revision:
         raise ValueError('policy_revision_missing')
     cancelled_occurrences = list(AutomationOccurrence.objects.filter(
-        definition=definition, status='waiting_condition').values_list('pk', flat=True)) if action == 'cancel' else []
+        definition=definition, status__in=('waiting_condition', 'waiting_online')).values_list('pk', flat=True)) if action == 'cancel' else []
     definition = control_definition(user, definition.pk, action, revision_number)
     _audit_policy(IntelligentExecutionPolicy.objects.get(pk=policy_id), action, user, revision,
                   state=definition.state)
@@ -511,13 +604,29 @@ def revalidate_policy_dispatch(job, occurrence):
     if not policy:
         raise ValueError('execution_policy_missing')
     definition = policy.automation_definition
-    if definition.state != 'active':
+    if definition.state == 'paused':
+        raise AutomationDispatchDeferred('execution_policy_paused')
+    if definition.state == 'cancelled':
         raise ValueError('execution_policy_not_active')
     revision = IntelligentExecutionPolicyRevision.objects.filter(policy=policy, revision=occurrence.revision).first()
     if not revision or snapshot.get('policy_revision') != revision.revision:
         raise ValueError('execution_policy_revision_unavailable')
     if snapshot.get('policy_snapshot_sha256') != revision.snapshot_sha256:
         raise ValueError('execution_policy_snapshot_changed')
+    if (snapshot.get('action_id') != revision.action_id
+            or snapshot.get('action_version') != revision.action_version
+            or snapshot.get('payload') != revision.parameters
+            or occurrence.expires_at != occurrence.scheduled_for + timedelta(seconds=revision.window_seconds)):
+        raise ValueError('execution_policy_occurrence_contract_changed')
+    current_revision = IntelligentExecutionPolicyRevision.objects.filter(
+        policy=policy).order_by('-revision').first()
+    current_scope = {item.get('id') for item in current_revision.scope_snapshot
+                     if isinstance(item, dict) and item.get('id')} if current_revision else set()
+    if not current_revision or str(job.endpoint_id) not in current_scope:
+        raise ValueError('execution_policy_scope_changed')
+    if (current_revision.action_id != revision.action_id
+            or current_revision.action_version != revision.action_version):
+        raise ValueError('execution_policy_action_changed')
     user_id = snapshot.get('owner_id')
     from django.contrib.auth import get_user_model
     user = get_user_model().objects.filter(pk=user_id).first()
@@ -545,7 +654,25 @@ def revalidate_policy_dispatch(job, occurrence):
         raise ValueError('execution_policy_job_contract_changed')
     evaluation = evaluate_conditions(job.endpoint, revision.conditions)
     if evaluation['state'] != 'met':
-        raise ValueError('execution_policy_condition_changed')
+        from .automation import AuditEvent
+        reason = 'condition_' + evaluation['state']
+        decision = 'waiting_condition' if revision.condition_handling == 'wait' else 'skipped'
+        occurrence.status = decision
+        occurrence.reason = reason
+        record_occurrence_evaluation(occurrence, revision, evaluation, decision, reason, user)
+        occurrence.save(update_fields=['status', 'reason', 'snapshot'])
+        if decision == 'skipped':
+            job.status = AgentJob.STATUS_CANCELLED
+            job.error_code = 'POLICY_CONDITION_NOT_MET'
+            job.finished_at = timezone.now()
+            job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
+            AuditEvent.objects.create(
+                event_type='job.cancelled', title='Job de politica ignorado',
+                description='A condicao deixou de ser atendida antes do despacho.',
+                endpoint=job.endpoint, actor_type=AuditEvent.ACTOR_SYSTEM,
+                actor_name='Sistema', metadata={'job_id': str(job.pk),
+                    'occurrence_id': str(occurrence.pk), 'reason': reason})
+        raise AutomationDispatchDeferred('execution_policy_condition_changed')
 
 
 def reevaluate_waiting_policy_occurrences(now=None, limit=100):
@@ -554,7 +681,7 @@ def reevaluate_waiting_policy_occurrences(now=None, limit=100):
     now = now or timezone.now()
     ids = list(AutomationOccurrence.objects.filter(
         definition__intelligent_policy__isnull=False,
-        definition__state='active', status='waiting_condition',
+        definition__state__in=('active', 'finished'), status__in=('waiting_condition', 'waiting_online'),
     ).order_by('scheduled_for', 'created_at').values_list('pk', flat=True)[:limit])
     processed = 0
     for occurrence_id in ids:
@@ -565,7 +692,7 @@ def reevaluate_waiting_policy_occurrences(now=None, limit=100):
         try:
             with transaction.atomic():
                 database_budget()
-                query = AutomationDefinition.objects.filter(pk=ref['definition_id'], state='active')
+                query = AutomationDefinition.objects.filter(pk=ref['definition_id'], state__in=('active', 'finished'))
                 definition = (query.select_for_update(skip_locked=True).first()
                               if connection.features.has_select_for_update_skip_locked
                               else query.select_for_update().first())

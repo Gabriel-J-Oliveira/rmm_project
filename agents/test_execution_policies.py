@@ -28,7 +28,7 @@ class PolicyFixture:
         self.endpoint, self.token = AgentMachine.create_with_token(
             hostname='SYNTHETIC-POLICY', domain='isolated.invalid', machine_id=str(uuid.uuid4()),
             agent_version='synthetic-v2', last_seen_at=self.now)
-        InventorySnapshot.objects.create(machine=self.endpoint, collected_at=self.now,
+        InventorySnapshot.objects.create(machine=self.endpoint, collected_at=self.now, received_at=self.now,
             raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
                          'agent_version': self.endpoint.agent_version,
                          'agent': {'capabilities': ['jobs_protocol_v2']}})
@@ -214,6 +214,214 @@ class ExecutionPolicyTests(PolicyFixture, TestCase):
         self.assertEqual(AutomationOccurrence.objects.filter(definition=definition).count(), 1)
         self.assertFalse(AgentJob.objects.exists())
 
+    def test_action_change_blocks_and_audits_pending_occurrence_without_breaking_runner(self):
+        payload = self.policy_payload(trigger='recurring', schedule={'kind': 'interval', 'minutes': 30},
+            starts_at=(self.now + timedelta(minutes=1)).isoformat(), conditions={'operator': 'all', 'rules': [
+                {'signal': 'telemetry.cpu_percent', 'comparator': 'lt', 'value': 50}]})
+        policy, definition, _ = save_execution_policy(self.user, payload, now=self.now)
+        due = definition.next_due_at
+        with mock.patch('agents.execution_policies.evaluate_conditions', return_value={
+                'state': 'indeterminate', 'operator': 'all', 'evaluated_at': due.isoformat(), 'rules': []}):
+            scheduler_round(now=due)
+        occurrence = AutomationOccurrence.objects.get(definition=definition)
+        revised = self.policy_payload(trigger='recurring', schedule={'kind': 'interval', 'minutes': 30},
+            starts_at=(self.now + timedelta(minutes=1)).isoformat(), action_id='force_inventory', parameters={})
+        save_execution_policy(self.user, revised, policy_id=policy.pk,
+                              expected_revision=definition.revision, now=self.now)
+        occurrence.refresh_from_db()
+        self.assertEqual((occurrence.status, occurrence.reason), ('blocked', 'policy_action_changed'))
+        self.assertTrue(AuditEvent.objects.filter(event_type='execution_policy.occurrence_invalidated',
+            metadata__occurrence_id=str(occurrence.pk), metadata__reason='policy_action_changed').exists())
+        self.assertEqual(reevaluate_waiting_policy_occurrences(now=due + timedelta(minutes=1)), 0)
+        self.assertFalse(AgentJob.objects.exists())
+
+    def test_removed_endpoint_blocks_only_its_pending_occurrence(self):
+        second, _ = AgentMachine.create_with_token(hostname='SYNTHETIC-POLICY-SCOPE', domain='isolated.invalid',
+            machine_id=str(uuid.uuid4()), agent_version='synthetic-v2', last_seen_at=self.now)
+        InventorySnapshot.objects.create(machine=second, collected_at=self.now, received_at=self.now,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': second.machine_id,
+                'agent_version': second.agent_version, 'agent': {'capabilities': ['jobs_protocol_v2']}})
+        payload = self.policy_payload(trigger='recurring', schedule={'kind': 'interval', 'minutes': 30},
+            starts_at=(self.now + timedelta(minutes=1)).isoformat(), endpoint_ids=[str(self.endpoint.pk), str(second.pk)],
+            conditions={'operator': 'all', 'rules': [{'signal': 'telemetry.cpu_percent', 'comparator': 'lt', 'value': 50}]})
+        policy, definition, _ = save_execution_policy(self.user, payload, now=self.now)
+        due = definition.next_due_at
+        with mock.patch('agents.execution_policies.evaluate_conditions', return_value={
+                'state': 'indeterminate', 'operator': 'all', 'evaluated_at': due.isoformat(), 'rules': []}):
+            scheduler_round(now=due)
+        removed = AutomationOccurrence.objects.get(definition=definition, endpoint=self.endpoint)
+        revised = self.policy_payload(trigger='recurring', schedule={'kind': 'interval', 'minutes': 30},
+            starts_at=(self.now + timedelta(minutes=1)).isoformat(), endpoint_ids=[str(second.pk)],
+            conditions={'operator': 'all', 'rules': [{'signal': 'telemetry.cpu_percent', 'comparator': 'lt', 'value': 50}]})
+        save_execution_policy(self.user, revised, policy_id=policy.pk,
+                              expected_revision=definition.revision, now=self.now)
+        removed.refresh_from_db()
+        retained = AutomationOccurrence.objects.get(definition=definition, endpoint=second)
+        self.assertEqual((removed.status, removed.reason), ('blocked', 'policy_scope_changed'))
+        self.assertEqual(retained.status, 'waiting_condition')
+
+    def test_original_operator_and_window_survive_owner_and_validity_edit(self):
+        payload = self.policy_payload(trigger='recurring', schedule={'kind': 'interval', 'minutes': 30},
+            starts_at=(self.now + timedelta(minutes=1)).isoformat(), conditions={'operator': 'all', 'rules': [
+                {'signal': 'telemetry.cpu_percent', 'comparator': 'lt', 'value': 50}]})
+        policy, definition, _ = save_execution_policy(self.user, payload, now=self.now)
+        due = definition.next_due_at
+        indeterminate = {'state': 'indeterminate', 'operator': 'all', 'evaluated_at': due.isoformat(), 'rules': []}
+        with mock.patch('agents.execution_policies.evaluate_conditions', return_value=indeterminate):
+            scheduler_round(now=due)
+        occurrence = AutomationOccurrence.objects.get(definition=definition)
+        original_expiry = occurrence.expires_at
+        editor = get_user_model().objects.create_superuser('policy-editor', password='synthetic-only')
+        revised = self.policy_payload(trigger='recurring', schedule={'kind': 'interval', 'minutes': 30},
+            starts_at=(self.now + timedelta(minutes=1)).isoformat(), window_seconds=120,
+            conditions={'operator': 'all', 'rules': [{'signal': 'endpoint.online', 'comparator': 'eq', 'value': True}]})
+        save_execution_policy(editor, revised, policy_id=policy.pk,
+                              expected_revision=definition.revision, now=self.now)
+        with mock.patch('agents.execution_policies.evaluate_conditions', return_value={
+                'state': 'met', 'operator': 'all', 'evaluated_at': (due + timedelta(minutes=1)).isoformat(), 'rules': []}):
+            reevaluate_waiting_policy_occurrences(now=due + timedelta(minutes=1))
+        occurrence.refresh_from_db()
+        job = AgentJob.objects.get()
+        self.assertEqual(occurrence.expires_at, original_expiry)
+        self.assertEqual(occurrence.snapshot['owner_id'], self.user.pk)
+        self.assertEqual(job.created_by, self.user.get_username())
+        self.assertEqual(job.expires_at, original_expiry)
+        self.assertEqual(job.payload, {'max_lines': 20})
+
+    def test_condition_change_at_pull_waits_and_reuses_same_job_after_recovery(self):
+        from django.urls import reverse
+        policy, definition, _ = self.create_policy(conditions={'operator': 'all', 'rules': [
+            {'signal': 'endpoint.online', 'comparator': 'eq', 'value': True}]})
+        met = {'state': 'met', 'operator': 'all', 'evaluated_at': self.now.isoformat(), 'rules': []}
+        with mock.patch('agents.execution_policies.evaluate_conditions', return_value=met):
+            result = run_execution_policy(self.user, policy.pk, definition.revision, str(uuid.uuid4()), self.now)[0]
+        job = AgentJob.objects.get(pk=result['job_id'])
+        false_condition = {'state': 'not_met', 'operator': 'all', 'evaluated_at': self.now.isoformat(), 'rules': []}
+        with mock.patch('agents.execution_policies.evaluate_conditions', return_value=false_condition):
+            pulled = self.client.get(reverse('agent-jobs-pull'), HTTP_AUTHORIZATION='Bearer ' + self.token,
+                                     HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+        self.assertEqual(pulled.json()['jobs'], [])
+        occurrence = job.automation_occurrence
+        occurrence.refresh_from_db(); job.refresh_from_db()
+        self.assertEqual((occurrence.status, job.status), ('waiting_condition', AgentJob.STATUS_QUEUED))
+        true_condition = {'state': 'met', 'operator': 'all', 'evaluated_at': (self.now + timedelta(minutes=1)).isoformat(), 'rules': []}
+        with mock.patch('agents.execution_policies.evaluate_conditions', return_value=true_condition):
+            self.assertEqual(reevaluate_waiting_policy_occurrences(now=self.now + timedelta(minutes=1)), 1)
+        occurrence.refresh_from_db(); job.refresh_from_db()
+        self.assertEqual(occurrence.job_id, job.pk)
+        self.assertEqual(AgentJob.objects.count(), 1)
+        self.assertEqual(occurrence.status, 'enqueued')
+        with mock.patch('agents.execution_policies.evaluate_conditions', return_value=true_condition):
+            pulled = self.client.get(reverse('agent-jobs-pull'), HTTP_AUTHORIZATION='Bearer ' + self.token,
+                                     HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+        self.assertEqual([row['id'] for row in pulled.json()['jobs']], [str(job.pk)])
+
+    def test_ignore_condition_at_pull_cancels_queued_job_without_retry(self):
+        from django.urls import reverse
+        policy, definition, _ = self.create_policy(condition_handling='ignore', conditions={'operator': 'all', 'rules': [
+            {'signal': 'endpoint.online', 'comparator': 'eq', 'value': True}]})
+        met = {'state': 'met', 'operator': 'all', 'evaluated_at': self.now.isoformat(), 'rules': []}
+        with mock.patch('agents.execution_policies.evaluate_conditions', return_value=met):
+            result = run_execution_policy(self.user, policy.pk, definition.revision, str(uuid.uuid4()), self.now)[0]
+        with mock.patch('agents.execution_policies.evaluate_conditions', return_value={
+                'state': 'not_met', 'operator': 'all', 'evaluated_at': self.now.isoformat(), 'rules': []}):
+            pulled = self.client.get(reverse('agent-jobs-pull'), HTTP_AUTHORIZATION='Bearer ' + self.token,
+                                     HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+        self.assertEqual(pulled.json()['jobs'], [])
+        occurrence = AutomationOccurrence.objects.get(pk=result['id'])
+        job = AgentJob.objects.get(pk=result['job_id'])
+        self.assertEqual((occurrence.status, job.status, job.error_code),
+                         ('skipped', AgentJob.STATUS_CANCELLED, 'POLICY_CONDITION_NOT_MET'))
+
+    def test_pause_defers_dispatch_and_resume_delivers_same_job(self):
+        from django.urls import reverse
+        policy, definition, _ = self.create_policy()
+        result = run_execution_policy(self.user, policy.pk, definition.revision, str(uuid.uuid4()), self.now)[0]
+        control_execution_policy(self.user, policy.pk, 'pause', definition.revision)
+        paused = self.client.get(reverse('agent-jobs-pull'), HTTP_AUTHORIZATION='Bearer ' + self.token,
+                                 HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+        job = AgentJob.objects.get(pk=result['job_id'])
+        self.assertEqual(paused.json()['jobs'], [])
+        self.assertEqual(job.status, AgentJob.STATUS_QUEUED)
+        definition.refresh_from_db()
+        control_execution_policy(self.user, policy.pk, 'resume', definition.revision)
+        resumed = self.client.get(reverse('agent-jobs-pull'), HTTP_AUTHORIZATION='Bearer ' + self.token,
+                                  HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+        self.assertEqual([row['id'] for row in resumed.json()['jobs']], [str(job.pk)])
+
+    def test_offline_wait_does_not_create_job_or_consume_concurrency_slot(self):
+        first, _ = AgentMachine.create_with_token(hostname='SYNTHETIC-OFFLINE', domain='isolated.invalid',
+            machine_id=str(uuid.uuid4()), agent_version='synthetic-v2', last_seen_at=self.now - timedelta(hours=1))
+        second, _ = AgentMachine.create_with_token(hostname='SYNTHETIC-ONLINE', domain='isolated.invalid',
+            machine_id=str(uuid.uuid4()), agent_version='synthetic-v2', last_seen_at=self.now)
+        for endpoint in (first, second):
+            InventorySnapshot.objects.create(machine=endpoint, collected_at=self.now, received_at=self.now,
+                raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                    'agent_version': endpoint.agent_version, 'agent': {'capabilities': ['jobs_protocol_v2']}})
+        policy, definition, _ = save_execution_policy(self.user, self.policy_payload(
+            trigger='recurring', schedule={'kind': 'interval', 'minutes': 30},
+            starts_at=(self.now + timedelta(minutes=1)).isoformat(),
+            endpoint_ids=[str(first.pk), str(second.pk)], concurrency_limit=1, offline_policy='wait'), now=self.now)
+        due = definition.next_due_at
+        scheduler_round(now=due)
+        offline_occurrence = AutomationOccurrence.objects.get(definition=definition, endpoint=first)
+        online_occurrence = AutomationOccurrence.objects.get(definition=definition, endpoint=second)
+        self.assertEqual((offline_occurrence.status, offline_occurrence.reason), ('waiting_online', 'endpoint_offline'))
+        self.assertEqual(online_occurrence.status, 'enqueued')
+        self.assertEqual(AgentJob.objects.count(), 1)
+
+    def test_last_recurring_occurrence_can_dispatch_after_schedule_finishes(self):
+        payload = self.policy_payload(trigger='recurring', schedule={'kind': 'interval', 'minutes': 15},
+            starts_at=(self.now + timedelta(minutes=1)).isoformat(),
+            ends_at=(self.now + timedelta(minutes=1)).isoformat())
+        policy, definition, _ = save_execution_policy(self.user, payload, now=self.now)
+        due = definition.next_due_at
+        scheduler_round(now=due)
+        definition.refresh_from_db()
+        occurrence = AutomationOccurrence.objects.get(definition=definition)
+        job = AgentJob.objects.get()
+        self.assertEqual(definition.state, 'finished')
+        with mock.patch('agents.execution_policies.timezone.now', return_value=due + timedelta(seconds=1)):
+            revalidate_policy_dispatch(job, occurrence)
+        self.assertEqual(job.status, AgentJob.STATUS_QUEUED)
+
+    def test_telemetry_and_inventory_require_current_endpoint_identity_evidence(self):
+        from .execution_policies import _read_signal
+        from .models import EndpointPerformanceSample
+        heartbeat = InventorySnapshot.objects.get(machine=self.endpoint)
+        heartbeat.raw_payload['machine_id'] = 'stale-other-machine'
+        heartbeat.save(update_fields=['raw_payload'])
+        sample_time = self.now - timedelta(minutes=1)
+        EndpointPerformanceSample.objects.create(endpoint=self.endpoint, sample_id=uuid.uuid4(),
+            schema_version=2, resolution_seconds=60, window_end_at=sample_time, collected_at=sample_time,
+            collection_duration_ms=10, cpu_percent=10, memory_used_percent=30)
+        telemetry = _read_signal(self.endpoint, 'telemetry.cpu_percent', self.now)
+        self.assertEqual((telemetry['state'], telemetry['reason']), ('indeterminate', 'endpoint_identity_unconfirmed'))
+        inventory = _read_signal(self.endpoint, 'inventory.disk_min_free_percent', self.now)
+        self.assertEqual((inventory['state'], inventory['reason']),
+                         ('indeterminate', 'endpoint_identity_unconfirmed'))
+
+        heartbeat.raw_payload['machine_id'] = self.endpoint.machine_id
+        heartbeat.save(update_fields=['raw_payload'])
+        observation_time = self.now - timedelta(minutes=1)
+        inventory_snapshot = InventorySnapshot.objects.create(
+            machine=self.endpoint, collected_at=observation_time, received_at=self.now,
+            disks=[{'size_bytes': 1000, 'free_bytes': 300}],
+            raw_payload={
+                'snapshot_source': 'collection', 'machine_id': self.endpoint.machine_id,
+                'agent_version': self.endpoint.agent_version,
+                'collections': {'disk': {'collected_at': observation_time.isoformat()}},
+                'inventory_observations': {'disk': {'status': 'success'}},
+            })
+        disk = _read_signal(self.endpoint, 'inventory.disk_min_free_percent', self.now)
+        self.assertEqual((disk['state'], disk.get('value')), ('known', 30.0), disk)
+
+        inventory_snapshot.raw_payload['machine_id'] = 'stale-other-machine'
+        inventory_snapshot.save(update_fields=['raw_payload'])
+        disk = _read_signal(self.endpoint, 'inventory.disk_min_free_percent', self.now)
+        self.assertEqual(disk['state'], 'indeterminate')
+        self.assertNotEqual(disk.get('value'), 30.0)
+
     def test_ignore_condition_creates_audited_skipped_occurrence_without_job(self):
         payload = self.policy_payload(trigger='recurring', schedule={'kind': 'interval', 'minutes': 30},
             starts_at=(self.now + timedelta(minutes=1)).isoformat(), condition_handling='ignore',
@@ -271,10 +479,14 @@ class ExecutionPolicyTests(PolicyFixture, TestCase):
         occurrence = job.automation_occurrence
         false_condition = {'state': 'not_met', 'operator': 'all', 'evaluated_at': self.now.isoformat(), 'rules': []}
         with mock.patch('agents.execution_policies.evaluate_conditions', return_value=false_condition):
-            with self.assertRaisesMessage(ValueError, 'execution_policy_condition_changed'):
+            from .execution_policies import AutomationDispatchDeferred
+            with self.assertRaisesMessage(AutomationDispatchDeferred, 'execution_policy_condition_changed'):
                 revalidate_policy_dispatch(job, occurrence)
+        occurrence.refresh_from_db()
+        self.assertEqual(occurrence.status, 'waiting_condition')
+        self.assertEqual(AgentJob.objects.count(), 1)
         control_execution_policy(self.user, policy.pk, 'pause', definition.revision)
-        with self.assertRaisesMessage(ValueError, 'execution_policy_not_active'):
+        with self.assertRaises(AutomationDispatchDeferred):
             revalidate_policy_dispatch(job, occurrence)
 
     def test_non_technical_user_without_rbac_cannot_read_or_preview_policy_catalog(self):
@@ -328,6 +540,12 @@ class ExecutionPolicyTests(PolicyFixture, TestCase):
         detail = self.client.get(reverse('job-intelligent-policy-detail', args=[policy_id]))
         self.assertEqual(detail.status_code, 200)
         self.assertEqual(detail.json()['policies'][0]['revision'], 1)
+        legacy_update = self.client.post(reverse('job-automation-detail', args=[create.json()['policy']['definition_id']]),
+            data=__import__('json').dumps(self.policy_payload(name='Legacy route must not edit policy')),
+            content_type='application/json')
+        self.assertEqual(legacy_update.status_code, 404)
+        self.assertEqual(IntelligentExecutionPolicyRevision.objects.get(policy_id=policy_id).name_snapshot,
+                         self.policy_payload()['name'])
 
 
 @skipUnless(connection.vendor == 'postgresql', 'PostgreSQL transaction locking is required')
