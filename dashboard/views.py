@@ -2602,6 +2602,7 @@ def build_mock_endpoint_detail_context(pk):
         'can_view_printer_inventory': False,
         'can_request_printer_inventory': False,
         'printer_inventory': None,
+        'printer_inventory_collected_at': None,
         'printer_inventory_received_at': None,
         'printer_inventory_stale': True,
         'printer_inventory_preview': True,
@@ -3874,15 +3875,17 @@ def endpoint_detail(request, pk):
         context['can_view_printer_inventory'] and printer_user.has_perm('agents.add_agentjob')
     )
     context['printer_inventory'] = None
+    context['printer_inventory_collected_at'] = None
     context['printer_inventory_received_at'] = None
     context['printer_inventory_stale'] = True
     context['printer_inventory_preview'] = False
     if context['can_view_printer_inventory']:
         from agents.printer_inventory import get_saved_printer_inventory
-        context['printer_inventory'], context['printer_inventory_received_at'] = get_saved_printer_inventory(endpoint)
+        (context['printer_inventory'], context['printer_inventory_collected_at'],
+         context['printer_inventory_received_at']) = get_saved_printer_inventory(endpoint)
         context['printer_inventory_stale'] = bool(
-            not context['printer_inventory_received_at']
-            or context['printer_inventory_received_at'] < timezone.now() - timedelta(days=7)
+            not context['printer_inventory_collected_at']
+            or context['printer_inventory_collected_at'] < timezone.now() - timedelta(days=7)
         )
     context['winrm_recovery_available'] = bool(
         request.is_secure() and request.user.is_authenticated and request.user.is_active

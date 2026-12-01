@@ -5,6 +5,7 @@
 .printer-inventory__refresh { display:inline-flex; align-items:center; gap:8px; flex:0 0 auto; border:1px solid var(--border-color,#293241); border-radius:9px; padding:9px 12px; background:var(--surface-raised,#202938); color:var(--text-primary,#eef2f7); cursor:pointer; }
 .printer-inventory__refresh:disabled { opacity:.55; cursor:not-allowed; }
 .printer-inventory__message { display:flex; flex-wrap:wrap; gap:8px 16px; margin:10px 0; color:var(--text-muted,#8792a2); font-size:.88rem; }
+.printer-inventory__scope-note { margin:8px 0 12px; color:var(--text-muted,#8792a2); font-size:.8rem; line-height:1.5; }
 .printer-inventory__facts { display:flex; flex-wrap:wrap; gap:8px 20px; margin:12px 0; font-size:.86rem; }
 .printer-inventory__facts strong { color:var(--text-primary,#eef2f7); }
 .printer-inventory__table-wrap { box-sizing:border-box; min-width:0; width:100%; max-width:100%; overflow-x:auto; overflow-y:hidden; border:1px solid var(--border-color,#293241); border-radius:10px; }

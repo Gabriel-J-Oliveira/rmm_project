@@ -1,16 +1,20 @@
 """Authenticated read-only printer inventory requests for one endpoint."""
 import uuid
+from datetime import timedelta
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from config.authz import is_nightowl_technical_user
-from .internal_jobs import create_internal_job, internal_capability, required_internal_capability, validate_internal_completion
+from .internal_jobs import (create_internal_job, internal_capability, required_internal_capability,
+                            validate_internal_completion, validate_internal_payload)
 from .models import AgentJob, AgentMachine, InventorySnapshot
 
 FINAL_STATUSES = {AgentJob.STATUS_COMPLETED, AgentJob.STATUS_FAILED, AgentJob.STATUS_EXPIRED,
@@ -23,15 +27,51 @@ def get_saved_printer_inventory(endpoint):
         .exclude(raw_payload__collections__printer_inventory__isnull=True)
         .order_by('-received_at').first())
     if snapshot is None or not isinstance(snapshot.raw_payload, dict):
-        return None, None
+        return None, None, None
     collections = snapshot.raw_payload.get('collections')
     inventory = collections.get('printer_inventory') if isinstance(collections, dict) else None
     if not isinstance(inventory, dict):
-        return None, None
+        return None, None, snapshot.received_at
     if inventory.get('machine_id') != endpoint.machine_id:
         return {'collection_status': 'identity_mismatch', 'error_code': 'PRINTER_IDENTITY_CHANGED',
-                'printers': [], 'total_printers': 0}, snapshot.received_at
-    return inventory, snapshot.received_at
+                'printers': [], 'total_printers': 0}, None, snapshot.received_at
+    collected_at = parse_datetime(inventory.get('collected_at', '')) if isinstance(inventory.get('collected_at'), str) else None
+    if (collected_at is None or not timezone.is_aware(collected_at)
+            or collected_at > timezone.now() + timedelta(minutes=5)):
+        return {'collection_status': 'failed', 'error_code': 'PRINTER_TIMESTAMP_INVALID',
+                'printers': [], 'total_printers': 0}, None, snapshot.received_at
+    return inventory, collected_at, snapshot.received_at
+
+
+def validate_printer_inventory_dispatch(job, endpoint, *, protocol_v2):
+    """Revalidate the original operator, identity and current authorization at pull time."""
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    if job.job_type != AgentJob.TYPE_COLLECT_PRINTERS or job.endpoint_id != endpoint.pk:
+        raise ValueError('printer_job_binding_invalid')
+    if not protocol_v2:
+        raise ValueError('printer_jobs_v2_required')
+    try:
+        validate_internal_payload(job.job_type, payload)
+    except ValueError as exc:
+        raise ValueError('printer_payload_invalid') from exc
+    machine_id = str(endpoint.machine_id or '')
+    if not machine_id or payload.get('endpoint_machine_id') != machine_id:
+        raise ValueError('printer_identity_changed')
+    if AgentMachine.objects.filter(machine_id__iexact=machine_id).count() != 1:
+        raise ValueError('printer_identity_ambiguous')
+    if (not endpoint.is_active or endpoint.has_terminal_lifecycle
+            or endpoint.status != AgentMachine.STATUS_ONLINE):
+        raise ValueError('printer_endpoint_lifecycle_changed')
+    operator = get_user_model().objects.filter(username=job.created_by).first()
+    if not _operator_allowed(operator, create=True):
+        raise ValueError('printer_operator_authorization_revoked')
+    if not getattr(settings, 'NIGHTOWL_PRINTER_INVENTORY_ENABLED', False):
+        raise ValueError('printer_collection_disabled')
+    if not internal_capability(endpoint, required_internal_capability(job.job_type, payload)):
+        raise ValueError('printer_capability_unconfirmed')
+    if not (internal_capability(endpoint, 'jobs_protocol_v2')
+            or internal_capability(endpoint, 'job_protocol_v2')):
+        raise ValueError('printer_jobs_v2_unconfirmed')
 
 
 def _private(response):
@@ -100,10 +140,11 @@ class PrinterInventoryView(APIView):
             return _private(Response(response))
 
         allowed, reason = _availability(endpoint)
-        saved, received_at = get_saved_printer_inventory(endpoint)
+        saved, collected_at, received_at = get_saved_printer_inventory(endpoint)
         return _private(Response({'available': allowed, 'reason_code': reason,
             'can_request': bool(request.user.has_perm('agents.add_agentjob')),
             'machine_id': endpoint.machine_id, 'inventory': saved,
+            'collected_at': collected_at.isoformat() if saved and collected_at else None,
             'received_at': received_at.isoformat() if saved and received_at else None}))
 
     def post(self, request, endpoint_id):

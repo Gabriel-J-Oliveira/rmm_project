@@ -34,6 +34,15 @@ internal static class WindowsPrinterInventoryCollector
             $driverVersion = if ($driver -and $driver.PSObject.Properties['DriverVersion']) { $driver.DriverVersion } elseif ($driver -and $driver.PSObject.Properties['Version']) { $driver.Version } else { $null }
             $portName = [string]$printer.PortName
             $port = $ports | Where-Object { $_.Name -eq $portName } | Select-Object -First 1
+            $providerType = if ($printer.PSObject.Properties['Type']) { [string]$printer.Type } else { '' }
+            $computerName = if ($printer.PSObject.Properties['ComputerName']) { [string]$printer.ComputerName } else { '' }
+            $isRemoteConnection = $providerType -match '(?i)connection'
+            $isLocalQueue = $providerType -match '(?i)^local$'
+            $queueType = if ($isRemoteConnection) { 'remote_connection' }
+              elseif ($isLocalQueue -and ($printer.Shared -or $printer.ShareName)) { 'local_shared' }
+              elseif ($isLocalQueue) { 'local' }
+              else { 'unknown' }
+            $server = if ($isRemoteConnection) { clip $computerName 128 } else { $null }
             $queueState = switch ([string]$printer.PrinterStatus) {
               'Normal' { 'ready' } 'Printing' { 'printing' } 'Paused' { 'paused' }
               'Error' { 'error' } 'Offline' { 'error' } 'PaperOut' { 'error' }
@@ -42,8 +51,8 @@ internal static class WindowsPrinterInventoryCollector
             $type = if ($printer.Shared) { 'shared' } elseif ($printer.Local) { 'local' } else { 'unknown' }
             $protocol = if ($null -ne $port -and $null -ne $port.Protocol) { [string]$port.Protocol } else { $null }
             $rows += [pscustomobject]@{
-              name = (clip $printer.Name 128); queue_type = $type
-              server = (clip $printer.ComputerName 128); share_name = (clip $printer.ShareName 128)
+              name = (clip $printer.Name 128); queue_type = $queueType
+              server = $server; share_name = (clip $printer.ShareName 128)
               driver = @{ name=(clip $printer.DriverName 128); version=(clip $driverVersion 40); architecture=(clip $driver.PrinterEnvironment 40); information_status=$(if ($driver) { 'available' } else { 'unavailable' }) }
               port = @{ name=(clip $portName 128); protocol=(clip $protocol 32); address=(clip $port.PrinterHostAddress 128); information_status=$(if ($port) { 'available' } else { 'unavailable' }) }
               queue_status = $queueState; context = 'machine'; gpo_origin = 'unknown'; default_status = 'unavailable'

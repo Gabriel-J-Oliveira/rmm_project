@@ -10,7 +10,8 @@ internal static class WindowsPrinterInventoryCollectorTests
         TestSourceUnavailableIsNotReportedAsAbsence();
         TestBoundsRemainExplicitlyPartial();
         TestJobIdentityIsBoundToAgent();
-        Console.WriteLine("Windows printer inventory collector tests passed (4 groups).");
+        TestGetPrinterProviderPropertiesWhenAvailable();
+        Console.WriteLine("Windows printer inventory collector tests passed (5 groups).");
     }
 
     private static void TestTypedReadOnlyOutputAndUnknownContext()
@@ -90,5 +91,32 @@ internal static class WindowsPrinterInventoryCollectorTests
         if (!policy.Prepare(config, valid).ShouldExecute)
             throw new InvalidOperationException("Valid, capability-gated printer inventory envelope was rejected.");
         try { if (Directory.Exists(statePath)) Directory.Delete(statePath, recursive: true); } catch { }
+    }
+
+    private static void TestGetPrinterProviderPropertiesWhenAvailable()
+    {
+        const string script = """
+            $available = $null -ne (Get-Command Get-Printer -ErrorAction SilentlyContinue)
+            $rows = @()
+            if ($available) { try { $rows = @(Get-Printer -ErrorAction Stop) } catch { $available = $false } }
+            $properties = @()
+            if ($available -and $rows.Count -gt 0) { $properties = @($rows[0].PSObject.Properties.Name) }
+            [pscustomobject]@{ available=$available; count=$rows.Count; properties=$properties }
+            """;
+        object? raw = WindowsInventoryCollector.RunPowerShellJson(script, 15);
+        if (raw is not Dictionary<string, object?> data || data.GetValueOrDefault("available") is not bool available)
+            throw new InvalidOperationException("Get-Printer provider probe did not return a typed result.");
+        if (!available || Convert.ToInt32(data.GetValueOrDefault("count")) == 0)
+        {
+            Console.WriteLine("Get-Printer Windows provider property probe skipped: provider unavailable or no queues present.");
+            return;
+        }
+        if (data.GetValueOrDefault("properties") is not List<object?> properties)
+            throw new InvalidOperationException("Get-Printer provider properties were not returned as a list.");
+        string[] names = properties.OfType<string>().ToArray();
+        string[] required = { "Name", "Type", "ComputerName", "Shared", "ShareName", "DriverName", "PortName", "PrinterStatus" };
+        string[] missing = required.Where(name => !names.Contains(name, StringComparer.OrdinalIgnoreCase)).ToArray();
+        if (missing.Length > 0)
+            throw new InvalidOperationException("Get-Printer provider is missing classification properties: " + string.Join(",", missing));
     }
 }

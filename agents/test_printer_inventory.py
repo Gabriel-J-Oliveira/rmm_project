@@ -14,12 +14,13 @@ from django.utils import timezone
 
 from .internal_jobs import create_internal_job, validate_internal_completion, validate_internal_payload
 from .models import AgentJob, AgentMachine, InventorySnapshot
+from .printer_inventory import get_saved_printer_inventory, validate_printer_inventory_dispatch
 from .printer_inventory_contract import validate_printer_inventory_result
 
 
 def printer_result(machine_id, *, rows=None, status='available', total=None, error=None):
     rows = rows if rows is not None else [{
-        'name': 'FollowMe Queue', 'queue_type': 'shared', 'server': 'print01.example.invalid',
+        'name': 'FollowMe Queue', 'queue_type': 'remote_connection', 'server': 'print01.example.invalid',
         'share_name': 'FollowMe',
         'driver': {'name': 'Vendor Driver', 'version': None, 'architecture': 'Windows x64', 'information_status': 'available'},
         'port': {'name': 'WSD-123', 'protocol': 'WSD', 'address': None, 'information_status': 'available'},
@@ -78,6 +79,35 @@ class PrinterInventoryContractTests(TestCase):
         page = self.client.get(reverse('endpoint-detail', args=[self.machine.pk]))
         self.assertContains(page, 'FollowMe Queue')
         self.assertContains(page, 'data-printer-refresh')
+        self.assertContains(page, 'contexto de serviço da máquina')
+        self.assertContains(page, 'Filas visíveis somente na sessão interativa do usuário não são consultadas')
+
+    def test_inventory_age_uses_collector_timestamp_not_backend_receipt(self):
+        collected_at = timezone.now() - timedelta(days=9)
+        inventory = printer_result(self.machine.machine_id)
+        inventory['collected_at'] = collected_at.isoformat()
+        snapshot = InventorySnapshot.objects.create(machine=self.machine, hostname=self.machine.hostname,
+            collected_at=collected_at, raw_payload={'machine_id': self.machine.machine_id,
+                'collections': {'printer_inventory': inventory}})
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['collected_at'], collected_at.isoformat())
+        self.assertGreater(snapshot.received_at, collected_at)
+        self.assertEqual(get_saved_printer_inventory(self.machine)[1], collected_at)
+        self.assertContains(self.client.get(reverse('endpoint-detail', args=[self.machine.pk])),
+            'Dados antigos (mais de 7 dias)')
+
+    def test_saved_evidence_for_previous_machine_identity_is_not_presented(self):
+        InventorySnapshot.objects.create(machine=self.machine, hostname=self.machine.hostname,
+            collected_at=timezone.now(), raw_payload={'machine_id': self.machine.machine_id,
+                'collections': {'printer_inventory': printer_result(self.machine.machine_id)}})
+        self.machine.machine_id = str(uuid.uuid4())
+        self.machine.save(update_fields=['machine_id'])
+        response = self.client.get(self.url)
+        self.assertEqual(response.json()['inventory']['collection_status'], 'identity_mismatch')
+        self.assertEqual(response.json()['inventory']['printers'], [])
+        self.assertIsNone(response.json()['collected_at'])
+        self.assertNotContains(self.client.get(reverse('endpoint-detail', args=[self.machine.pk])), 'FollowMe Queue')
 
     def test_identity_ambiguity_offline_and_missing_permission_block_request(self):
         duplicate, _ = AgentMachine.create_with_token(hostname='ANOTHER-HOST', machine_id=self.machine.machine_id,
@@ -157,6 +187,63 @@ class PrinterInventoryContractTests(TestCase):
         poll = self.client.get(reverse('printer-inventory-job', args=[self.machine.pk, job.pk]))
         self.assertEqual(poll.status_code, 200)
         self.assertEqual(poll.json()['inventory']['machine_id'], self.machine.machine_id)
+
+    def _pull_cancelled_printer_job(self, mutate=None, *, disable_flag=False):
+        job = create_internal_job(self.operator, self.machine.pk, AgentJob.TYPE_COLLECT_PRINTERS,
+            {'schema_version': 1, 'endpoint_machine_id': self.machine.machine_id}, request_id=str(uuid.uuid4()))
+        if mutate:
+            mutate()
+        with override_settings(NIGHTOWL_PRINTER_INVENTORY_ENABLED=not disable_flag):
+            response = self.agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+        job.refresh_from_db()
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()['jobs'])
+        self.assertEqual(job.status, AgentJob.STATUS_CANCELLED)
+        self.assertEqual(job.error_code, 'PRINTER_INVENTORY_AUTHORIZATION_REVOKED')
+        self.assertTrue(AgentJob.objects.filter(pk=job.pk).exists())
+
+    def test_pull_revalidates_flag_capability_and_protocol(self):
+        self._pull_cancelled_printer_job(disable_flag=True)
+        self._pull_cancelled_printer_job(lambda: self.heartbeat([]))
+        self.heartbeat()
+        job = create_internal_job(self.operator, self.machine.pk, AgentJob.TYPE_COLLECT_PRINTERS,
+            {'schema_version': 1, 'endpoint_machine_id': self.machine.machine_id}, request_id=str(uuid.uuid4()))
+        response = self.agent.get(reverse('agent-jobs-pull'))
+        job.refresh_from_db()
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()['jobs'])
+        self.assertEqual(job.status, AgentJob.STATUS_QUEUED)
+
+    def test_pull_revalidates_requester_permissions_identity_and_lifecycle(self):
+        def revoke_operator():
+            self.operator.is_superuser = False
+            self.operator.is_staff = False
+            self.operator.save(update_fields=['is_superuser', 'is_staff'])
+        self._pull_cancelled_printer_job(revoke_operator)
+        self.operator.is_superuser = True
+        self.operator.is_staff = True
+        self.operator.save(update_fields=['is_superuser', 'is_staff'])
+        self._pull_cancelled_printer_job(lambda: setattr(self.machine, 'machine_id', 'changed-id') or
+            self.machine.save(update_fields=['machine_id']))
+        self.machine.refresh_from_db()
+        self.heartbeat()
+        self._pull_cancelled_printer_job(lambda: AgentMachine.create_with_token(hostname='DUPLICATE',
+            machine_id=self.machine.machine_id, agent_version=self.machine.agent_version,
+            last_seen_at=timezone.now(), status=AgentMachine.STATUS_ONLINE))
+
+    def test_pull_cancels_job_after_terminal_lifecycle_and_dispatch_helper_accepts_valid_job(self):
+        job = create_internal_job(self.operator, self.machine.pk, AgentJob.TYPE_COLLECT_PRINTERS,
+            {'schema_version': 1, 'endpoint_machine_id': self.machine.machine_id})
+        validate_printer_inventory_dispatch(job, self.machine, protocol_v2=True)
+        self.machine.agent_lifecycle_status = 'uninstalled'
+        self.machine.save(update_fields=['agent_lifecycle_status'])
+        job.status = AgentJob.STATUS_QUEUED
+        job.save(update_fields=['status'])
+        response = self.agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
+        job.refresh_from_db()
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()['jobs'])
+        self.assertEqual(job.status, AgentJob.STATUS_CANCELLED)
 
 
 @override_settings(NIGHTOWL_PRINTER_INVENTORY_ENABLED=True)

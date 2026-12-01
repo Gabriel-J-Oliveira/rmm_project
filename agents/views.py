@@ -1708,12 +1708,31 @@ class AgentJobsPullView(APIView):
             elif (job.job_type in ('collect_services', AgentJob.TYPE_COLLECT_PRINTERS)
                   or (job.job_type == 'install_software'
                       and not (isinstance(job.payload, dict) and job.payload.get('schema_version') == 2))):
-                if job.job_type == AgentJob.TYPE_COLLECT_PRINTERS and not protocol_v2:
-                    continue
                 from .internal_jobs import validate_internal_payload, internal_capability, required_internal_capability
                 flag = ({'collect_services': 'NIGHTOWL_SERVICE_COLLECTION_ENABLED',
                          AgentJob.TYPE_COLLECT_PRINTERS: 'NIGHTOWL_PRINTER_INVENTORY_ENABLED'}
                         .get(job.job_type, 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED'))
+                if job.job_type == AgentJob.TYPE_COLLECT_PRINTERS:
+                    # Legacy pull clients cannot consume this typed job; leave
+                    # it queued for a v2 pull instead of changing its state.
+                    if not protocol_v2:
+                        continue
+                    from .printer_inventory import validate_printer_inventory_dispatch
+                    try:
+                        validate_printer_inventory_dispatch(job, machine, protocol_v2=protocol_v2)
+                    except ValueError as exc:
+                        job.status = AgentJob.STATUS_CANCELLED
+                        job.error_code = 'PRINTER_INVENTORY_AUTHORIZATION_REVOKED'
+                        job.error_message = str(exc)
+                        job.finished_at = now
+                        job.save(update_fields=['status', 'error_code', 'error_message', 'finished_at', 'updated_at'])
+                        create_audit_event(event_type='job.cancelled', title='Consulta de impressoras cancelada',
+                            description='A identidade, permissão, flag ou capability mudou antes do despacho.',
+                            severity=AuditEvent.SEVERITY_WARNING, actor_type=AuditEvent.ACTOR_SYSTEM,
+                            actor_name='Sistema', endpoint=machine,
+                            metadata={'job_id': str(job.pk), 'job_type': job.job_type,
+                                      'reason_code': str(exc)[:100]})
+                        continue
                 if job.job_type == 'collect_services':
                     from .service_collection_policy import service_collection_endpoint_allowed
                     allowed, _ = service_collection_endpoint_allowed(

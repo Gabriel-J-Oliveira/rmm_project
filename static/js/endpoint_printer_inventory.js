@@ -27,8 +27,13 @@
     node.textContent = text == null || text === '' ? 'Indisponível' : String(text);
     return node;
   };
+  const queueTypeLabel = value => ({
+    local: 'Fila local', shared: 'Compartilhamento (origem legada não especificada)',
+    local_shared: 'Fila local compartilhada', remote_connection: 'Conexão com servidor remoto',
+    unknown: 'Origem indisponível'
+  }[value] || 'Origem indisponível');
   const small = (text) => el('small', text);
-  function renderInventory(data, receivedAt) {
+  function renderInventory(data, collectedAt) {
     if (!data || !rows) return;
     rows.replaceChildren();
     const list = Array.isArray(data.printers) ? data.printers : [];
@@ -36,7 +41,7 @@
       const tr = document.createElement('tr');
       const name = document.createElement('td'); name.append(el('strong', printer.name));
       if (printer.share_name) name.append(small('Compartilhamento: ' + printer.share_name));
-      const origin = document.createElement('td'); origin.append(document.createTextNode(printer.queue_type || 'desconhecido'));
+      const origin = document.createElement('td'); origin.append(document.createTextNode(queueTypeLabel(printer.queue_type)));
       if (printer.server) origin.append(small('Servidor: ' + printer.server));
       const driver = document.createElement('td'); driver.append(document.createTextNode(printer.driver?.name || 'Indisponível'));
       driver.append(small('Versão: ' + (printer.driver?.version || 'indisponível') + ' · ' + (printer.driver?.architecture || 'arquitetura indisponível')));
@@ -60,9 +65,9 @@
       failed: 'A última coleta falhou (' + (data.error_code || 'sem código detalhado') + ').',
       partial: 'Coleta parcial: ' + list.length + ' de ' + data.total_printers + ' filas. ' + (data.error_code || 'informações incompletas.')
     }[data.collection_status] || 'Estado do inventário desconhecido.';
-    const ageMs = receivedAt ? Date.now() - new Date(receivedAt).getTime() : 0;
-    const stale = receivedAt && Number.isFinite(ageMs) && ageMs > 7 * 24 * 60 * 60 * 1000;
-    setMessage(statusText + (receivedAt ? ' Última coleta: ' + new Date(receivedAt).toLocaleString() +
+    const ageMs = collectedAt ? Date.now() - new Date(collectedAt).getTime() : 0;
+    const stale = collectedAt && Number.isFinite(ageMs) && ageMs > 7 * 24 * 60 * 60 * 1000;
+    setMessage(statusText + (collectedAt ? ' Última coleta: ' + new Date(collectedAt).toLocaleString() +
       (stale ? ' · Dados antigos (mais de 7 dias).' : ' · Dados recentes.') : ''));
   }
   async function json(url, options) {
@@ -75,7 +80,7 @@
     if (!canRefresh || !refresh) return;
     try {
       const data = await json(apiUrl, { method: 'GET' });
-      if (data.inventory) renderInventory(data.inventory, data.received_at);
+      if (data.inventory) renderInventory(data.inventory, data.collected_at);
       refresh.disabled = !data.available;
       refresh.title = data.available ? 'Solicitar coleta somente leitura' : (errors[data.reason_code] || 'Consulta indisponível.');
       if (!data.available && data.reason_code) setMessage(errors[data.reason_code] || 'Consulta indisponível (' + data.reason_code + ').');
@@ -90,7 +95,7 @@
     while (Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 1500));
       const state = await json(statusUrl, { method: 'GET' });
-      if (state.inventory) { renderInventory(state.inventory, state.finished_at); return; }
+      if (state.inventory) { renderInventory(state.inventory, state.inventory.collected_at); return; }
       if (['failed','expired','cancelled','timed_out','unsupported','invalid_parameters','interrupted'].includes(state.status)) {
         setMessage('Coleta não concluída: ' + (state.error_code || state.status) + '.'); return;
       }

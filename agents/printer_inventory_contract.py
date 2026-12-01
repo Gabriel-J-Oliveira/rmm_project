@@ -9,7 +9,9 @@ MAX_PRINTERS = 200
 MAX_RESULT_BYTES = 60 * 1024
 _STATUSES = {'available', 'not_present', 'unavailable', 'partial', 'failed'}
 _INFO_STATES = {'available', 'unavailable', 'not_present', 'unknown'}
-_QUEUE_TYPES = {'local', 'shared', 'unknown'}
+# `shared` remains accepted for already queued v1 contracts. New collectors use
+# provider Type to distinguish a local shared queue from a server connection.
+_QUEUE_TYPES = {'local', 'shared', 'local_shared', 'remote_connection', 'unknown'}
 
 
 def validate_printer_inventory_result(job, output):
