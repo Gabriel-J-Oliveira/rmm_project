@@ -33,6 +33,7 @@ from dashboard import software_publisher_views
 from dashboard import software_campaign_views
 from agents import software_operation_views
 from dashboard import fleet_views
+from dashboard import stable_coverage_views
 from config import views as config_views
 from tickets import views as ticket_views
 
@@ -50,6 +51,9 @@ urlpatterns = [
     path('api/agent/rollout-campaigns/<uuid:pk>/', fleet_views.rollout_detail, name='api-rollout-detail'),
     path('api/agent/rollout-campaigns/<uuid:pk>/actions/', fleet_views.rollout_control, name='api-rollout-actions'),
     path('api/agent/rollout-campaigns/<uuid:pk>/waves/<uuid:wave_id>/actions/', fleet_views.rollout_control, name='api-rollout-wave-actions'),
+    path('api/agent/stable-coverage/', stable_coverage_views.stable_coverage_data, name='api-stable-coverage'),
+    path('api/agent/stable-coverage/<uuid:release_id>/rounds/', stable_coverage_views.stable_coverage_rounds, name='api-stable-coverage-rounds'),
+    path('api/agent/stable-coverage/<uuid:release_id>/targets/<uuid:target_id>/attempts/', stable_coverage_views.stable_coverage_attempts, name='api-stable-coverage-attempts'),
     path('agent-rollouts/', fleet_views.rollout_operations, name='agent-rollouts'),
     path('api/endpoints/<str:pk>/', dashboard_views.endpoint_detail_data, name='api-endpoint-detail'),
     path('api/deployments/windows/', dashboard_views.deployment_create, name='api-deployment-create'),

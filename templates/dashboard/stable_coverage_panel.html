@@ -1,0 +1,35 @@
+<section id="stable-coverage-panel" role="tabpanel" aria-labelledby="tab-stable-coverage" hidden>
+    <div class="stable-toolbar">
+        <label>Release Stable<select data-stable-release aria-label="Selecionar release Stable"><option value="">Carregando releases...</option></select></label>
+        <button type="button" class="btn-secondary" data-stable-refresh title="Atualizar cobertura"><i data-lucide="refresh-cw"></i><span>Atualizar</span></button>
+    </div>
+    <p data-stable-status class="stable-status" role="status" aria-live="polite">Selecione Cobertura Stable para carregar o escopo observado.</p>
+    <div data-stable-content hidden>
+        <p class="stable-scope-note">Escopo observado nas campanhas e rodadas persistidas; não representa inventário completo em tempo real.</p>
+        <div class="stable-summary" data-stable-summary></div>
+        <div class="stable-progress" aria-label="Distribuição dos endpoints observados">
+            <div data-stable-segments class="stable-segments"></div>
+        </div>
+        <div data-stable-facets class="stable-facets" aria-label="Filtrar por estado"></div>
+        <details class="stable-rounds">
+            <summary>Rodadas complementares</summary>
+            <div class="table-wrap"><table><thead><tr><th>Rodada</th><th>Avaliada em</th><th>Escopo</th><th>Campanha executora</th><th>Hash</th><th>Ação</th></tr></thead><tbody data-stable-rounds></tbody></table></div>
+            <div class="stable-pagination" data-round-pagination></div>
+        </details>
+        <div class="stable-filters">
+            <label>Buscar endpoint<input type="search" data-filter-query autocomplete="off"></label>
+            <label>Estado<select data-filter-state><option value="">Todos</option></select></label>
+            <label>Motivo<select data-filter-reason><option value="">Todos</option></select></label>
+            <label>Versão<input data-filter-version autocomplete="off"></label>
+            <label>Heartbeat<select data-filter-heartbeat><option value="">Todos</option><option value="online">Online</option><option value="offline">Offline</option><option value="stale">Desatualizado</option><option value="unknown">Desconhecido</option></select></label>
+            <button type="button" class="btn-secondary" data-filter-apply>Aplicar filtros</button>
+        </div>
+        <div class="table-wrap stable-table-wrap"><table class="stable-table"><thead><tr><th>Endpoint</th><th>Cobertura</th><th>Versão observada / atual</th><th>Heartbeat</th><th>Último contato</th><th>Motivo / próxima tentativa</th><th>Ações</th></tr></thead><tbody data-stable-items></tbody></table></div>
+        <div class="stable-pagination" data-stable-pagination></div>
+    </div>
+</section>
+<dialog class="stable-attempt-dialog" data-attempt-dialog aria-labelledby="attempt-title">
+    <header><h2 id="attempt-title">Histórico de tentativas</h2><button type="button" data-attempt-close aria-label="Fechar"><i data-lucide="x"></i></button></header>
+    <p data-attempt-status role="status"></p>
+    <div class="table-wrap"><table><thead><tr><th>Tentativa</th><th>Job</th><th>Execução</th><th>Resultado</th><th>Motivo</th><th>Próxima tentativa</th><th>Reconciliação</th></tr></thead><tbody data-attempt-items></tbody></table></div>
+</dialog>
