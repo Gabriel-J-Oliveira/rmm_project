@@ -373,7 +373,13 @@ def validate_software_operation_dispatch(job, *, endpoint=None, allow_dispatched
                      or package.execution_profile.get('schema_version') != 2))
             or not operation_is_configured(package.execution_profile, record.operation)):
         raise SoftwareOperationBlocked('software_package_authorization_changed')
-    if not getattr(settings, 'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', False):
+    # Feature flags gate creation of new remote executions. Once a job was
+    # actually sent, the agent still needs its immutable profile/artifact to
+    # finish that authorized operation even if an operator disables dispatch
+    # while the job is in flight. Identity, approval, publisher, permissions,
+    # expiry, and conflict checks below remain mandatory for both paths.
+    if (not allow_dispatched
+            and not getattr(settings, 'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', False)):
         raise SoftwareOperationBlocked('software_dispatch_not_enabled')
     # Campaign jobs are only dispatchable while their confirmed campaign is
     # actively running. This closes the gap where a queued job could be pulled
@@ -402,8 +408,9 @@ def validate_software_operation_dispatch(job, *, endpoint=None, allow_dispatched
             and job.status == AgentJob.STATUS_QUEUED
             and not job.dispatched_at
         )
-        if (not getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False)
-                or not getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED', False)
+        if ((not allow_dispatched and
+             (not getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False)
+              or not getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED', False)))
                 or (campaign.state != 'running' if not allow_dispatched else
                     campaign.state not in {'running', 'paused', 'cancel_requested'})
                 or campaign.scheduled_at > timezone.now()

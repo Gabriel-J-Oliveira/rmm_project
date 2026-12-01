@@ -1103,13 +1103,20 @@ class SoftwarePackageApiTests(TransactionTestCase):
                 job.refresh_from_db()
                 self.assertEqual(job.status, AgentJob.STATUS_SENT)
 
-                profile_response = agent.get(profile_url)
-                self.assertEqual(profile_response.status_code, 200, profile_response.content)
-                self.assertEqual(profile_response.json()['package_type'], kind)
-                artifact_response = agent.get(artifact_url)
-                self.assertEqual(artifact_response.status_code, 200)
-                self.assertEqual(b''.join(artifact_response.streaming_content), artifact_bytes)
-                artifact_response.close()
+                # Turning off dispatch flags stops new pulls; it must not
+                # strand an operation the agent has already received.
+                with override_settings(
+                    NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=False,
+                    NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=False,
+                    NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=False,
+                ):
+                    profile_response = agent.get(profile_url)
+                    self.assertEqual(profile_response.status_code, 200, profile_response.content)
+                    self.assertEqual(profile_response.json()['package_type'], kind)
+                    artifact_response = agent.get(artifact_url)
+                    self.assertEqual(artifact_response.status_code, 200)
+                    self.assertEqual(b''.join(artifact_response.streaming_content), artifact_bytes)
+                    artifact_response.close()
 
                 process_software_deployment_campaigns(dry_run=False)
                 target.refresh_from_db()
