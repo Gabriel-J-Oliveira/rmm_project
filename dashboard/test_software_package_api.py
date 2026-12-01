@@ -2140,7 +2140,17 @@ class SoftwarePackageConcurrencyTests(TransactionTestCase):
                 self.assertEqual(target.attempt_count, 1)
                 client = Client(HTTP_AUTHORIZATION=f'Bearer dispatch-race-{action}')
                 profile = client.get(reverse('agent-software-operation-profile', kwargs={'job_id': job.pk}))
-                self.assertEqual(profile.status_code, 200, profile.content)
+                if profile.status_code != 200:
+                    from agents.software_operation_contract import validate_software_operation_profile
+                    try:
+                        validate_software_operation_profile(endpoint, job.pk)
+                    except Exception as exc:
+                        code = getattr(exc, 'code', type(exc).__name__)
+                    else:
+                        code = 'profile_view_rejected_without_contract_error'
+                    self.fail(f'Already-dispatched campaign job lost profile access after {action}: '
+                              f'{code}; campaign={campaign.state}; target={target.state}; job={job.status}; '
+                              f'dispatched_at={job.dispatched_at}; response={profile.content!r}')
                 self.assertEqual(campaign.state, SoftwareDeploymentCampaign.STATE_PAUSED if action == 'pause'
                                  else SoftwareDeploymentCampaign.STATE_CANCEL_REQUESTED)
             else:
