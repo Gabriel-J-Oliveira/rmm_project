@@ -193,7 +193,9 @@ const {chromium} = require('playwright');
         await page.keyboard.press('Escape');
 
         await page.setViewportSize({width: 390, height: 844});
-        await campaignsTab.click();
+        assert.equal(await campaignsTab.getAttribute('aria-selected'), 'true',
+            'The selected campaigns panel remains active when switching to the mobile viewport');
+        await page.getByRole('heading', {name: 'Campanhas de software'}).waitFor();
         const endpointColumns = await page.locator('[data-campaign-endpoints]').evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
         assert.equal(endpointColumns, 1, 'Campaign endpoint selection must collapse to one mobile column');
         const campaignBounds = await page.locator('[data-software-root]').evaluate(node => ({width: node.clientWidth, scroll: node.scrollWidth}));

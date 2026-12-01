@@ -135,7 +135,11 @@ def _package_or_error(package_id, operation):
         package_uuid = uuid.UUID(str(package_id))
     except (ValueError, TypeError, AttributeError):
         raise SoftwareCampaignError('package_not_found', 404) from None
-    package = SoftwarePackageRecord.objects.select_for_update().select_related('approved_by', 'execution_profile_approved_by').filter(pk=package_uuid).first()
+    # Lock only the package row. The approver relations are nullable and
+    # PostgreSQL cannot lock the nullable side of their outer joins.
+    package = SoftwarePackageRecord.objects.select_for_update(of=('self',)).select_related(
+        'approved_by', 'execution_profile_approved_by',
+    ).filter(pk=package_uuid).first()
     if not package:
         raise SoftwareCampaignError('package_not_found', 404)
     if operation not in {'install', 'update', 'uninstall'}:
@@ -574,12 +578,20 @@ def _cancel_queued_target(target, now):
     job = target.current_job
     if not job or job.status != AgentJob.STATUS_QUEUED or job.dispatched_at:
         return False
-    job.status = AgentJob.STATUS_CANCELLED
-    job.error_code = 'SOFTWARE_CAMPAIGN_PAUSED' if target.campaign.state == SoftwareDeploymentCampaign.STATE_PAUSED else 'SOFTWARE_CAMPAIGN_CANCELLED'
-    job.error_message = 'Queued software job withdrawn before agent dispatch.'
-    job.finished_at = now
-    job.save(update_fields=['status', 'error_code', 'error_message', 'finished_at', 'updated_at'])
-    return True
+    error_code = ('SOFTWARE_CAMPAIGN_PAUSED'
+                  if target.campaign.state == SoftwareDeploymentCampaign.STATE_PAUSED
+                  else 'SOFTWARE_CAMPAIGN_CANCELLED')
+    # The target lock serializes campaign controls; the conditional UPDATE
+    # serializes against agent dispatch without locking a nullable joined row.
+    return AgentJob.objects.filter(
+        pk=job.pk, status=AgentJob.STATUS_QUEUED, dispatched_at__isnull=True,
+    ).update(
+        status=AgentJob.STATUS_CANCELLED,
+        error_code=error_code,
+        error_message='Queued software job withdrawn before agent dispatch.',
+        finished_at=now,
+        updated_at=now,
+    ) == 1
 
 
 def process_software_deployment_campaigns(*, limit=None, now=None, dry_run=None):
@@ -635,13 +647,13 @@ def process_software_deployment_campaigns(*, limit=None, now=None, dry_run=None)
                     campaign.state = SoftwareDeploymentCampaign.STATE_RUNNING
                     campaign.started_at = campaign.started_at or now
                     campaign.save(update_fields=['state', 'started_at'])
-            targets = list(campaign.targets.select_for_update().select_related('endpoint', 'current_job')
+            targets = list(campaign.targets.select_for_update(of=('self',)).select_related('endpoint', 'current_job')
                 .filter(state__in=[SoftwareDeploymentTarget.STATE_QUEUED, SoftwareDeploymentTarget.STATE_SENT,
                     SoftwareDeploymentTarget.STATE_RUNNING]).order_by('created_at', 'pk'))
             for target in targets:
                 _reconcile_target(target, now)
             if campaign.state == SoftwareDeploymentCampaign.STATE_CANCEL_REQUESTED:
-                for target in campaign.targets.select_for_update().select_related('current_job').filter(
+                for target in campaign.targets.select_for_update(of=('self',)).select_related('current_job').filter(
                         state=SoftwareDeploymentTarget.STATE_QUEUED):
                     if _cancel_queued_target(target, now):
                         attempt = target.attempts.filter(job_uuid_snapshot=target.current_job_id).first()
@@ -692,7 +704,7 @@ def process_software_deployment_campaigns(*, limit=None, now=None, dry_run=None)
             if not campaign_slots or not global_slots or admitted >= admission_limit:
                 _finish_campaign_if_done(campaign, now)
                 continue
-            ready_targets = list(campaign.targets.select_for_update().select_related('endpoint').filter(
+            ready_targets = list(campaign.targets.select_for_update(of=('self',)).select_related('endpoint').filter(
                 state=SoftwareDeploymentTarget.STATE_READY).order_by('created_at', 'pk')[:min(campaign_slots, global_slots, admission_limit - admitted)])
             for target in ready_targets:
                 if not global_slots or not campaign_slots or admitted >= admission_limit:
@@ -786,7 +798,7 @@ def change_software_campaign(actor, campaign_id, action, reason):
         campaign.paused_at = now
         campaign.save(update_fields=['state', 'paused_at'])
         _audit_campaign(campaign, actor.get_username(), 'software_campaign.paused', reason)
-        for target in campaign.targets.select_for_update().select_related('current_job').filter(state=SoftwareDeploymentTarget.STATE_QUEUED):
+        for target in campaign.targets.select_for_update(of=('self',)).select_related('current_job').filter(state=SoftwareDeploymentTarget.STATE_QUEUED):
             if _cancel_queued_target(target, now):
                 attempt = target.attempts.filter(job_uuid_snapshot=target.current_job_id).first()
                 if attempt:
@@ -805,7 +817,7 @@ def change_software_campaign(actor, campaign_id, action, reason):
         campaign.paused_at = None
         campaign.save(update_fields=['state', 'paused_at'])
         _audit_campaign(campaign, actor.get_username(), 'software_campaign.resumed', reason)
-        for target in campaign.targets.select_for_update().select_related('endpoint').filter(state__in=[
+        for target in campaign.targets.select_for_update(of=('self',)).select_related('endpoint').filter(state__in=[
                 SoftwareDeploymentTarget.STATE_READY, SoftwareDeploymentTarget.STATE_WAITING_ONLINE,
                 SoftwareDeploymentTarget.STATE_WAITING_CONFLICT, SoftwareDeploymentTarget.STATE_RETRY_WAIT]):
             endpoint = target.endpoint
@@ -824,7 +836,7 @@ def change_software_campaign(actor, campaign_id, action, reason):
         campaign.state = SoftwareDeploymentCampaign.STATE_CANCEL_REQUESTED
         campaign.save(update_fields=['state'])
         _audit_campaign(campaign, actor.get_username(), 'software_campaign.cancel_requested', reason)
-        for target in campaign.targets.select_for_update().select_related('current_job').filter(state=SoftwareDeploymentTarget.STATE_QUEUED):
+        for target in campaign.targets.select_for_update(of=('self',)).select_related('current_job').filter(state=SoftwareDeploymentTarget.STATE_QUEUED):
             if _cancel_queued_target(target, now):
                 attempt = target.attempts.filter(job_uuid_snapshot=target.current_job_id).first()
                 if attempt:
