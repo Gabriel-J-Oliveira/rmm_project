@@ -1,0 +1,28 @@
+body.page-software .printer-profile-safety{margin:0 0 15px;padding:12px 15px;border:1px solid var(--border);border-radius:12px;background:var(--card-hover);color:var(--text-secondary);font-size:.88rem;line-height:1.5}
+body.page-software .printer-profile-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+body.page-software .printer-profile-card{min-width:0;padding:17px;border:1px solid var(--border);border-radius:15px;background:var(--card);box-shadow:0 5px 16px rgba(15,23,42,.04)}
+body.page-software .printer-profile-card-top{display:flex;justify-content:space-between;gap:8px;color:var(--text-secondary);font-size:.78rem}
+body.page-software .printer-profile-status{display:inline-flex;align-items:center;border-radius:999px;padding:4px 9px;font-size:.76rem;font-weight:700}
+body.page-software .printer-profile-status.status-draft{background:rgba(245,158,11,.12);color:#fbbf24}.printer-profile-status.status-approved{background:rgba(34,197,94,.12);color:#4ade80}.printer-profile-status.status-revoked{background:rgba(239,68,68,.12);color:#f87171}
+body.page-software .printer-profile-name{display:block;margin:12px 0 5px;padding:0;border:0;background:none;color:var(--soft-purple);font:inherit;font-size:1.05rem;font-weight:750;text-align:left;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+body.page-software .printer-profile-card p{margin:4px 0 12px;color:var(--text-secondary);overflow-wrap:anywhere}
+body.page-software .printer-profile-card dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin:0}
+body.page-software .printer-profile-card dt,body.page-software .printer-profile-form small{color:var(--text-secondary);font-size:.77rem}
+body.page-software .printer-profile-card dd{margin:3px 0 0;font-size:.86rem;overflow-wrap:anywhere}
+body.page-software .printer-profile-form{display:grid;gap:12px}
+body.page-software .printer-profile-form>label,body.page-software .printer-profile-form fieldset>label,body.page-software .printer-profile-ip-fields>label,.printer-profile-reference>label{display:grid;gap:6px;color:var(--text-primary);font-size:.86rem;font-weight:600}
+body.page-software .printer-profile-form input,body.page-software .printer-profile-form select,body.page-software .printer-profile-form textarea{width:100%;min-width:0;padding:9px 10px;border:1px solid var(--border);border-radius:9px;background:var(--card);color:var(--text-primary);font:inherit}
+body.page-software .printer-profile-form fieldset{display:grid;gap:10px;min-width:0;margin:4px 0 0;padding:13px;border:1px solid var(--border);border-radius:12px}
+body.page-software .printer-profile-form legend{padding:0 6px;font-weight:750}
+body.page-software .printer-profile-ip-fields,body.page-software .printer-profile-reference{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+body.page-software .printer-profile-form [hidden]{display:none!important}
+body.page-software .printer-profile-form small{font-weight:400;line-height:1.45}
+body.page-software .printer-profile-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+body.page-software .printer-profile-message{min-height:1.3em;color:var(--text-secondary)}
+body.page-software .printer-profile-message[data-state="error"]{color:#f87171}
+body.page-software .printer-profile-history{display:grid;gap:10px;padding-left:20px}
+body.page-software .printer-profile-history li{padding:11px;border:1px solid var(--border);border-radius:10px}
+body.page-software .printer-profile-history li div{display:grid;gap:4px}.printer-profile-history span,.printer-profile-history small{color:var(--text-secondary)}
+body.page-software .printer-profile-history code{overflow-wrap:anywhere;font-size:.75rem}
+@media(max-width:760px){body.page-software .printer-profile-list,body.page-software .printer-profile-ip-fields,body.page-software .printer-profile-reference{grid-template-columns:1fr}body.page-software .printer-profile-card{padding:14px}body.page-software .printer-profile-card dl{grid-template-columns:1fr 1fr}}
+@media(prefers-color-scheme:dark){body.page-software .printer-profile-card{background:var(--card)}body.page-software .printer-profile-form input,body.page-software .printer-profile-form select,body.page-software .printer-profile-form textarea{background:var(--card);color:var(--text-primary)}}

@@ -31,6 +31,7 @@ from dashboard import software_center_views
 from dashboard import software_package_views
 from dashboard import software_publisher_views
 from dashboard import software_campaign_views
+from dashboard import printer_profile_views
 from agents import software_operation_views
 from dashboard import fleet_views
 from dashboard import stable_coverage_views
@@ -157,6 +158,12 @@ urlpatterns = [
     path('software/campaigns/<uuid:campaign_id>/<slug:action>/', software_campaign_views.software_campaign_action, name='software-campaign-action'),
     path('software/publishers/sync/<uuid:endpoint_id>/', software_publisher_views.software_publisher_sync_endpoint, name='software-publisher-sync-endpoint'),
     path('software/publishers/reconcile/', software_publisher_views.software_publisher_reconcile, name='software-publisher-reconcile'),
+    path('software/printer-profiles/', printer_profile_views.printer_profiles, name='printer-profiles'),
+    path('software/printer-profiles/create/', printer_profile_views.printer_profile_create, name='printer-profile-create'),
+    path('software/printer-profiles/<uuid:pk>/', printer_profile_views.printer_profile_detail, name='printer-profile-detail'),
+    path('software/printer-profiles/<uuid:pk>/revise/', printer_profile_views.printer_profile_revise, name='printer-profile-revise'),
+    path('software/printer-profiles/<uuid:pk>/revisions/<int:revision>/approve/', printer_profile_views.printer_profile_approve, name='printer-profile-approve'),
+    path('software/printer-profiles/<uuid:pk>/revisions/<int:revision>/revoke/', printer_profile_views.printer_profile_revoke, name='printer-profile-revoke'),
     path('policies/alerts/', alert_policy_views.alert_policies, name='alert-policies'),
     path('policies/alerts/<slug:key>/', alert_policy_views.edit_alert_policy, name='alert-policy-edit'),
     path('software-policies/', dashboard_views.software_policies, name='software-policies'),

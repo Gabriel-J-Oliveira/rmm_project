@@ -3,7 +3,7 @@
 
 {% block title %}Central de Softwares | Night Owl{% endblock %}
 {% block body_class %}page-software{% endblock %}
-{% block styles %}<link rel="stylesheet" href="{% static 'css/software_center.css' %}?v=rc49-03c-d-1">{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{% static 'css/software_center.css' %}?v=rc49-03c-d-1"><link rel="stylesheet" href="{% static 'css/printer_profiles.css' %}?v=rc49-08b-1">{% endblock %}
 
 {% block breadcrumbs %}
 <nav class="breadcrumbs" aria-label="Breadcrumb"><span>Night Owl</span><i data-lucide="chevron-right"></i><strong>Central de Softwares</strong></nav>
@@ -35,12 +35,23 @@
       data-software-campaign-dry-run="{{ software_campaign_dry_run|yesno:'true,false' }}"
       data-software-campaign-default-concurrency="{{ software_campaign_default_concurrency }}"
       data-software-campaign-global-concurrency="{{ software_campaign_global_concurrency }}"
-      data-software-campaign-timezone="{{ software_campaign_default_timezone }}">
+      data-software-campaign-timezone="{{ software_campaign_default_timezone }}"
+      data-printer-profiles-url="{% url 'printer-profiles' %}"
+      data-printer-profile-create-url="{% url 'printer-profile-create' %}"
+      data-printer-profile-detail-base="{% url 'printer-profile-detail' pk='00000000-0000-0000-0000-000000000000' %}"
+      data-printer-profile-revise-base="{% url 'printer-profile-revise' pk='00000000-0000-0000-0000-000000000000' %}"
+      data-printer-profile-approve-base="{% url 'printer-profile-approve' pk='00000000-0000-0000-0000-000000000000' revision=999999 %}"
+      data-printer-profile-revoke-base="{% url 'printer-profile-revoke' pk='00000000-0000-0000-0000-000000000000' revision=999999 %}"
+      data-can-view-printer-profiles="{{ can_view_printer_profiles|yesno:'true,false' }}"
+      data-can-create-printer-profiles="{{ can_create_printer_profiles|yesno:'true,false' }}"
+      data-can-edit-printer-profiles="{{ can_edit_printer_profiles|yesno:'true,false' }}"
+      data-can-approve-printer-profiles="{{ can_approve_printer_profiles|yesno:'true,false' }}"
+      data-can-revoke-printer-profiles="{{ can_revoke_printer_profiles|yesno:'true,false' }}">
     <form hidden aria-hidden="true">{% csrf_token %}</form>
     <header class="page-header software-header">
         <div class="alerts-command-title">
             <span class="command-icon page-header-icon"><i data-lucide="package"></i></span>
-            <div><h1 class="page-title">Central de Softwares</h1><p class="page-subtitle">Inventário coletado e cadastro de instaladores.</p></div>
+            <div><h1 class="page-title">Central de Softwares</h1><p class="page-subtitle">Inventário, instaladores e perfis desejados de impressão.</p></div>
         </div>
         <div class="software-header-actions">
             <button class="refresh-button" type="button" data-software-refresh><i data-lucide="refresh-cw"></i>Atualizar dados</button>
@@ -58,6 +69,7 @@
         <button type="button" role="tab" aria-label="Uploads" aria-selected="false" data-software-tab="uploads"><i data-lucide="package-open"></i>Uploads</button>
         <button type="button" role="tab" aria-label="Publishers confiáveis" aria-selected="false" data-software-tab="publishers"><i data-lucide="badge-check"></i>Publishers confiáveis</button>
         <button type="button" role="tab" aria-label="Distribuição" aria-selected="false" data-software-tab="campaigns"><i data-lucide="send"></i>Distribuição</button>
+        <button type="button" role="tab" aria-label="Perfis de impressão" aria-selected="false" data-software-tab="printer-profiles"><i data-lucide="printer"></i>Perfis de impressão</button>
     </nav>
 
     <section class="software-tab-panel is-active" role="tabpanel" data-software-panel="inventory">
@@ -121,6 +133,15 @@
         <div data-publishers-list class="software-publisher-list"></div>
     </section>
 
+    <section class="software-tab-panel printer-profiles-panel" role="tabpanel" data-software-panel="printer-profiles" hidden>
+        <div class="software-publishers-heading"><div><h2>Catálogo de perfis de impressão</h2><p>Configurações desejadas versionadas. Esta etapa não instala nem altera impressoras.</p></div>
+            <div class="software-form-actions"><button class="refresh-button" type="button" data-printer-profile-refresh><i data-lucide="refresh-cw"></i>Atualizar</button>
+            {% if can_create_printer_profiles %}<button class="refresh-button" type="button" data-printer-profile-add><i data-lucide="plus"></i>Novo perfil</button>{% endif %}</div></div>
+        <div class="printer-profile-safety" role="note">Perfis aprovados descrevem o estado desejado. Drivers INF/CAT são apenas referências nesta fase; nenhuma instalação é executada.</div>
+        <div class="software-data-state" data-printer-profiles-state role="status">Perfis de impressão não carregados.</div>
+        <div class="printer-profile-list" data-printer-profiles-list></div>
+    </section>
+
     <div class="event-drawer-backdrop software-drawer-backdrop" data-software-drawer-backdrop hidden></div>
     <aside class="event-drawer software-drawer" data-software-drawer aria-hidden="true" aria-label="Detalhes">
         <header><div><span data-software-drawer-kicker>Detalhes</span><h2 data-software-drawer-title></h2><p data-software-drawer-subtitle></p></div><button type="button" data-software-drawer-close aria-label="Fechar"><i data-lucide="x"></i></button></header>
@@ -129,4 +150,4 @@
 </main>
 {% endblock %}
 
-{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-03c-p-3"></script><script src="{% static 'js/software_campaigns.js' %}?v=rc49-03c-d-2"></script>{% endblock %}
+{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-03c-p-3"></script><script src="{% static 'js/software_campaigns.js' %}?v=rc49-03c-d-2"></script><script src="{% static 'js/printer_profiles.js' %}?v=rc49-08b-1"></script>{% endblock %}

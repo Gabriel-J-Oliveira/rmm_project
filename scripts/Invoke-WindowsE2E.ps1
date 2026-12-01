@@ -96,7 +96,7 @@ try {
         $softwareCenterTarget = Join-Path $env:RUNNER_TEMP 'nightowl-software-center'
         New-Item -ItemType Directory -Path $softwareCenterTarget -Force | Out-Null
         $screenshots = @(Get-ChildItem -LiteralPath $softwareCenterImages -Filter '*.png' -File -ErrorAction Stop)
-        if ($screenshots.Count -ne 8) { throw 'Software Center browser E2E did not produce all eight desktop/mobile screenshots' }
+        if ($screenshots.Count -ne 10) { throw 'Software Center browser E2E did not produce all ten desktop/mobile screenshots' }
         Copy-Item -LiteralPath $screenshots.FullName -Destination $softwareCenterTarget -Force
 
         # Exercise the central execution-policy UI in its own isolated Django
