@@ -97,15 +97,15 @@
                     if(item.latest_occurrence_reason)last.append(el('small','Motivo: '+(errors[item.latest_occurrence_reason]||item.latest_occurrence_reason)));
                 }else last.textContent='Sem execução registrada';
                 [purpose,state,scope,schedule,next,last].forEach(cell=>row.append(cell));
-                const actions=el('td');actions.className='automation-row-actions';
+                const rowActions=el('td');rowActions.className='automation-row-actions';
                 const send=action=>request(root.dataset.url+item.id+'/',{action,revision:item.revision,request_id:crypto.randomUUID()});
                 if(['active','paused'].includes(item.state)) {
-                    actions.append(button('Editar','pencil',()=>edit(item)),button(item.state==='active'?'Pausar':'Reativar',item.state==='active'?'pause':'play',()=>send(item.state==='active'?'pause':'resume')),
+                    rowActions.append(button('Editar','pencil',()=>edit(item)),button(item.state==='active'?'Pausar':'Reativar',item.state==='active'?'pause':'play',()=>send(item.state==='active'?'pause':'resume')),
                         button('Cancelar proxima ocorrencia','calendar-x',()=>send('cancel_next')),button('Cancelar automacao','ban',()=>{if(confirm('Cancelar futuras execucoes de '+item.name+'?'))return send('cancel');}));
-                    if(item.state==='active')actions.append(button('Executar agora','zap',()=>{if(confirm('Executar agora em '+item.targets.length+' endpoint(s)?'))return send('run_now');}));
+                    if(item.state==='active')rowActions.append(button('Executar agora','zap',()=>{if(confirm('Executar agora em '+item.targets.length+' endpoint(s)?'))return send('run_now');}));
                 }
-                actions.append(button('Historico','history',()=>{history.value=item.id;return refresh();}));
-                row.append(actions);tbody.append(row);
+                rowActions.append(button('Historico','history',()=>{history.value=item.id;return refresh();}));
+                row.append(rowActions);tbody.append(row);
             });
             history.value=filter;
             const body=root.querySelector('[data-automation-occurrences]');body.replaceChildren();
