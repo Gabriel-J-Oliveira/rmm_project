@@ -16,18 +16,22 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
     public const long MaxBytes = 10L * 1024 * 1024 * 1024;
     private const uint ReadAttributes = 0x80;
     private const uint DeleteAccess = 0x00010000;
-    private const uint ShareRead = 0x1, ShareWrite = 0x2;
+    private const uint ShareRead = 0x1;
     private const uint OpenExisting = 3;
     private const uint OpenReparsePoint = 0x00200000, BackupSemantics = 0x02000000;
     private const uint FileDispositionInfo = 4;
     private static readonly HashSet<string> Categories = new(StringComparer.Ordinal)
         { "windows_temp", "user_temp", "wer_reports", "crash_dumps" };
 
-    internal sealed record Root(string Category, string Path, string Canonical, string Volume);
+    internal sealed record Root(string Category, string Path, string Canonical, string Volume, uint VolumeSerial);
     internal sealed record Candidate(string Id, string Category, string Path, string Root,
-        long Size, long LastWriteFileTime);
+        long Size, long LastWriteFileTime, uint VolumeSerial);
     internal sealed record DiscoveryResult(List<Candidate> Selected,
-        Dictionary<string, int> SkippedByCategoryAndReason, bool ScanLimited);
+        Dictionary<string, int> SkippedByCategoryAndReason, bool ScanLimited,
+        Dictionary<string, string> CategoryStatus, bool Complete);
+    internal sealed record RootSet(List<Root> Roots, Dictionary<string, int> Skipped,
+        Dictionary<string, string> CategoryStatus, bool Complete);
+    internal sealed record ApplyResult(List<Dictionary<string, object?>> Outcomes, bool InterruptedAfterMutation);
     private sealed class ScanBudget { public int Visited; public bool Limited; }
 
     public static void ValidateParameters(AgentConfig config, AgentJobRequest job, JsonElement p, string mode)
@@ -65,11 +69,20 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
                         new[] { "category", "item_id", "last_write_utc", "size_bytes" })
                     || !System.Text.RegularExpressions.Regex.IsMatch(item.GetProperty("item_id").GetString() ?? "", @"\A[0-9a-f]{64}\z")
                     || !Categories.Contains(item.GetProperty("category").GetString() ?? "")
+                    || !categories.EnumerateArray().Any(category => category.GetString() == item.GetProperty("category").GetString())
                     || !item.GetProperty("size_bytes").TryGetInt64(out long itemSize) || itemSize < 0
                     || !DateTimeOffset.TryParse(item.GetProperty("last_write_utc").GetString(), CultureInfo.InvariantCulture,
                         DateTimeStyles.RoundtripKind, out _)
                     || !ids.Add(item.GetProperty("item_id").GetString()!))
                     throw new InvalidOperationException("disk_cleanup_invalid_item_ids");
+            long manifestBytes = 0;
+            foreach (JsonElement item in p.GetProperty("items").EnumerateArray())
+            {
+                long itemSize = item.GetProperty("size_bytes").GetInt64();
+                if (itemSize > maxBytes - manifestBytes)
+                    throw new InvalidOperationException("disk_cleanup_invalid_limits");
+                manifestBytes += itemSize;
+            }
         }
         if (mode == "policy" && p.TryGetProperty("confirm_cleanup", out _))
             throw new InvalidOperationException("disk_cleanup_invalid_policy_parameters");
@@ -95,11 +108,13 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
             policyCondition = WindowsUpdateAgent.EvaluatePolicyConditions(payload.GetProperty("policy_context"));
             if (!string.Equals(policyCondition.GetValueOrDefault("state")?.ToString(), "met", StringComparison.Ordinal))
                 return BuildResult(config, job, mode, p, Array.Empty<Dictionary<string, object?>>(),
-                    freeSpaceBefore, policyCondition, "completed", freeAfter: freeSpaceBefore);
+                    freeSpaceBefore, policyCondition, "completed", freeAfter: freeSpaceBefore,
+                    discoveryStatus: "not_run_condition");
         }
         ct.ThrowIfCancellationRequested();
-        var roots = BuildRoots(volume, p.GetProperty("categories").EnumerateArray().Select(x => x.GetString()!).ToArray());
-        DiscoveryResult discovery = Discover(config.MachineId, roots,
+        string[] selectedCategories = p.GetProperty("categories").EnumerateArray().Select(x => x.GetString()!).ToArray();
+        RootSet rootSet = BuildRoots(volume, selectedCategories);
+        DiscoveryResult discovery = Discover(config.MachineId, rootSet,
             p.GetProperty("min_age_days").GetInt32(), p.GetProperty("max_bytes").GetInt64(), ct);
         List<Candidate> candidates = discovery.Selected;
         if (mode == "preview")
@@ -116,7 +131,8 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
                 ["criteria"] = Parameters(p, "preview"), ["estimated_bytes_by_category"] = totals,
                 ["eligible_count_by_category"] = counts,
                 ["skipped_by_category_reason"] = discovery.SkippedByCategoryAndReason,
-                ["scan_limited"] = discovery.ScanLimited,
+                ["scan_limited"] = discovery.ScanLimited, ["discovery_status"] = discovery.Complete ? "complete" : "incomplete",
+                ["category_status"] = discovery.CategoryStatus,
                 ["free_space_before_bytes"] = freeSpaceBefore };
         }
         string previewDigest;
@@ -149,40 +165,72 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
             previewDigest = Digest(config.MachineId, job.Id, Parameters(p, "policy"), previewItems.Select(x => x["item_id"]!.ToString()!).ToArray());
         }
         long freeBefore = freeSpaceBefore;
-        var outcomes = new List<Dictionary<string, object?>>(preSkipped);
-        foreach (Candidate candidate in candidates)
+        Func<bool>? conditionMet = mode == "policy" ? () =>
         {
-            ct.ThrowIfCancellationRequested();
-            if (mode == "policy")
-            {
-                policyCondition = WindowsUpdateAgent.EvaluatePolicyConditions(payload.GetProperty("policy_context"));
-                if (!string.Equals(policyCondition.GetValueOrDefault("state")?.ToString(), "met", StringComparison.Ordinal))
-                {
-                    outcomes.Add(Skipped(candidate.Id, candidate.Category, candidate.Size,
-                        candidate.LastWriteFileTime, "condition_not_met"));
-                    foreach (Candidate pending in candidates.SkipWhile(item => item.Id != candidate.Id).Skip(1))
-                        outcomes.Add(Skipped(pending.Id, pending.Category, pending.Size,
-                            pending.LastWriteFileTime, "condition_not_met"));
-                    break;
-                }
-            }
-            var outcome = TryDelete(candidate, volume, config.MachineId, (DateTimeOffset.UtcNow - TimeSpan.FromDays(p.GetProperty("min_age_days").GetInt32())).UtcDateTime);
-            outcomes.Add(outcome);
-        }
+            policyCondition = WindowsUpdateAgent.EvaluatePolicyConditions(payload.GetProperty("policy_context"));
+            return string.Equals(policyCondition.GetValueOrDefault("state")?.ToString(), "met", StringComparison.Ordinal);
+        } : null;
+        ApplyResult applied = ApplyCandidates(candidates,
+            candidate => TryDelete(candidate, volume, config.MachineId,
+                DateTime.UtcNow.AddDays(-p.GetProperty("min_age_days").GetInt32())), conditionMet, ct);
+        var outcomes = new List<Dictionary<string, object?>>(preSkipped);
+        outcomes.AddRange(applied.Outcomes);
         long freeAfter = ReadFreeBytes(volume);
         long removed = outcomes.Where(x => Equals(x["status"], "removed")).Sum(x => Convert.ToInt64(x["size_bytes"], CultureInfo.InvariantCulture));
         string status = outcomes.Any(x => Equals(x["status"], "skipped")) ?
             (removed > 0 ? "partial" : outcomes.Count == 0 ? "completed" : "failed") : "completed";
         return BuildResult(config, job, mode, p, outcomes, freeBefore, policyCondition, status,
             referenceJob, previewDigest, freeAfter, removed, discovery.SkippedByCategoryAndReason,
-            discovery.ScanLimited);
+            discovery.ScanLimited, discovery.CategoryStatus,
+            discovery.Complete ? "complete" : "incomplete", applied.InterruptedAfterMutation);
+    }
+
+    internal static ApplyResult ApplyCandidates(IReadOnlyList<Candidate> candidates,
+        Func<Candidate, Dictionary<string, object?>> delete, Func<bool>? conditionMet, CancellationToken ct)
+    {
+        var outcomes = new List<Dictionary<string, object?>>();
+        bool interruptedAfterMutation = false;
+        int nextCandidate = 0;
+        try
+        {
+            for (; nextCandidate < candidates.Count; nextCandidate++)
+            {
+                ct.ThrowIfCancellationRequested();
+                Candidate candidate = candidates[nextCandidate];
+                if (conditionMet is not null && !conditionMet())
+                {
+                    outcomes.Add(Skipped(candidate.Id, candidate.Category, candidate.Size,
+                        candidate.LastWriteFileTime, "condition_not_met"));
+                    foreach (Candidate pending in candidates.Skip(nextCandidate + 1))
+                        outcomes.Add(Skipped(pending.Id, pending.Category, pending.Size,
+                            pending.LastWriteFileTime, "condition_not_met"));
+                    nextCandidate = candidates.Count;
+                    break;
+                }
+                outcomes.Add(delete(candidate));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (!outcomes.Any(item => Equals(item["status"], "removed"))) throw;
+            interruptedAfterMutation = true;
+            for (int index = nextCandidate; index < candidates.Count; index++)
+            {
+                Candidate pending = candidates[index];
+                outcomes.Add(Skipped(pending.Id, pending.Category, pending.Size,
+                    pending.LastWriteFileTime, "cancelled"));
+            }
+        }
+        return new ApplyResult(outcomes, interruptedAfterMutation);
     }
 
     private static Dictionary<string, object?> BuildResult(AgentConfig config, AgentJobRequest job, string mode,
         JsonElement p, IReadOnlyList<Dictionary<string, object?>> items, long freeBefore,
         Dictionary<string, object?>? policyCondition, string status, string previewJobId = "", string previewDigest = "",
         long? freeAfter = null, long bytesRemoved = 0,
-        IReadOnlyDictionary<string, int>? discoverySkips = null, bool scanLimited = false)
+        IReadOnlyDictionary<string, int>? discoverySkips = null, bool scanLimited = false,
+        IReadOnlyDictionary<string, string>? categoryStatus = null, string discoveryStatus = "complete",
+        bool interruptedAfterMutation = false)
     {
         string volume = p.GetProperty("volume").GetString()!.ToUpperInvariant();
         var selectedCategories = p.GetProperty("categories").EnumerateArray().Select(x => x.GetString()!).Distinct(StringComparer.Ordinal).ToArray();
@@ -198,7 +246,9 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
             ["eligible_count_by_category"] = counts,
             ["removed_bytes_by_category"] = bytes, ["skipped_by_reason"] = skips,
             ["discovery_skipped_by_category_reason"] = discoverySkips ?? new Dictionary<string, int>(),
-            ["scan_limited"] = scanLimited,
+            ["scan_limited"] = scanLimited, ["discovery_status"] = discoveryStatus,
+            ["category_status"] = categoryStatus ?? selectedCategories.ToDictionary(x => x, _ => "not_evaluated"),
+            ["execution_state"] = interruptedAfterMutation ? "cancelled_after_partial" : status,
             ["free_space_before_bytes"] = freeBefore, ["free_space_after_bytes"] = freeAfter ?? freeBefore,
             ["bytes_removed"] = bytesRemoved,
             ["free_space_delta_bytes"] = freeAfter.HasValue ? freeAfter.Value - freeBefore : null,
@@ -240,84 +290,128 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
     private static Dictionary<string, object?> PreviewItem(Candidate item) => new()
     {
         ["item_id"] = item.Id, ["category"] = item.Category, ["size_bytes"] = item.Size,
-        ["last_write_utc"] = new DateTime(item.LastWriteFileTime, DateTimeKind.Utc).ToString("O", CultureInfo.InvariantCulture)
+        ["last_write_utc"] = DateTime.FromFileTimeUtc(item.LastWriteFileTime).ToString("O", CultureInfo.InvariantCulture)
     };
 
     private static Dictionary<string, object?> Skipped(string id, string category, long size, long write, string reason) => new()
     {
         ["item_id"] = id, ["category"] = category, ["size_bytes"] = size,
-        ["last_write_utc"] = write > 0 ? new DateTime(write, DateTimeKind.Utc).ToString("O", CultureInfo.InvariantCulture) : "",
+        ["last_write_utc"] = write > 0 ? DateTime.FromFileTimeUtc(write).ToString("O", CultureInfo.InvariantCulture) : "",
         ["status"] = "skipped", ["reason"] = reason
     };
 
-    private static List<Root> BuildRoots(string volume, string[] categories)
+    private static RootSet BuildRoots(string volume, string[] categories)
     {
+        var roots = new List<Root>();
+        var skipped = new Dictionary<string, int>(StringComparer.Ordinal);
+        var statuses = categories.Distinct(StringComparer.Ordinal)
+            .ToDictionary(category => category, _ => "unavailable", StringComparer.Ordinal);
+        bool complete = true;
         string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        if (string.IsNullOrWhiteSpace(windows)) throw new InvalidOperationException("disk_cleanup_windows_root_unavailable");
-        var candidates = new List<(string Category, string Path)>();
-        if (categories.Contains("windows_temp", StringComparer.Ordinal)) candidates.Add(("windows_temp", Path.Combine(windows, "Temp")));
+        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        void AddRoot(string category, string path, string? trustedParent = null)
+        {
+            if (!SameVolume(path, volume)) return;
+            if (!TryValidatePathChain(path, volume, out string canonical, out uint serial,
+                    out string failure, trustedParent))
+            {
+                if (failure != "not_found")
+                {
+                    complete = false;
+                    AddSkip(skipped, category, failure);
+                    statuses[category] = roots.Any(root => root.Category == category) ? "incomplete" : "root_inaccessible";
+                }
+                return;
+            }
+            roots.Add(new Root(category, Path.GetFullPath(path), canonical, volume, serial));
+            statuses[category] = statuses[category] == "root_inaccessible" ? "incomplete" : "available";
+        }
+
+        if (categories.Contains("windows_temp", StringComparer.Ordinal) && !string.IsNullOrWhiteSpace(windows))
+            AddRoot("windows_temp", Path.Combine(windows, "Temp"));
         if (categories.Contains("user_temp", StringComparer.Ordinal))
         {
             try
             {
                 using RegistryKey? profiles = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList", false);
-                if (profiles is not null)
-                    foreach (string sid in profiles.GetSubKeyNames())
+                if (profiles is null) { complete = false; statuses["user_temp"] = "root_inaccessible"; }
+                else foreach (string sid in profiles.GetSubKeyNames())
+                {
+                    using RegistryKey? profile = profiles.OpenSubKey(sid, false);
+                    string? raw = profile?.GetValue("ProfileImagePath") as string;
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+                    string path = Path.GetFullPath(Environment.ExpandEnvironmentVariables(raw));
+                    if (!SameVolume(path, volume)) continue;
+                    string volumeRoot = Path.GetPathRoot(path)!;
+                    string usersRoot = Path.Combine(volumeRoot, "Users");
+                    string? parent = Path.GetDirectoryName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                    if (parent is null || !string.Equals(Path.GetFullPath(parent).TrimEnd(Path.DirectorySeparatorChar),
+                            Path.GetFullPath(usersRoot).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
                     {
-                        using RegistryKey? profile = profiles.OpenSubKey(sid, false);
-                        string? raw = profile?.GetValue("ProfileImagePath") as string;
-                        if (string.IsNullOrWhiteSpace(raw)) continue;
-                        string path = Environment.ExpandEnvironmentVariables(raw);
-                        string name = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-                        if (name.Equals("Default", StringComparison.OrdinalIgnoreCase)
-                            || name.Equals("Public", StringComparison.OrdinalIgnoreCase)
-                            || name.Equals("All Users", StringComparison.OrdinalIgnoreCase)) continue;
-                        string usersRoot = Path.Combine(Path.GetPathRoot(path)!, "Users");
-                        if (!IsWithin(path, usersRoot)) continue;
-                        candidates.Add(("user_temp", Path.Combine(path, "AppData", "Local", "Temp")));
+                        complete = false;
+                        statuses["user_temp"] = roots.Any(root => root.Category == "user_temp") ? "incomplete" : "root_inaccessible";
+                        AddSkip(skipped, "user_temp", "outside_scope");
+                        continue;
                     }
+                    string name = Path.GetFileName(path);
+                    if (name.Equals("Default", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("Public", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("All Users", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!TryValidatePathChain(path, volume, out string profileCanonical, out _,
+                            out string profileFailure, requireDirectory: true))
+                    {
+                        if (profileFailure != "not_found")
+                        {
+                            complete = false;
+                            statuses["user_temp"] = roots.Any(root => root.Category == "user_temp") ? "incomplete" : "root_inaccessible";
+                            AddSkip(skipped, "user_temp", profileFailure);
+                        }
+                        continue;
+                    }
+                    AddRoot("user_temp", Path.Combine(path, "AppData", "Local", "Temp"), profileCanonical);
+                }
             }
-            catch { }
+            catch
+            {
+                complete = false;
+                statuses["user_temp"] = roots.Any(root => root.Category == "user_temp") ? "incomplete" : "root_inaccessible";
+                AddSkip(skipped, "user_temp", "root_inaccessible");
+            }
         }
         if (categories.Contains("wer_reports", StringComparer.Ordinal))
         {
-            string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
-            candidates.Add(("wer_reports", Path.Combine(programData, "Microsoft", "Windows", "WER", "ReportArchive")));
-            candidates.Add(("wer_reports", Path.Combine(programData, "Microsoft", "Windows", "WER", "ReportQueue")));
+            if (!string.IsNullOrWhiteSpace(programData))
+            {
+                AddRoot("wer_reports", Path.Combine(programData, "Microsoft", "Windows", "WER", "ReportArchive"));
+                AddRoot("wer_reports", Path.Combine(programData, "Microsoft", "Windows", "WER", "ReportQueue"));
+            }
         }
         if (categories.Contains("crash_dumps", StringComparer.Ordinal))
         {
-            candidates.Add(("crash_dumps", Path.Combine(windows, "Minidump")));
-            candidates.Add(("crash_dumps", Path.Combine(windows, "MEMORY.DMP")));
-        }
-        var result = new List<Root>();
-        foreach ((string category, string path) in candidates.Distinct())
-        {
-            if (!string.Equals(Path.GetPathRoot(path), volume + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(Path.GetPathRoot(path), volume + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!Directory.Exists(path) && !File.Exists(path)) continue;
-            if (!TryCanonicalRoot(path, out string canonical)) continue;
-            if (category == "user_temp")
+            if (!string.IsNullOrWhiteSpace(windows))
             {
-                string usersRoot = Path.Combine(Path.GetPathRoot(path)!, "Users");
-                if (!TryCanonicalRoot(usersRoot, out string canonicalUsers) || !IsWithin(canonical, canonicalUsers)) continue;
+                AddRoot("crash_dumps", Path.Combine(windows, "Minidump"));
+                AddRoot("crash_dumps", Path.Combine(windows, "MEMORY.DMP"));
             }
-            result.Add(new Root(category, Path.GetFullPath(path), canonical, volume));
         }
-        return result;
+        foreach (string category in categories.Distinct(StringComparer.Ordinal))
+            if (statuses[category] == "available" && !roots.Any(root => root.Category == category))
+                statuses[category] = "unavailable";
+        return new RootSet(roots, skipped, statuses, complete);
     }
 
-    private static DiscoveryResult Discover(string machineId, IReadOnlyList<Root> roots, int ageDays, long maxBytes, CancellationToken ct)
+    private static DiscoveryResult Discover(string machineId, RootSet rootSet, int ageDays, long maxBytes, CancellationToken ct)
     {
         DateTime threshold = DateTime.UtcNow.AddDays(-ageDays);
         var rows = new List<Candidate>();
-        var skipped = new Dictionary<string, int>(StringComparer.Ordinal);
+        var skipped = new Dictionary<string, int>(rootSet.Skipped, StringComparer.Ordinal);
         var budget = new ScanBudget();
-        foreach (Root root in roots)
+        foreach (Root root in rootSet.Roots)
         {
             ct.ThrowIfCancellationRequested();
-            if (File.Exists(root.Path)) AddCandidate(root.Path, root, machineId, threshold, rows, skipped);
-            else if (Directory.Exists(root.Path)) Walk(root.Path, root, machineId, threshold, rows, skipped, budget, ct, 0);
+            if ((File.GetAttributes(root.Path) & FileAttributes.Directory) == 0)
+                AddCandidate(root.Path, root, machineId, threshold, rows, skipped);
+            else Walk(root.Path, root, machineId, threshold, rows, skipped, budget, ct, 0);
             if (rows.Count >= MaxItems * 2 || budget.Limited)
             {
                 budget.Limited = true;
@@ -337,7 +431,20 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
             selected.Add(candidate);
             total += candidate.Size;
         }
-        return new DiscoveryResult(selected, skipped, budget.Limited);
+        bool complete = rootSet.Complete && !budget.Limited
+            && !skipped.Keys.Any(key => key.EndsWith(":access_denied", StringComparison.Ordinal)
+                || key.EndsWith(":reparse_point", StringComparison.Ordinal)
+                || key.EndsWith(":outside_scope", StringComparison.Ordinal)
+                || key.EndsWith(":root_inaccessible", StringComparison.Ordinal)
+                || key.EndsWith(":changed", StringComparison.Ordinal)
+                || key.EndsWith(":not_found", StringComparison.Ordinal));
+        var selectedCounts = rootSet.CategoryStatus.Keys.ToDictionary(category => category,
+            category => selected.Any(item => item.Category == category) ? "eligible"
+                : rootSet.CategoryStatus[category] is "root_inaccessible" or "unavailable" or "incomplete"
+                    ? rootSet.CategoryStatus[category]
+                    : skipped.ContainsKey($"{category}:limit_reached") ? "limit_reached"
+                    : complete ? "empty" : "incomplete", StringComparer.Ordinal);
+        return new DiscoveryResult(selected, skipped, budget.Limited, selectedCounts, complete);
     }
 
     private static void Walk(string directory, Root root, string machineId, DateTime threshold,
@@ -346,8 +453,10 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
         if (depth > 24)
         { AddSkip(skipped, root.Category, "limit_reached"); budget.Limited = true; return; }
         if (rows.Count >= MaxItems * 2) { budget.Limited = true; return; }
-        if (!TryCanonicalRoot(directory, out string canonical) || !IsWithin(canonical, root.Canonical))
-        { AddSkip(skipped, root.Category, "reparse_point"); return; }
+        if (!TryValidatePathChain(directory, root.Volume, out string canonical, out uint serial,
+                out string failure, root.Canonical, requireDirectory: true)
+            || serial != root.VolumeSerial || !IsWithin(canonical, root.Canonical))
+        { AddSkip(skipped, root.Category, failure == "not_found" ? "changed" : failure); return; }
         try
         {
             foreach (string entry in Directory.EnumerateFileSystemEntries(directory))
@@ -379,21 +488,30 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
     {
         try
         {
-            using SafeFileHandle handle = Open(path, ReadAttributes, ShareRead | ShareWrite);
+            if (!TryValidatePathChain(path, root.Volume, out string canonical, out uint volumeSerial,
+                    out string failure, root.Canonical)
+                || volumeSerial != root.VolumeSerial || !IsWithin(canonical, root.Canonical))
+            { AddSkip(skipped, root.Category, failure == "not_found" ? "not_found" : failure); return; }
+            using SafeFileHandle handle = Open(path, ReadAttributes, ShareRead);
             if (handle.IsInvalid || !GetInfo(handle, out ByHandleFileInformation info))
             { AddSkip(skipped, root.Category, "not_found"); return; }
             if ((info.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
             { AddSkip(skipped, root.Category, "reparse_point"); return; }
+            if (info.VolumeSerialNumber != root.VolumeSerial)
+            { AddSkip(skipped, root.Category, "volume_changed"); return; }
+            if (info.NumberOfLinks > 1)
+            { AddSkip(skipped, root.Category, "hard_link"); return; }
             if ((info.FileAttributes & (uint)FileAttributes.Directory) != 0) return;
             if (!TryGetFinalPath(handle, out string finalPath) || !IsWithin(finalPath, root.Canonical))
             { AddSkip(skipped, root.Category, "outside_scope"); return; }
             long size = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
             long write = ToFileTime(info.LastWriteTime);
             if (size < 0 || write <= 0) { AddSkip(skipped, root.Category, "changed"); return; }
-            if (new DateTime(write, DateTimeKind.Utc) > threshold)
+            if (!IsAtLeastAge(write, threshold))
             { AddSkip(skipped, root.Category, "not_old_enough"); return; }
             string id = ItemId(machineId, root.Category, info, size, write);
-            if (rows.All(item => item.Id != id)) rows.Add(new Candidate(id, root.Category, path, root.Canonical, size, write));
+            if (rows.All(item => item.Id != id))
+                rows.Add(new Candidate(id, root.Category, path, root.Canonical, size, write, root.VolumeSerial));
         }
         catch (UnauthorizedAccessException) { AddSkip(skipped, root.Category, "access_denied"); }
         catch { AddSkip(skipped, root.Category, "changed"); }
@@ -410,29 +528,41 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
     {
         try
         {
-            using SafeFileHandle handle = Open(candidate.Path, DeleteAccess | ReadAttributes, ShareRead | ShareWrite);
+            if (!TryValidatePathChain(candidate.Path, volume, out string checkedPath, out uint effectiveSerial,
+                    out string chainFailure, candidate.Root)
+                || effectiveSerial != candidate.VolumeSerial || !IsWithin(checkedPath, candidate.Root))
+                return Skipped(candidate.Id, candidate.Category, candidate.Size, candidate.LastWriteFileTime,
+                    chainFailure == "not_found" ? "changed" : chainFailure);
+            if (!TryGetVolumeSerial(volume, out uint currentSerial) || currentSerial != candidate.VolumeSerial)
+                return Skipped(candidate.Id, candidate.Category, candidate.Size, candidate.LastWriteFileTime, "volume_changed");
+            // Deny concurrent writes/deletes while the object identity and deletion are revalidated.
+            using SafeFileHandle handle = Open(candidate.Path, DeleteAccess | ReadAttributes, ShareRead);
             if (handle.IsInvalid) return Skipped(candidate.Id, candidate.Category, candidate.Size, candidate.LastWriteFileTime,
                 Marshal.GetLastWin32Error() is 5 or 32 ? "in_use" : "not_found");
             if (!GetInfo(handle, out ByHandleFileInformation info))
                 return Skipped(candidate.Id, candidate.Category, candidate.Size, candidate.LastWriteFileTime, "not_found");
             if ((info.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
                 return Skipped(candidate.Id, candidate.Category, candidate.Size, candidate.LastWriteFileTime, "reparse_point");
+            if (info.VolumeSerialNumber != candidate.VolumeSerial || info.VolumeSerialNumber != currentSerial)
+                return Skipped(candidate.Id, candidate.Category, candidate.Size, candidate.LastWriteFileTime, "volume_changed");
+            if (info.NumberOfLinks > 1)
+                return Skipped(candidate.Id, candidate.Category, candidate.Size, candidate.LastWriteFileTime, "hard_link");
             if ((info.FileAttributes & (uint)FileAttributes.Directory) != 0
                 || !TryGetFinalPath(handle, out string finalPath) || !IsWithin(finalPath, candidate.Root))
                 return Skipped(candidate.Id, candidate.Category, candidate.Size, candidate.LastWriteFileTime, "outside_scope");
             long size = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
             long write = ToFileTime(info.LastWriteTime);
-            if (ItemId(machineId, candidate.Category, info, size, write) != candidate.Id)
+            if (size != candidate.Size || write != candidate.LastWriteFileTime
+                || ItemId(machineId, candidate.Category, info, size, write) != candidate.Id)
                 return Skipped(candidate.Id, candidate.Category, candidate.Size, candidate.LastWriteFileTime, "changed");
-            if (new DateTime(write, DateTimeKind.Utc) > threshold)
+            if (!IsAtLeastAge(write, threshold))
                 return Skipped(candidate.Id, candidate.Category, size, write, "not_old_enough");
             Disposition disposition = new() { DeleteFile = 1 };
             if (!SetFileInformationByHandle(handle, FileDispositionInfo, ref disposition, (uint)Marshal.SizeOf<Disposition>()))
                 return Skipped(candidate.Id, candidate.Category, size, write,
                     Marshal.GetLastWin32Error() == 5 ? "access_denied" : "in_use");
-            _ = volume;
             return new Dictionary<string, object?> { ["item_id"] = candidate.Id, ["category"] = candidate.Category,
-                ["size_bytes"] = size, ["last_write_utc"] = new DateTime(write, DateTimeKind.Utc).ToString("O", CultureInfo.InvariantCulture),
+                ["size_bytes"] = size, ["last_write_utc"] = DateTime.FromFileTimeUtc(write).ToString("O", CultureInfo.InvariantCulture),
                 ["status"] = "removed", ["reason"] = "" };
         }
         catch (UnauthorizedAccessException)
@@ -452,13 +582,99 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
     internal static bool TryCanonicalRoot(string path, out string canonical)
     {
         canonical = "";
+        string root = Path.GetPathRoot(Path.GetFullPath(path)) ?? "";
+        if (root.Length < 2) return false;
+        return TryValidatePathChain(path, root[..2], out canonical, out _, out _, requireDirectory: true);
+    }
+
+    internal static bool TryValidatePathChain(string path, string volume, out string canonical,
+        out uint volumeSerial, out string failure, string? trustedParent = null, bool requireDirectory = false)
+    {
+        canonical = "";
+        volumeSerial = 0;
+        failure = "root_inaccessible";
         try
         {
-            using SafeFileHandle handle = Open(path, ReadAttributes, ShareRead | ShareWrite, BackupSemantics);
-            if (handle.IsInvalid || !GetInfo(handle, out ByHandleFileInformation info)
-                || (info.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0
-                || !TryGetFinalPath(handle, out canonical)) return false;
+            string fullPath = Path.GetFullPath(path);
+            string volumeRoot = volume.TrimEnd('\\', '/') + "\\";
+            if (!string.Equals(Path.GetPathRoot(fullPath), volumeRoot, StringComparison.OrdinalIgnoreCase))
+            { failure = "volume_changed"; return false; }
+            using SafeFileHandle volumeHandle = Open(volumeRoot, ReadAttributes, ShareRead, BackupSemantics);
+            if (volumeHandle.IsInvalid || !GetInfo(volumeHandle, out ByHandleFileInformation volumeInfo)
+                || (volumeInfo.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0
+                || (volumeInfo.FileAttributes & (uint)FileAttributes.Directory) == 0
+                || !TryGetFinalPath(volumeHandle, out string canonicalVolume))
+            {
+                failure = NativeFailure(Marshal.GetLastWin32Error());
+                return false;
+            }
+            volumeSerial = volumeInfo.VolumeSerialNumber;
+            string current = volumeRoot;
+            string relative = fullPath[volumeRoot.Length..];
+            string[] components = relative.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            if (components.Length == 0)
+            {
+                canonical = canonicalVolume;
+                failure = "";
+                return true;
+            }
+            for (int index = 0; index < components.Length; index++)
+            {
+                current = Path.Combine(current, components[index]);
+                using SafeFileHandle handle = Open(current, ReadAttributes, ShareRead, BackupSemantics);
+                if (handle.IsInvalid || !GetInfo(handle, out ByHandleFileInformation info))
+                { failure = NativeFailure(Marshal.GetLastWin32Error()); return false; }
+                if ((info.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
+                { failure = "reparse_point"; return false; }
+                if (info.VolumeSerialNumber != volumeSerial)
+                { failure = "volume_changed"; return false; }
+                bool isDirectory = (info.FileAttributes & (uint)FileAttributes.Directory) != 0;
+                if (index < components.Length - 1 && !isDirectory)
+                { failure = "outside_scope"; return false; }
+                if (index == components.Length - 1 && requireDirectory && !isDirectory)
+                { failure = "outside_scope"; return false; }
+                if (!TryGetFinalPath(handle, out canonical) || !IsWithin(canonical, canonicalVolume))
+                { failure = "outside_scope"; return false; }
+            }
+            if (trustedParent is not null && !IsWithin(canonical, trustedParent))
+            { failure = "outside_scope"; return false; }
+            failure = "";
             return true;
+        }
+        catch (FileNotFoundException) { failure = "not_found"; return false; }
+        catch (DirectoryNotFoundException) { failure = "not_found"; return false; }
+        catch (UnauthorizedAccessException) { failure = "access_denied"; return false; }
+        catch { failure = "root_inaccessible"; return false; }
+    }
+
+    private static string NativeFailure(int error) => error switch
+    {
+        2 or 3 => "not_found",
+        5 => "access_denied",
+        _ => "root_inaccessible"
+    };
+
+    private static bool SameVolume(string path, string volume)
+    {
+        try
+        {
+            string fullPath = Path.GetFullPath(path);
+            return string.Equals(Path.GetPathRoot(fullPath), volume.TrimEnd('\\', '/') + "\\",
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private static bool TryGetVolumeSerial(string volume, out uint serial)
+    {
+        serial = 0;
+        try
+        {
+            string root = volume.TrimEnd('\\', '/') + "\\";
+            var volumeName = new StringBuilder(261);
+            var fileSystem = new StringBuilder(261);
+            return GetVolumeInformation(root, volumeName, (uint)volumeName.Capacity, out serial,
+                out _, out _, fileSystem, (uint)fileSystem.Capacity);
         }
         catch { return false; }
     }
@@ -467,7 +683,7 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
     {
         try
         {
-            using SafeFileHandle handle = Open(path, ReadAttributes, ShareRead | ShareWrite, BackupSemantics);
+            using SafeFileHandle handle = Open(path, ReadAttributes, ShareRead, BackupSemantics);
             return handle.IsInvalid || !GetInfo(handle, out ByHandleFileInformation info)
                 || (info.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0;
         }
@@ -505,6 +721,9 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
     private static long ToFileTime(System.Runtime.InteropServices.ComTypes.FILETIME time) =>
         ((long)(uint)time.dwHighDateTime << 32) | (uint)time.dwLowDateTime;
 
+    internal static bool IsAtLeastAge(long fileTime, DateTime thresholdUtc) =>
+        DateTime.FromFileTimeUtc(fileTime) <= DateTime.SpecifyKind(thresholdUtc, DateTimeKind.Utc);
+
     private static SafeFileHandle Open(string path, uint access, uint share, uint extraFlags = 0) =>
         CreateFile(path, access, share, IntPtr.Zero, OpenExisting, OpenReparsePoint | extraFlags, IntPtr.Zero);
 
@@ -525,5 +744,8 @@ public sealed class DiskCleanupAgent : IDiskCleanupAction
         SafeFileHandle handle, StringBuilder path, uint length, uint flags);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetFileInformationByHandle(
         SafeFileHandle handle, uint infoClass, ref Disposition info, uint size);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool GetVolumeInformation(
+        string rootPath, StringBuilder volumeName, uint volumeNameSize, out uint serialNumber,
+        out uint maxComponentLength, out uint fileSystemFlags, StringBuilder fileSystemName, uint fileSystemNameSize);
     private static bool GetInfo(SafeFileHandle handle, out ByHandleFileInformation info) => GetFileInformationByHandle(handle, out info);
 }

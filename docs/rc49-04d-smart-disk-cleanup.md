@@ -19,11 +19,15 @@ Parâmetros: categorias fechadas, idade mínima de 1 a 3650 dias (padrão 15), l
 
 A prévia é um `AgentJob` sem mutação. Seu manifesto de até 200 itens registra identificador de arquivo derivado do handle, categoria, tamanho e `LastWriteTime`; o digest vincula endpoint/machine ID, job, parâmetros e itens. A prévia vence em 30 minutos e pertence ao mesmo endpoint e operador. O botão de execução exige confirmação explícita e `agents.change_agentmachine`.
 
-O agente usa handles Win32 abertos com `OPEN_REPARSE_POINT`, rejeita reparse points, valida o caminho final, confere a identidade do objeto novamente e exclui pelo handle. Arquivo alterado, em uso ou sem acesso suficiente é ignorado; não há alteração de ACL nem tentativa de tomar propriedade. Limites de leitura e quantidade são reportados como estimativa parcial, nunca como inventário completo.
+O agente converte todos os FILETIME por `DateTime.FromFileTimeUtc`; arquivos exatamente no limite de idade são elegíveis. Antes e durante a descoberta, valida cada componente do caminho desde a raiz do volume com `OPEN_REPARSE_POINT`. Perfis precisam ser filhos diretos de `Users`; junctions/reparse points intermediários e destinos fora da raiz confiável são rejeitados. Arquivos com hard links são ignorados.
+
+Imediatamente antes da exclusão, o agente reabre o objeto sem compartilhar escrita/exclusão e revalida volume/serial, identidade, tamanho, idade e caminho final. A remoção é feita pelo handle; arquivos alterados, em uso, inacessíveis ou fora do escopo são registrados como ignorados, sem alteração de ACL nem tentativa de tomar propriedade. A API recalcula o digest, limita os bytes totais, valida categorias e confere coerência dos totais, estados e resultados de política.
+
+Prévia e resultado distinguem `discovery_status` completo/incompleto e o estado por categoria: elegível, sem arquivos elegíveis, indisponível, raiz inacessível, descoberta incompleta ou limite atingido. Falta de raiz não é apresentada como prova de ausência de arquivos. Limites de leitura e quantidade são reportados como estimativa parcial, nunca como inventário completo.
 
 Uma operação manual ou por política bloqueia novas mutações de limpeza enquanto existe job ativo ou resultado sem reconciliação válida/conflitante. `bytes_removed` mede o tamanho lógico dos arquivos cuja exclusão foi confirmada; `free_space_delta_bytes` mede separadamente a mudança de espaço livre e pode diferir por atividade concorrente.
 
-Políticas usam somente `IntelligentExecutionPolicy` e o scheduler existente. O agente revalida as condições locais antes de começar e antes de cada arquivo. Se a condição mudar antes de qualquer remoção, a ocorrência segue o tratamento configurado de espera/ignorar. Após remoção parcial, o resultado parcial é preservado e não é convertido em uma ocorrência de espera que esconderia a mutação.
+Políticas usam somente `IntelligentExecutionPolicy` e o scheduler existente. O agente revalida as condições locais antes de começar e antes de cada arquivo. Se a condição mudar antes de qualquer remoção, a ocorrência segue o tratamento configurado de espera/ignorar. Após remoção parcial, o resultado parcial é preservado e não é convertido em uma ocorrência de espera que esconderia a mutação. Se timeout/cancelamento ocorrer após uma ou mais exclusões, o agente retorna um resultado `partial` com `execution_state=cancelled_after_partial`, itens removidos e itens ainda não processados; o executor mantém a propriedade da execução até esse resultado tardio e a barreira de reconciliação continua ativa.
 
 ## Configuração futura
 
@@ -43,7 +47,7 @@ Falha, timeout, interrupção, expiração, cancelamento ou recibo conflitante a
 
 - Testes Django: esquema fechado, flags/allowlist/capability, ownership e validade da prévia, digest/manifests, confirmação, idempotência e bloqueio de resultado inconclusivo.
 - PostgreSQL: mesma solicitação concorrente produz um único job.
-- Windows: arquivos sintéticos, lock, substituição concorrente do caminho, junction quando permitido pelo runner, caminho arbitrário rejeitado, capability e timeout.
+- Windows: arquivos sintéticos recentes, antigos e exatamente no limite; lock/escrita concorrente, substituição e alteração de idade após prévia, junction intermediária, hard link, destino fora da raiz autorizada, caminho arbitrário rejeitado, capability e timeout/cancelamento com evidência parcial.
 - Navegador: prévia, confirmação, resultado, escaping, viewport desktop/mobile e captura visual.
 
 Os testes utilizam somente dados sintéticos locais/CI. A PR não remove arquivos de endpoints, ativa flags, modifica produção nem publica agente.

@@ -18,10 +18,67 @@ internal static class DiskCleanupTests
         {
             string rootPath = Path.Combine(sandbox, "Temp");
             Directory.CreateDirectory(rootPath);
-            Check(DiskCleanupAgent.TryCanonicalRoot(rootPath, out string canonical), "Synthetic root did not open safely");
-            var root = new DiskCleanupAgent.Root("windows_temp", rootPath, canonical, Path.GetPathRoot(rootPath)![..2]);
+            string volume = Path.GetPathRoot(rootPath)![..2];
+            Check(DiskCleanupAgent.TryValidatePathChain(rootPath, volume, out string canonical,
+                out uint volumeSerial, out _, requireDirectory: true), "Synthetic root did not open safely");
+            var root = new DiskCleanupAgent.Root("windows_temp", rootPath, canonical, volume, volumeSerial);
             string machine = Guid.NewGuid().ToString();
             DateTime old = DateTime.UtcNow.AddDays(-30);
+
+            DateTime ageThreshold = DateTime.UtcNow.AddDays(-16);
+            Check(DiskCleanupAgent.IsAtLeastAge(ageThreshold.ToFileTimeUtc(), ageThreshold),
+                "A file exactly at the age threshold was not considered eligible");
+            Check(DiskCleanupAgent.IsAtLeastAge(ageThreshold.AddTicks(-1).ToFileTimeUtc(), ageThreshold),
+                "An older file was not considered eligible");
+            Check(!DiskCleanupAgent.IsAtLeastAge(ageThreshold.AddTicks(1).ToFileTimeUtc(), ageThreshold),
+                "A recent file past the threshold was considered eligible");
+
+            var cancellationRows = new List<DiskCleanupAgent.Candidate>
+            {
+                new(new string('a', 64), "windows_temp", "synthetic-a", canonical, 10, old.ToFileTimeUtc(), volumeSerial),
+                new(new string('b', 64), "windows_temp", "synthetic-b", canonical, 20, old.ToFileTimeUtc(), volumeSerial)
+            };
+            using (var cancellation = new CancellationTokenSource())
+            {
+                DiskCleanupAgent.ApplyResult partial = DiskCleanupAgent.ApplyCandidates(cancellationRows, candidate =>
+                {
+                    cancellation.Cancel();
+                    return new Dictionary<string, object?> { ["item_id"] = candidate.Id,
+                        ["status"] = "removed", ["reason"] = "" };
+                }, null, cancellation.Token);
+                Check(partial.InterruptedAfterMutation
+                    && Equals(partial.Outcomes[0]["status"], "removed")
+                    && Equals(partial.Outcomes[1]["reason"], "cancelled"),
+                    "Cancellation after a removal did not preserve completed and pending item evidence");
+            }
+            using (var cancellation = new CancellationTokenSource())
+            {
+                cancellation.Cancel();
+                bool cancelledWithoutMutation = false;
+                try { _ = DiskCleanupAgent.ApplyCandidates(cancellationRows, _ => throw new Exception("must not run"), null, cancellation.Token); }
+                catch (OperationCanceledException) { cancelledWithoutMutation = true; }
+                Check(cancelledWithoutMutation, "Cancellation before mutation should remain a cancellation, not a partial result");
+            }
+
+            string ageRecent = Path.Combine(rootPath, "recent.tmp");
+            File.WriteAllText(ageRecent, "recent synthetic file");
+            File.SetLastWriteTimeUtc(ageRecent, ageThreshold.AddMinutes(1));
+            var recentRows = new List<DiskCleanupAgent.Candidate>();
+            DiskCleanupAgent.AddCandidate(ageRecent, root, machine, ageThreshold, recentRows);
+            Check(recentRows.Count == 0, "A recent synthetic file was included in preview discovery");
+            string ageExact = Path.Combine(rootPath, "exact-boundary.tmp");
+            File.WriteAllText(ageExact, "exact synthetic file");
+            File.SetLastWriteTimeUtc(ageExact, ageThreshold);
+            DateTime exactStored = File.GetLastWriteTimeUtc(ageExact);
+            var exactRows = new List<DiskCleanupAgent.Candidate>();
+            DiskCleanupAgent.AddCandidate(ageExact, root, machine, exactStored, exactRows);
+            Check(exactRows.Count == 1, "A synthetic file exactly at the stored age boundary was excluded");
+            string ageOld = Path.Combine(rootPath, "old-boundary.tmp");
+            File.WriteAllText(ageOld, "old synthetic file");
+            File.SetLastWriteTimeUtc(ageOld, ageThreshold.AddMinutes(-1));
+            var ageOldRows = new List<DiskCleanupAgent.Candidate>();
+            DiskCleanupAgent.AddCandidate(ageOld, root, machine, ageThreshold, ageOldRows);
+            Check(ageOldRows.Count == 1, "An old synthetic file was excluded from preview discovery");
 
             string lockedPath = Path.Combine(rootPath, "locked.tmp");
             File.WriteAllText(lockedPath, "synthetic only");
@@ -52,11 +109,24 @@ internal static class DiskCleanupTests
                 "A path replacement after preview was not detected");
             Check(File.Exists(changedPath) && File.Exists(movedPath), "Path race deleted one of the replacement objects");
 
+            string modifiedPath = Path.Combine(rootPath, "modified-after-preview.tmp");
+            File.WriteAllText(modifiedPath, "old content");
+            File.SetLastWriteTimeUtc(modifiedPath, old);
+            var modifiedRows = new List<DiskCleanupAgent.Candidate>();
+            DiskCleanupAgent.AddCandidate(modifiedPath, root, machine, DateTime.UtcNow.AddDays(-15), modifiedRows);
+            Check(modifiedRows.Count == 1, "Age revalidation fixture was not discovered");
+            File.SetLastWriteTimeUtc(modifiedPath, DateTime.UtcNow);
+            var modified = DiskCleanupAgent.TryDelete(modifiedRows[0], root.Volume, machine, DateTime.UtcNow.AddDays(-15));
+            Check(Equals(modified["status"], "skipped") && File.Exists(modifiedPath),
+                "A file whose age changed after preview was deleted");
+
             string external = Path.Combine(sandbox, "outside");
             Directory.CreateDirectory(external);
             string externalFile = Path.Combine(external, "outside.tmp");
             File.WriteAllText(externalFile, "outside authorized root");
-            string link = Path.Combine(rootPath, "redirect");
+            string intermediate = Path.Combine(rootPath, "parent");
+            Directory.CreateDirectory(intermediate);
+            string link = Path.Combine(intermediate, "redirect");
             try
             {
                 using Process junction = Process.Start(new ProcessStartInfo("cmd.exe")
@@ -68,12 +138,39 @@ internal static class DiskCleanupTests
                 junction.WaitForExit();
                 if (junction.ExitCode != 0) throw new IOException("Junction fixture is unavailable.");
                 var linkRows = new List<DiskCleanupAgent.Candidate>();
-                DiskCleanupAgent.AddCandidate(Path.Combine(link, "outside.tmp"), root, machine, DateTime.UtcNow.AddDays(-15), linkRows);
-                Check(linkRows.Count == 0 && File.Exists(externalFile), "Reparse point was followed during discovery");
+                string redirectedPath = Path.Combine(link, "outside.tmp");
+                DiskCleanupAgent.AddCandidate(redirectedPath, root, machine, DateTime.UtcNow.AddDays(-15), linkRows);
+                Check(linkRows.Count == 0 && File.Exists(externalFile), "An intermediate reparse point was followed during discovery");
+                Check(!DiskCleanupAgent.TryValidatePathChain(externalFile, volume, out _, out _, out _, canonical),
+                    "An arbitrary target outside the trusted profile/root was accepted");
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.ComponentModel.Win32Exception)
             {
                 Console.WriteLine("Disk cleanup junction fixture skipped: runner policy does not allow junction creation.");
+            }
+
+            string hardLinkSource = Path.Combine(rootPath, "hardlink-source.tmp");
+            string hardLinkAlias = Path.Combine(rootPath, "hardlink-alias.tmp");
+            File.WriteAllText(hardLinkSource, "shared synthetic data");
+            File.SetLastWriteTimeUtc(hardLinkSource, old);
+            try
+            {
+                using Process hardLink = Process.Start(new ProcessStartInfo("cmd.exe")
+                {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    ArgumentList = { "/c", "mklink", "/H", hardLinkAlias, hardLinkSource },
+                    RedirectStandardError = true, RedirectStandardOutput = true
+                }) ?? throw new IOException("Could not start hard-link fixture command.");
+                hardLink.WaitForExit();
+                if (hardLink.ExitCode != 0) throw new IOException("Hard-link fixture is unavailable.");
+                var hardLinkRows = new List<DiskCleanupAgent.Candidate>();
+                DiskCleanupAgent.AddCandidate(hardLinkSource, root, machine, DateTime.UtcNow.AddDays(-15), hardLinkRows);
+                Check(hardLinkRows.Count == 0 && File.Exists(hardLinkSource) && File.Exists(hardLinkAlias),
+                    "A multiply linked file was selected for deletion");
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.ComponentModel.Win32Exception)
+            {
+                Console.WriteLine("Disk cleanup hard-link fixture skipped: runner policy does not allow hard-link creation.");
             }
 
             using JsonDocument parameters = JsonDocument.Parse("""{"mode":"preview","categories":["windows_temp"],"min_age_days":15,"max_bytes":1048576,"volume":"C:"}""");

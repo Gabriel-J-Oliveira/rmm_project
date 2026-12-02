@@ -51,7 +51,8 @@ class DiskCleanupContractTests(TestCase):
             'preview_job_id': '', 'items': [row], 'criteria': params,
             'estimated_bytes_by_category': {'windows_temp': 100},
             'eligible_count_by_category': {'windows_temp': 1},
-            'skipped_by_category_reason': {}, 'scan_limited': False,
+            'skipped_by_category_reason': {}, 'scan_limited': False, 'discovery_status': 'complete',
+            'category_status': {'windows_temp': 'eligible'},
             'free_space_before_bytes': 1000}
         job.result = {'machine_id': self.endpoint.machine_id, 'output': output}
         job.save(update_fields=['result'])
@@ -63,6 +64,85 @@ class DiskCleanupContractTests(TestCase):
                        {'min_age_days': 0}, {'max_bytes': 10 * 1024 ** 3 + 1}):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 self.parameters(**values)
+
+    def test_execute_manifest_cannot_exceed_selected_byte_limit_or_categories(self):
+        preview_id = str(uuid.uuid4())
+        base = {'mode': 'execute', 'categories': ['windows_temp'], 'min_age_days': 15,
+            'max_bytes': 100, 'volume': 'C:', 'preview_job_id': preview_id,
+            'preview_sha256': 'a' * 64, 'confirm_cleanup': True}
+        with self.assertRaisesRegex(ValueError, 'invalid_confirmation'):
+            normalize_parameters({**base, 'items': [
+                {'item_id': 'a' * 64, 'category': 'windows_temp', 'size_bytes': 101,
+                 'last_write_utc': '2026-01-01T00:00:00Z'}]}, mode='execute')
+        with self.assertRaisesRegex(ValueError, 'invalid_confirmation'):
+            normalize_parameters({**base, 'items': [
+                {'item_id': 'a' * 64, 'category': 'user_temp', 'size_bytes': 10,
+                 'last_write_utc': '2026-01-01T00:00:00Z'}]}, mode='execute')
+
+    def test_preview_distinguishes_empty_inaccessible_and_incomplete_categories(self):
+        preview, _, output = self.make_preview()
+        output['category_status'] = {'windows_temp': 'root_inaccessible'}
+        with self.assertRaisesRegex(ValueError, 'result_invalid'):
+            validate_result(preview, output)
+        output['category_status'] = {'windows_temp': 'eligible'}
+        output['discovery_status'] = 'incomplete'
+        validate_result(preview, output)
+
+    def test_execute_result_recomputes_digest_and_rejects_incoherent_partial(self):
+        preview, row, preview_output = self.make_preview()
+        params = {'mode': 'execute', 'categories': ['windows_temp'], 'min_age_days': 15,
+            'max_bytes': 1048576, 'volume': 'C:', 'preview_job_id': str(preview.pk),
+            'preview_sha256': preview_output['preview_sha256'], 'items': [row], 'confirm_cleanup': True}
+        job = AgentJob.objects.create(endpoint=self.endpoint, job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+            created_by=self.user.get_username(), payload={'action_id': 'disk_cleanup', 'parameters': params})
+        output = {'schema_version': 1, 'action_id': 'disk_cleanup', 'action_version': 1,
+            'mode': 'execute', 'machine_id': self.endpoint.machine_id, 'volume': 'C:',
+            'preview_sha256': preview_output['preview_sha256'], 'preview_job_id': str(preview.pk),
+            'items': [{**row, 'status': 'removed', 'reason': ''}], 'status': 'completed',
+            'execution_state': 'completed', 'confirm_cleanup': True,
+            'counts_by_category': {'windows_temp': 1}, 'eligible_count_by_category': {'windows_temp': 1},
+            'removed_bytes_by_category': {'windows_temp': 100}, 'skipped_by_reason': {},
+            'discovery_skipped_by_category_reason': {}, 'scan_limited': False,
+            'discovery_status': 'complete', 'category_status': {'windows_temp': 'eligible'},
+            'free_space_before_bytes': 1000, 'free_space_after_bytes': 1100,
+            'bytes_removed': 100, 'free_space_delta_bytes': 100, 'policy_condition': None}
+        validate_result(job, output)
+        output['preview_sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'result_mismatch'):
+            validate_result(job, output)
+        output['preview_sha256'] = preview_output['preview_sha256']
+        output['status'] = 'partial'
+        output['execution_state'] = 'cancelled_after_partial'
+        with self.assertRaisesRegex(ValueError, 'result_invalid'):
+            validate_result(job, output)
+
+    def test_cancelled_after_partial_preserves_removed_and_pending_manifest_rows(self):
+        preview_id = str(uuid.uuid4())
+        rows = [
+            {'item_id': 'a' * 64, 'category': 'windows_temp', 'size_bytes': 100,
+             'last_write_utc': '2026-01-01T00:00:00.0000000Z'},
+            {'item_id': 'b' * 64, 'category': 'windows_temp', 'size_bytes': 200,
+             'last_write_utc': '2026-01-02T00:00:00.0000000Z'}]
+        preview_parameters = {'mode': 'preview', 'categories': ['windows_temp'], 'min_age_days': 15,
+            'max_bytes': 1048576, 'volume': 'C:'}
+        digest = preview_digest(self.endpoint, preview_id, preview_parameters, rows)
+        params = {**preview_parameters, 'mode': 'execute', 'preview_job_id': preview_id,
+            'preview_sha256': digest, 'items': rows, 'confirm_cleanup': True}
+        job = AgentJob.objects.create(endpoint=self.endpoint, job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+            created_by=self.user.get_username(), payload={'action_id': 'disk_cleanup', 'parameters': params})
+        output = {'schema_version': 1, 'action_id': 'disk_cleanup', 'action_version': 1,
+            'mode': 'execute', 'machine_id': self.endpoint.machine_id, 'volume': 'C:',
+            'preview_sha256': digest, 'preview_job_id': preview_id,
+            'items': [{**rows[0], 'status': 'removed', 'reason': ''},
+                      {**rows[1], 'status': 'skipped', 'reason': 'cancelled'}],
+            'status': 'partial', 'execution_state': 'cancelled_after_partial', 'confirm_cleanup': True,
+            'counts_by_category': {'windows_temp': 2}, 'eligible_count_by_category': {'windows_temp': 2},
+            'removed_bytes_by_category': {'windows_temp': 100}, 'skipped_by_reason': {'cancelled': 1},
+            'discovery_skipped_by_category_reason': {}, 'scan_limited': False,
+            'discovery_status': 'complete', 'category_status': {'windows_temp': 'eligible'},
+            'free_space_before_bytes': 1000, 'free_space_after_bytes': 1100,
+            'bytes_removed': 100, 'free_space_delta_bytes': 100, 'policy_condition': None}
+        validate_result(job, output)
 
     def test_preview_digest_binds_endpoint_job_parameters_and_items(self):
         params = self.parameters()
@@ -95,17 +175,23 @@ class DiskCleanupContractTests(TestCase):
                      'policy_context': {}})
         output = {'schema_version': 1, 'action_id': 'disk_cleanup', 'action_version': 1,
             'mode': 'policy', 'machine_id': self.endpoint.machine_id, 'volume': 'C:',
-            'preview_sha256': '', 'preview_job_id': str(job.pk), 'items': [],
+            'preview_sha256': preview_digest(self.endpoint, job.pk, params, []),
+            'preview_job_id': str(job.pk), 'items': [],
             'status': 'result_unknown', 'confirm_cleanup': False,
+            'execution_state': 'result_unknown',
             'counts_by_category': {'windows_temp': 0}, 'eligible_count_by_category': {'windows_temp': 0},
             'removed_bytes_by_category': {'windows_temp': 0}, 'skipped_by_reason': {},
             'discovery_skipped_by_category_reason': {}, 'scan_limited': False,
+            'discovery_status': 'complete', 'category_status': {'windows_temp': 'empty'},
             'free_space_before_bytes': 1000, 'free_space_after_bytes': 1000,
             'bytes_removed': 0, 'free_space_delta_bytes': 0,
             'policy_condition': {'state': 'met', 'operator': 'all', 'rules': []}}
         job.result = {'machine_id': self.endpoint.machine_id, 'output': output}
         validate_result(job, output)
         self.assertEqual(unresolved_job(self.endpoint), job)
+        inconsistent = dict(output, discovery_status='not_run_condition', category_status={'windows_temp': 'not_evaluated'})
+        with self.assertRaisesRegex(ValueError, 'result_invalid'):
+            validate_result(job, inconsistent)
 
     @override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
         NIGHTOWL_DISK_CLEANUP_ENABLED=True, NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS=[])

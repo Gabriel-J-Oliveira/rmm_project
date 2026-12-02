@@ -26,8 +26,10 @@ TERMINAL = {AgentJob.STATUS_COMPLETED, AgentJob.STATUS_FAILED, AgentJob.STATUS_T
             AgentJob.STATUS_UNSUPPORTED, AgentJob.STATUS_INVALID_PARAMETERS}
 ITEM_STATES = {'removed', 'skipped'}
 SKIP_REASONS = {'changed', 'in_use', 'access_denied', 'reparse_point', 'outside_scope',
-                'not_old_enough', 'volume_changed', 'limit_reached', 'not_found', 'condition_not_met'}
-DISCOVERY_REASONS = SKIP_REASONS - {'condition_not_met'} | {'scan_limit_reached'}
+                'not_old_enough', 'volume_changed', 'limit_reached', 'not_found', 'condition_not_met',
+                'hard_link', 'root_inaccessible', 'cancelled'}
+DISCOVERY_REASONS = SKIP_REASONS - {'condition_not_met', 'cancelled'} | {'scan_limit_reached'}
+CATEGORY_STATES = {'eligible', 'empty', 'unavailable', 'root_inaccessible', 'incomplete', 'limit_reached', 'not_evaluated'}
 
 
 def _safe_error_code(value):
@@ -74,10 +76,11 @@ def normalize_parameters(value, *, mode=None):
                 or any(not isinstance(item, dict) or set(item) != {'item_id', 'category', 'size_bytes', 'last_write_utc'}
                        or not isinstance(item.get('item_id'), str)
                        or not re.fullmatch(r'[0-9a-f]{64}', item['item_id'], re.ASCII)
-                       or item.get('category') not in CATEGORIES or type(item.get('size_bytes')) is not int
+                       or item.get('category') not in categories or type(item.get('size_bytes')) is not int
                        or item['size_bytes'] < 0 or not isinstance(item.get('last_write_utc'), str)
                        for item in rows)
                 or len({item['item_id'] for item in rows}) != len(rows)
+                or sum(item['size_bytes'] for item in rows) > maximum
                 or value.get('confirm_cleanup') is not True):
             raise ValueError('disk_cleanup_invalid_confirmation')
         result.update({'preview_job_id': preview_id, 'preview_sha256': digest,
@@ -241,7 +244,8 @@ def validate_result(job, output):
         ids.add(item['item_id'])
     if mode == 'preview':
         if set(output) != common | {'criteria', 'estimated_bytes_by_category', 'eligible_count_by_category',
-                                    'skipped_by_category_reason', 'scan_limited', 'free_space_before_bytes'}:
+                                    'skipped_by_category_reason', 'scan_limited', 'discovery_status',
+                                    'category_status', 'free_space_before_bytes'}:
             raise ValueError('disk_cleanup_result_invalid')
         params = normalize_parameters(job.payload['parameters'], mode='preview')
         eligible_counts = {category: sum(item['category'] == category for item in output['items'])
@@ -250,9 +254,15 @@ def validate_result(job, output):
                      for category in params['categories']}
         if (output['criteria'] != params or type(output['free_space_before_bytes']) is not int
                 or output['free_space_before_bytes'] < 0
-                or not isinstance(output['estimated_bytes_by_category'], dict)
+                or not _valid_int_map(output.get('estimated_bytes_by_category'), params['categories'])
                 or output['estimated_bytes_by_category'] != estimated
+                or not _valid_int_map(output.get('eligible_count_by_category'), params['categories'])
                 or output['eligible_count_by_category'] != eligible_counts
+                or not _valid_category_status(output.get('category_status'), params['categories'])
+                or any(state == 'not_evaluated' for state in output['category_status'].values())
+                or any((output['category_status'][category] == 'eligible') != (eligible_counts[category] > 0)
+                       for category in params['categories'])
+                or output.get('discovery_status') not in {'complete', 'incomplete'}
                 or not isinstance(output['skipped_by_category_reason'], dict)
                 or any(not isinstance(key, str) or key.count(':') != 1
                        or key.split(':', 1)[0] not in params['categories']
@@ -260,6 +270,7 @@ def validate_result(job, output):
                        or type(value) is not int or value < 0
                        for key, value in output['skipped_by_category_reason'].items())
                 or type(output['scan_limited']) is not bool
+                or (output['scan_limited'] and output['discovery_status'] != 'incomplete')
                 or len(output['items']) > MAX_ITEMS
                 or sum(item['size_bytes'] for item in output['items']) > params['max_bytes']
                 or any(item['category'] not in params['categories'] for item in output['items'])
@@ -267,9 +278,9 @@ def validate_result(job, output):
                 or output['preview_sha256'] != preview_digest(job.endpoint, job.pk, params, output['items'])):
             raise ValueError('disk_cleanup_result_invalid')
         return
-    required = common | {'status', 'confirm_cleanup', 'counts_by_category', 'removed_bytes_by_category',
+    required = common | {'status', 'execution_state', 'confirm_cleanup', 'counts_by_category', 'removed_bytes_by_category',
                          'eligible_count_by_category', 'skipped_by_reason',
-                         'discovery_skipped_by_category_reason', 'scan_limited',
+                         'discovery_skipped_by_category_reason', 'scan_limited', 'discovery_status', 'category_status',
                          'free_space_before_bytes', 'free_space_after_bytes',
                          'bytes_removed', 'free_space_delta_bytes', 'policy_condition'}
     if set(output) != required or output['status'] not in {'completed', 'partial', 'failed', 'result_unknown'}:
@@ -292,11 +303,16 @@ def validate_result(job, output):
     for item in output['items']:
         if item['status'] == 'skipped':
             expected_skips[item['reason']] = expected_skips.get(item['reason'], 0) + 1
-    if (output['counts_by_category'] != expected_counts
+    if (not _valid_int_map(output.get('counts_by_category'), selected)
+            or not _valid_int_map(output.get('eligible_count_by_category'), selected)
+            or not _valid_int_map(output.get('removed_bytes_by_category'), selected)
+            or output['counts_by_category'] != expected_counts
             or output['eligible_count_by_category'] != expected_counts
             or output['removed_bytes_by_category'] != expected_removed
             or output['skipped_by_reason'] != expected_skips
             or type(output['scan_limited']) is not bool
+            or output.get('discovery_status') not in {'complete', 'incomplete', 'not_run_condition'}
+            or not _valid_category_status(output.get('category_status'), selected)
             or not isinstance(output['discovery_skipped_by_category_reason'], dict)
             or any(not isinstance(key, str) or key.count(':') != 1
                    or key.split(':', 1)[0] not in job.payload['parameters']['categories']
@@ -305,6 +321,8 @@ def validate_result(job, output):
                    for key, value in output['discovery_skipped_by_category_reason'].items())):
         raise ValueError('disk_cleanup_result_invalid')
     if any(item['category'] not in selected or _invalid_timestamp(item['last_write_utc']) for item in output['items']):
+        raise ValueError('disk_cleanup_result_invalid')
+    if sum(item['size_bytes'] for item in output['items']) > job.payload['parameters']['max_bytes']:
         raise ValueError('disk_cleanup_result_invalid')
     if mode == 'execute':
         params = normalize_parameters(job.payload['parameters'], mode='execute')
@@ -316,11 +334,33 @@ def validate_result(job, output):
             expected = expected_items[row['item_id']]
             if any(row[key] != expected[key] for key in ('category', 'size_bytes', 'last_write_utc')):
                 raise ValueError('disk_cleanup_result_mismatch')
+        preview_parameters = {key: params[key] for key in ('categories', 'min_age_days', 'max_bytes', 'volume')}
+        preview_parameters['mode'] = 'preview'
+        recomputed_digest = preview_digest(job.endpoint, params['preview_job_id'], preview_parameters, params['items'])
+        if params['preview_sha256'] != recomputed_digest or output['preview_sha256'] != recomputed_digest:
+            raise ValueError('disk_cleanup_result_mismatch')
     if mode == 'policy':
         evaluation = output['policy_condition']
         if (not isinstance(evaluation, dict) or evaluation.get('state') not in {'met', 'not_met', 'indeterminate'}
                 or evaluation.get('operator') not in {'all', 'any'} or not isinstance(evaluation.get('rules'), list)):
             raise ValueError('disk_cleanup_result_invalid')
+        if output['discovery_status'] == 'not_run_condition':
+            if (evaluation['state'] == 'met' or output['status'] != 'completed'
+                    or output['execution_state'] != 'completed' or output['items']
+                    or output['bytes_removed'] != 0
+                    or output['free_space_after_bytes'] != output['free_space_before_bytes']
+                    or any(value != 'not_evaluated' for value in output['category_status'].values())):
+                raise ValueError('disk_cleanup_result_invalid')
+        elif output['discovery_status'] not in {'complete', 'incomplete'}:
+            raise ValueError('disk_cleanup_result_invalid')
+        else:
+            if any(state == 'not_evaluated' for state in output['category_status'].values()):
+                raise ValueError('disk_cleanup_result_invalid')
+            params = normalize_parameters(job.payload['parameters'], mode='policy')
+            preview_parameters = {key: params[key] for key in ('categories', 'min_age_days', 'max_bytes', 'volume')}
+            preview_parameters['mode'] = 'policy'
+            if output['preview_sha256'] != preview_digest(job.endpoint, job.pk, preview_parameters, output['items']):
+                raise ValueError('disk_cleanup_result_mismatch')
     elif output['policy_condition'] is not None:
         raise ValueError('disk_cleanup_result_invalid')
     removed_sum = sum(row['size_bytes'] for row in output['items'] if row['status'] == 'removed')
@@ -329,11 +369,36 @@ def validate_result(job, output):
     delta = output['free_space_after_bytes'] - output['free_space_before_bytes']
     if output['free_space_delta_bytes'] != delta:
         raise ValueError('disk_cleanup_result_invalid')
+    if mode != 'policy' and output['discovery_status'] not in {'complete', 'incomplete'}:
+        raise ValueError('disk_cleanup_result_invalid')
+    removed_any = removed_sum > 0
+    skipped_any = bool(expected_skips)
+    if (output['execution_state'] not in {'completed', 'partial', 'failed', 'result_unknown', 'cancelled_after_partial'}
+            or (output['execution_state'] == 'cancelled_after_partial'
+                and (output['status'] != 'partial' or not removed_any or expected_skips.get('cancelled', 0) == 0))
+            or (expected_skips.get('cancelled', 0) > 0 and output['execution_state'] != 'cancelled_after_partial')
+            or (output['status'] != 'result_unknown' and output['execution_state'] not in {
+                output['status'], 'cancelled_after_partial'})):
+        raise ValueError('disk_cleanup_result_invalid')
+    if (output['status'] == 'completed' and skipped_any
+            or output['status'] == 'failed' and (removed_any or not skipped_any)
+            or output['status'] == 'partial' and (not removed_any or not skipped_any)):
+        raise ValueError('disk_cleanup_result_invalid')
 
 
 def _invalid_timestamp(value):
     if not isinstance(value, str):
         return True
+
+
+def _valid_category_status(value, selected):
+    return (isinstance(value, dict) and set(value) == set(selected)
+            and all(isinstance(state, str) and state in CATEGORY_STATES for state in value.values()))
+
+
+def _valid_int_map(value, selected):
+    return (isinstance(value, dict) and set(value) == set(selected)
+            and all(type(amount) is int and amount >= 0 for amount in value.values()))
     try:
         parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
         return parsed.tzinfo is None

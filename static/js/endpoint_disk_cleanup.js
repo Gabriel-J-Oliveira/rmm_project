@@ -115,16 +115,20 @@
         const omitted = data.skipped_by_category_reason || {};
         const categoryLabels = { windows_temp: "Temporários do Windows", user_temp: "Temporários de usuários",
             wer_reports: "Relatórios de erros", crash_dumps: "Dumps de falhas" };
+        const categoryStates = { eligible: "Itens encontrados", empty: "Sem arquivos elegíveis",
+            unavailable: "Categoria indisponível", root_inaccessible: "Raiz inacessível",
+            incomplete: "Descoberta incompleta", not_evaluated: "Não avaliada" };
+        const states = data.category_status || {};
         const rows = Object.keys(categoryLabels).filter(key => Object.prototype.hasOwnProperty.call(categories, key)).map(key =>
-            '<tr><th>' + categoryLabels[key] + '</th><td>' + Number(categories[key] || 0).toLocaleString("pt-BR") + '</td><td>' + bytes(estimates[key] || 0) + '</td></tr>').join("");
+            '<tr><th>' + categoryLabels[key] + '</th><td>' + escapeHtml(categoryStates[states[key]] || "Estado não informado") + '</td><td>' + Number(categories[key] || 0).toLocaleString("pt-BR") + '</td><td>' + bytes(estimates[key] || 0) + '</td></tr>').join("");
         const skipped = Object.keys(omitted).map(key => '<li>' + escapeHtml(key.replace(":", " · ")) + ': ' + Number(omitted[key]).toLocaleString("pt-BR") + '</li>').join("");
-        const incomplete = data.scan_limited ? '<p class="dc-warning">A varredura atingiu o limite de leitura. Esta estimativa é parcial; reduza as categorias ou execute nova prévia.</p>' : "";
+        const incomplete = data.discovery_status === "incomplete" ? '<p class="dc-warning">A descoberta não pôde ser concluída em todas as raízes autorizadas. As quantidades são parciais; consulte os motivos e não interprete uma raiz indisponível como ausência de arquivos.</p>' : "";
         const manifestCount = Array.isArray(data.items) ? data.items.length : 0;
         const confirm = manifestCount === 0 ? '<p class="dc-note">Nenhum item elegível foi encontrado; não há operação para confirmar.</p>' :
             gate && gate.can_execute ? '<label class="dc-confirm"><input type="checkbox" data-dc-confirm> Confirmo a exclusão somente dos ' + manifestCount + ' itens listados nesta prévia.</label><button type="button" data-dc-execute disabled>Excluir itens pré-visualizados</button>' :
                 '<p class="dc-warning">Você pode consultar a prévia, mas não possui a permissão necessária para confirmar exclusões.</p>';
         content.querySelector("[data-dc-result]").innerHTML = '<div class="dc-summary"><strong>Estimativa; ainda não é espaço recuperado</strong><span>Espaço livre antes: ' + bytes(data.free_space_before_bytes) + '</span></div>' +
-            '<div class="dc-table-wrap"><table><thead><tr><th>Categoria</th><th>Arquivos elegíveis</th><th>Estimativa</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + incomplete +
+            '<div class="dc-table-wrap"><table><thead><tr><th>Categoria</th><th>Estado da descoberta</th><th>Arquivos elegíveis</th><th>Estimativa</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + incomplete +
             (skipped ? '<details><summary>Itens ignorados na descoberta</summary><ul>' + skipped + '</ul></details>' : '') +
             '<p class="dc-note">A confirmação fica vinculada a este endpoint, machine_id, operador, parâmetros, manifesto e expira em 30 minutos. Arquivos alterados ou bloqueados serão ignorados.</p>' + confirm;
         const checkbox = content.querySelector("[data-dc-confirm]");
@@ -170,6 +174,8 @@
                 throw new Error(final.error_code || "cleanup_result_unconfirmed");
             }
             const labels = { completed: "Concluída", partial: "Parcial", failed: "Falhou", result_unknown: "Resultado inconclusivo" };
+            const executionNote = result.execution_state === "cancelled_after_partial"
+                ? '<p class="dc-warning">A operação foi cancelada depois de iniciar exclusões. O resultado preserva os itens removidos e os itens não processados.</p>' : "";
             const removed = Number(result.bytes_removed || 0);
             const freeDelta = Number(result.free_space_delta_bytes || 0);
             const skipRows = Object.keys(result.skipped_by_reason || {}).map(key => '<li>' + escapeHtml(key) + ': ' + Number(result.skipped_by_reason[key]).toLocaleString("pt-BR") + '</li>');
@@ -180,7 +186,7 @@
             const removedByCategory = result.removed_bytes_by_category || {};
             const categoryRows = Object.keys(categoryLabels).filter(key => Object.prototype.hasOwnProperty.call(removedByCategory, key)).map(key =>
                 '<tr><th>' + categoryLabels[key] + '</th><td>' + Number((result.counts_by_category || {})[key] || 0).toLocaleString("pt-BR") + '</td><td>' + bytes(removedByCategory[key] || 0) + '</td></tr>').join("");
-            content.innerHTML = '<div class="dc-summary"><strong>Resultado: ' + labels[result.status] + '</strong><span>Bytes dos arquivos removidos: ' + bytes(removed) + '</span><span>Variação observada do espaço livre: ' + (freeDelta >= 0 ? '+' : '') + bytes(freeDelta) + '</span><span>Espaço livre: ' + bytes(result.free_space_before_bytes) + ' → ' + bytes(result.free_space_after_bytes) + '</span></div>' +
+            content.innerHTML = '<div class="dc-summary"><strong>Resultado: ' + labels[result.status] + '</strong><span>Bytes dos arquivos removidos: ' + bytes(removed) + '</span><span>Variação observada do espaço livre: ' + (freeDelta >= 0 ? '+' : '') + bytes(freeDelta) + '</span><span>Espaço livre: ' + bytes(result.free_space_before_bytes) + ' → ' + bytes(result.free_space_after_bytes) + '</span></div>' + executionNote +
                 '<p class="dc-note">Bytes dos arquivos removidos não equivalem necessariamente ao aumento do espaço livre; outros processos podem gravar ou remover dados durante a medição.</p>' +
                 '<div class="dc-table-wrap"><table><thead><tr><th>Categoria</th><th>Itens processados</th><th>Bytes removidos</th></tr></thead><tbody>' + categoryRows + '</tbody></table></div>' +
                 (skipRows.length ? '<details open><summary>Itens ignorados</summary><ul>' + skipRows.join("") + '</ul></details>' : '') +
