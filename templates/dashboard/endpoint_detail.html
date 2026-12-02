@@ -7,6 +7,7 @@
 {% block styles %}
 <link rel="stylesheet" href="{% static 'css/endpoint_actions_jobs.css' %}?v=rc47-hotfix-47-1">
 <link rel="stylesheet" href="{% static 'css/endpoint_services.css' %}?v=services-v3-r48-1">
+<link rel="stylesheet" href="{% static 'css/endpoint_windows_update.css' %}?v=rc49-04c-1">
 {% if winrm_observability_available %}<link rel="stylesheet" href="{% static 'css/endpoint_winrm.css' %}">{% endif %}
 {% if terminal_available or terminal_admin_auth_available %}
 <link rel="stylesheet" href="{% static 'vendor/xterm/xterm.css' %}">
@@ -493,6 +494,14 @@
     </header>
     <div class="event-drawer-body" data-endpoint-drawer-body></div>
 </aside>
+<dialog class="endpoint-windows-update-dialog" data-windows-update-dialog aria-labelledby="windows-update-title" aria-describedby="windows-update-status">
+  <div class="endpoint-windows-update-frame">
+    <header><div><span>Windows Update · origem definida pelas políticas do Windows</span><h2 id="windows-update-title">Atualizações autorizadas</h2><p>{{ endpoint.hostname|default:'Endpoint' }}</p></div><button type="button" data-windows-update-close aria-label="Fechar">×</button></header>
+    <p data-windows-update-status id="windows-update-status" role="status" aria-live="polite">A consulta ainda não foi iniciada.</p>
+    <div data-windows-update-content></div>
+    <footer><span>Drivers, upgrades, previews e opcionais são excluídos. O NightOwl não reinicia o endpoint.</span><button type="button" data-windows-update-close>Fechar</button></footer>
+  </div>
+</dialog>
 <dialog class="endpoint-services-dialog" data-service-manager-dialog aria-labelledby="endpoint-services-title" aria-describedby="endpoint-services-status">
   <div class="endpoint-services-frame">
     <header class="endpoint-services-header">
@@ -557,6 +566,7 @@
 <script src="{% static 'js/install_batch_client.js' %}?v=rc49-01b-removal-2"></script>
 <script src="{% static 'js/endpoint_detail.js' %}?v=rc47-04b-endpoint-policies-2-service-controls-1-rc49-downgrade-1-rc49-removal-2"></script>
 <script src="{% static 'js/endpoint_services.js' %}?v=services-v3-r48-1"></script>
+<script src="{% static 'js/endpoint_windows_update.js' %}?v=rc49-04c-1"></script>
 <script src="{% static 'js/endpoint_printer_inventory.js' %}?v=rc49-08a-1"></script>
 <script src="{% static 'js/endpoint_approved_scripts.js' %}?v=pilot-scope-1"></script>
 <script src="{% static 'js/endpoint_live.js' %}?v=rc47-hotfix-47-1"></script>

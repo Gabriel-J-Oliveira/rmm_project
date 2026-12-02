@@ -149,14 +149,17 @@ public sealed class JobExecutor
             ApprovedScriptExecution? script = null;
             if (job.Type == "operational_action" && OperationalActions.Validate(config, job).Id == "run_approved_script")
                 script = await ApprovedScripts.ExecuteAsync(config, job, jobToken);
+            bool windowsUpdateInstall = job.Type == "operational_action"
+                && GetPayloadString(job, "action_id", "") == "windows_update_install";
             object result = script?.Output ?? (job.Type switch
             {
-                "operational_action" => await RunCollectionAsync("operational_action", () => _operationalActions.Execute(config, job, jobToken), jobToken),
+                "operational_action" => await RunCollectionAsync("operational_action", () => _operationalActions.Execute(config, job, jobToken),
+                    jobToken, preserveResultAfterCancellation: windowsUpdateInstall),
                 "force_inventory" => await RunCollectionAsync("inventory", () => _collector.BuildCollectPayload(config), jobToken),
                 "collect_disks" => new { disks = await RunCollectionAsync("disks", _collector.GetDisks, jobToken), collected_at = DateTimeOffset.UtcNow },
                 "collect_software" => new { installed_software = await RunCollectionAsync("software", _collector.GetSoftware, jobToken), collected_at = DateTimeOffset.UtcNow },
                 "collect_security" => await RunCollectionAsync("security", _collector.GetSecurity, jobToken),
-                "windows_update_scan" => await RunCollectionAsync("patches", _collector.GetPatchStatus, jobToken),
+                "windows_update_scan" => await RunCollectionAsync("patches", () => _collector.GetPatchStatus(config.MachineId), jobToken),
                 "collect_logs" => CollectLogs(config, job),
                 "ping" => await RunPingAsync(config, job, jobToken),
                 "collect_services" => await RunCollectionAsync("services", () =>
@@ -198,7 +201,8 @@ public sealed class JobExecutor
             };
             completed = LimitResult(config, job, completed);
             _policy.MarkFinal(config, job, completed);
-            await _logger.LogAsync("job.completed", "Job completed.", BuildJobLog(job, completed.Status, "", completed.DurationSeconds, decision.TimeoutSeconds), ct);
+            await _logger.LogAsync("job.completed", "Job completed.", BuildJobLog(job, completed.Status, "", completed.DurationSeconds, decision.TimeoutSeconds),
+                windowsUpdateInstall && jobToken.IsCancellationRequested ? CancellationToken.None : ct);
             return completed;
         }
         catch (Exception) when (job.Type == "configure_telemetry")
@@ -272,7 +276,8 @@ public sealed class JobExecutor
         return new { source, lines, log_path = Path.GetFileName(logPath), output_truncated = truncated };
     }
 
-    private async Task<T> RunCollectionAsync<T>(string section, Func<T> collect, CancellationToken ct)
+    private async Task<T> RunCollectionAsync<T>(string section, Func<T> collect, CancellationToken ct,
+        bool preserveResultAfterCancellation = false)
     {
         await _logger.LogAsync($"collection.{section}.started", $"{section} collection started by job.", null, ct);
         Task<T>? task = null;
@@ -280,7 +285,8 @@ public sealed class JobExecutor
         {
             task = Task.Run(() => { using var scope=WindowsInventoryCollector.WithJobCancellation(ct); return collect(); }, ct);
             T result = await task.WaitAsync(ct);
-            await _logger.LogAsync($"collection.{section}.completed", $"{section} collection completed by job.", null, ct);
+            await _logger.LogAsync($"collection.{section}.completed", $"{section} collection completed by job.", null,
+                preserveResultAfterCancellation && ct.IsCancellationRequested ? CancellationToken.None : ct);
             return result;
         }
         catch (OperationCanceledException) when (task is not null && !task.IsCompleted)
@@ -288,6 +294,14 @@ public sealed class JobExecutor
             await _logger.LogAsync($"collection.{section}.cancel_pending", $"{section} collection did not respond immediately to cancellation.", null, CancellationToken.None, "warning");
             // Cancellation is not proof that a synchronous collector has stopped.
             // Keep ownership until its real completion; independent dispatch stays alive.
+            if (preserveResultAfterCancellation)
+            {
+                T lateResult = await task;
+                await _logger.LogAsync($"collection.{section}.completed_after_timeout",
+                    $"{section} synchronous operation completed after its timeout signal.", null,
+                    CancellationToken.None, "warning");
+                return lateResult;
+            }
             try { await task; } catch (Exception) { }
             throw;
         }

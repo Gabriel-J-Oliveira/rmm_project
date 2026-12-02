@@ -135,7 +135,7 @@ public sealed class WindowsInventoryCollector
         }, new List<Dictionary<string, object?>>()) : new();
         List<Dictionary<string, object?>> software = plan.Ancillary ? CollectSection("software", GetSoftware, new List<Dictionary<string, object?>>()) : new();
         Dictionary<string, object?> security = plan.Ancillary ? CollectSection("security", () => GetSecurityCore(software, bitlocker), new Dictionary<string, object?>()) : new();
-        Dictionary<string, object?> patches = plan.Ancillary ? CollectSection("patches", GetPatchStatus, new Dictionary<string, object?>()) : new();
+        Dictionary<string, object?> patches = plan.Ancillary ? CollectSection("patches", () => GetPatchStatus(), new Dictionary<string, object?>()) : new();
         Dictionary<string, object?> winrm = plan.Basic ? CollectWinRm() : new();
 
         foreach ((string name, Dictionary<string, object?> section, bool requested) in new[] {
@@ -352,23 +352,30 @@ try { foreach ($path in @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Servi
         };
     }
 
-    public Dictionary<string, object?> GetPatchStatus()
-        => RunExclusiveCollection(GetPatchStatusCore);
+    public Dictionary<string, object?> GetPatchStatus(string machineId = "")
+        => RunExclusiveCollection(() => GetPatchStatusCore(machineId));
 
-    private Dictionary<string, object?> GetPatchStatusCore()
+    private Dictionary<string, object?> GetPatchStatusCore(string machineId)
     {
         List<string> rebootReasons = GetRebootPendingReasons();
         Dictionary<string, object?> updateInfo = GetWindowsUpdateInfo();
         List<Dictionary<string, object?>> hotfixes = GetInstalledHotfixes();
 
+        IReadOnlyList<Dictionary<string, object?>> availableUpdates;
+        string availableUpdatesError = "";
+        try { availableUpdates = NightOwl.Agent.Windows.Jobs.WindowsUpdateAgent.QueryAvailable(machineId); }
+        catch { availableUpdates = Array.Empty<Dictionary<string, object?>>(); availableUpdatesError = "windows_update_source_unavailable"; }
         return new Dictionary<string, object?>
         {
             ["status"] = "partial",
+            ["machine_id"] = machineId,
             ["reboot_pending"] = rebootReasons.Count > 0,
             ["reboot_pending_reasons"] = rebootReasons,
             ["last_windows_update_check"] = updateInfo.GetValueOrDefault("last_windows_update_check"),
             ["last_windows_update_install"] = updateInfo.GetValueOrDefault("last_windows_update_install"),
             ["pending_updates_count"] = updateInfo.GetValueOrDefault("pending_updates_count"),
+            ["available_updates"] = availableUpdates,
+            ["available_updates_error"] = availableUpdatesError,
             ["pending_updates_error"] = updateInfo.GetValueOrDefault("pending_updates_error"),
             ["installed_hotfixes"] = hotfixes.Take(80).ToList(),
             ["installed_hotfix_count"] = hotfixes.Count,

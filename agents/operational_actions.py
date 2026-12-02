@@ -26,8 +26,10 @@ CATALOG = MappingProxyType({
 TIMEOUT_SECONDS = 15
 
 
-def validate_payload(payload):
-    if not isinstance(payload, dict) or set(payload) != {'action_id', 'action_version', 'parameters'}:
+def validate_payload(payload, *, allow_expired_policy_context=False):
+    if (not isinstance(payload, dict)
+            or set(payload) not in ({'action_id', 'action_version', 'parameters'},
+                                    {'action_id', 'action_version', 'parameters', 'policy_context'})):
         raise ValueError('invalid_action_envelope')
     action = payload['action_id']
     if not isinstance(action, str) or action not in CATALOG:
@@ -38,6 +40,17 @@ def validate_payload(payload):
     params = payload['parameters']
     if action in admin.PERMISSIONS:
         return {'action_id': action, 'action_version': version, 'parameters': admin.validate_parameters(action, params)}
+    if action == 'windows_update_install':
+        from .windows_update import validate_install_parameters
+        normalized = {'action_id': action, 'action_version': version,
+                      'parameters': validate_install_parameters(params)}
+        if 'policy_context' in payload:
+            from .windows_update import validate_policy_context
+            normalized['policy_context'] = validate_policy_context(
+                payload['policy_context'], allow_expired=allow_expired_policy_context)
+        return normalized
+    if 'policy_context' in payload:
+        raise ValueError('invalid_action_envelope')
     if action == 'run_approved_script':
         from .script_library import validate_reference
         return {'action_id': action, 'action_version': version, 'parameters': validate_reference(params)}
@@ -89,12 +102,28 @@ def validate_dispatch(job, *, creating=False):
     if payload['action_id'] in admin.PERMISSIONS:
         admin.validate_dispatch(job, operator, creating)
     endpoint = job.endpoint
-    capability = f"operational_action:{payload['action_id']}:{payload['action_version']}"
+    capability = ('windows_update_install:1' if payload['action_id'] == 'windows_update_install'
+                  else f"operational_action:{payload['action_id']}:{payload['action_version']}")
     if (not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1
             or not internal_capability(endpoint, capability)):
         raise ValueError('action_capability_unconfirmed')
-    if job.timeout_seconds is None or not 5 <= job.timeout_seconds <= TIMEOUT_SECONDS:
+    maximum_timeout = 14400 if payload['action_id'] == 'windows_update_install' else TIMEOUT_SECONDS
+    if job.timeout_seconds is None or not 5 <= job.timeout_seconds <= maximum_timeout:
         raise ValueError('invalid_action_timeout')
+    if payload['action_id'] == 'windows_update_install':
+        from .windows_update import (assert_no_unreconciled_windows_update,
+                                     validate_policy_parameters, validate_preview_binding)
+        assert_no_unreconciled_windows_update(endpoint, exclude_job_id=job.pk)
+        if 'policy_context' in payload:
+            try:
+                occurrence = job.automation_occurrence
+            except Exception:
+                raise ValueError('execution_policy_occurrence_missing') from None
+            if str(occurrence.pk) != payload['policy_context']['occurrence_id']:
+                raise ValueError('execution_policy_occurrence_mismatch')
+            validate_policy_parameters(payload['parameters'])
+        else:
+            validate_preview_binding(job.endpoint, payload['parameters'], actor_name=job.created_by)
     if payload['action_id'] == 'run_approved_script':
         from .script_library import validate_dispatch as validate_script_dispatch
         validate_script_dispatch(job, payload['parameters'])
@@ -112,8 +141,10 @@ def create_action_job(operator, endpoint_id, payload, *, request_id=''):
             if existing.payload != payload:
                 raise ValueError('request_id_conflict')
             return existing
+    from .native_actions import get_action
+    action = get_action(payload['action_id'], payload['action_version'])
     job = AgentJob(endpoint=endpoint, job_type='operational_action', payload=payload,
-        created_by=operator.get_username(), timeout_seconds=TIMEOUT_SECONDS,
+        created_by=operator.get_username(), timeout_seconds=action.timeout_seconds if action else TIMEOUT_SECONDS,
         expires_at=timezone.now() + timedelta(minutes=15), correlation_id=request_id)
     validate_dispatch(job, creating=True)
     if endpoint.jobs.filter(status__in=('queued', 'sent', 'running')).exists():
@@ -139,12 +170,16 @@ def validate_completion(job, result):
             raise ValueError('invalid_action_confirmation')
         validate_script_completion(job.payload['parameters'], result.get('output'))
         return
-    payload = validate_payload(job.payload)
+    payload = validate_payload(job.payload, allow_expired_policy_context=True)
     if not isinstance(result, dict) or result.get('machine_id') != job.endpoint.machine_id or result.get('output_truncated'):
         raise ValueError('invalid_action_confirmation')
     output = result.get('output')
     if payload['action_id'] in admin.PERMISSIONS:
         admin.validate_completion(payload['action_id'], payload['parameters'], output)
+        return
+    if payload['action_id'] == 'windows_update_install':
+        from .windows_update import validate_install_result
+        validate_install_result(job, output)
         return
     common = {'schema_version', 'action_id', 'action_version', 'success'}
     fields = {'service_name', 'state'} if payload['action_id'] == 'query_service' else set()

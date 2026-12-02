@@ -146,6 +146,9 @@ public sealed class AgentConfig
     [JsonPropertyName("allowedOperationalActions")]
     public List<string> AllowedOperationalActions { get; set; } = new();
 
+    [JsonPropertyName("windowsUpdateInstallEnabled")]
+    public bool WindowsUpdateInstallEnabled { get; set; } = false;
+
     [JsonPropertyName("approvedScriptsEnabled")]
     public bool ApprovedScriptsEnabled { get; set; } = false;
     [JsonPropertyName("allowedScriptVersions")]
