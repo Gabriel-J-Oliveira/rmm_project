@@ -82,8 +82,7 @@ class WindowsUpdateCreationConcurrencyTests(TransactionTestCase):
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses = list(pool.map(lambda _: post_preview(), range(2)))
-        self.assertEqual(responses[0][0], 202)
-        self.assertEqual(responses[1][0], 200)
+        self.assertEqual(sorted(response[0] for response in responses), [200, 202])
         self.assertEqual(responses[0][1], responses[1][1])
         self.assertEqual(AgentJob.objects.filter(endpoint=self.endpoint,
             job_type='windows_update_scan', correlation_id=request_id).count(), 1)
