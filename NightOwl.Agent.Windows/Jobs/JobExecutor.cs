@@ -151,6 +151,8 @@ public sealed class JobExecutor
                 script = await ApprovedScripts.ExecuteAsync(config, job, jobToken);
             bool windowsUpdateInstall = job.Type == "operational_action"
                 && GetPayloadString(job, "action_id", "") == "windows_update_install";
+            bool printerProfileOperation = job.Type == "operational_action"
+                && GetPayloadString(job, "action_id", "") == "printer_profile_operation";
             bool diskCleanupMutation = false;
             if (job.Type == "operational_action" && GetPayloadString(job, "action_id", "") == "disk_cleanup"
                 && job.Payload.TryGetValue("parameters", out object? cleanupParameters) && cleanupParameters is not null)
@@ -160,7 +162,7 @@ public sealed class JobExecutor
                     && cleanupMode.ValueKind == JsonValueKind.String
                     && cleanupMode.GetString() is "execute" or "policy";
             }
-            bool preserveMutationResultAfterCancellation = windowsUpdateInstall || diskCleanupMutation;
+            bool preserveMutationResultAfterCancellation = windowsUpdateInstall || printerProfileOperation || diskCleanupMutation;
             object result = script?.Output ?? (job.Type switch
             {
                 "operational_action" => await RunCollectionAsync("operational_action", () => _operationalActions.Execute(config, job, jobToken),
@@ -245,6 +247,17 @@ public sealed class JobExecutor
             _policy.MarkFinal(config, job, failed, ex.Message);
             await _logger.LogAsync("job.failed", "Approved script failed.",
                 BuildJobLog(job, failed.Status, ex.Message, failed.DurationSeconds, decision.TimeoutSeconds), CancellationToken.None, "error");
+            return failed;
+        }
+        catch (PrinterOperationFailure ex)
+        {
+            stopwatch.Stop();
+            JobExecutionResult failed = BuildFailure(config, job, started, stopwatch, JobFinalStatuses.Failed,
+                ex.ErrorCode, ex.ErrorCode, ex.ErrorCode);
+            _policy.MarkFinal(config, job, failed, ex.ErrorCode);
+            await _logger.LogAsync("printer.operation.failed", ex.ErrorCode,
+                BuildJobLog(job, failed.Status, ex.ErrorCode, failed.DurationSeconds, decision.TimeoutSeconds),
+                CancellationToken.None, "warning");
             return failed;
         }
         catch (Exception ex)

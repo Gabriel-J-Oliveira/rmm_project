@@ -139,6 +139,8 @@ public sealed class JobExecutionPolicy
     {
         TimeSpan fallback = IsWindowsUpdateInstall(job)
             ? TimeSpan.FromSeconds(OperationalActions.MaxWindowsUpdateTimeoutSeconds)
+            : IsPrinterProfileOperation(job)
+                ? TimeSpan.FromSeconds(OperationalActions.MaxPrinterOperationTimeoutSeconds)
             : IsDiskCleanup(job) ? TimeSpan.FromSeconds(900)
             : job.Type.Equals("install_software", StringComparison.OrdinalIgnoreCase)
             && StrictInt(job.Payload, "schema_version", 1) == 2
@@ -147,6 +149,7 @@ public sealed class JobExecutionPolicy
         int min = 5;
         int max = job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase)
             ? IsWindowsUpdateInstall(job) ? OperationalActions.MaxWindowsUpdateTimeoutSeconds
+                : IsPrinterProfileOperation(job) ? OperationalActions.MaxPrinterOperationTimeoutSeconds
                 : IsDiskCleanup(job) ? 900 : OperationalActions.MaxTimeoutSeconds :
             job.Type.Equals("install_software", StringComparison.OrdinalIgnoreCase) && StrictInt(job.Payload, "schema_version", 1) == 2 ? 1800 :
             job.Type.Equals("windows_update_scan", StringComparison.OrdinalIgnoreCase) ? 900 :
@@ -183,6 +186,15 @@ public sealed class JobExecutionPolicy
             && payload.TryGetProperty("action_id", out var actionId)
             && actionId.ValueKind == JsonValueKind.String
             && actionId.GetString() == "windows_update_install";
+    }
+
+    private static bool IsPrinterProfileOperation(AgentJobRequest job)
+    {
+        JsonElement payload = JsonSerializer.SerializeToElement(job.Payload);
+        return payload.ValueKind == JsonValueKind.Object
+            && payload.TryGetProperty("action_id", out var actionId)
+            && actionId.ValueKind == JsonValueKind.String
+            && actionId.GetString() == "printer_profile_operation";
     }
 
     private static bool IsDiskCleanup(AgentJobRequest job)

@@ -72,6 +72,8 @@ jobs:
           node tests/frontend/test_endpoint_update_channel.cjs
           node --check static/js/endpoint_terminal.js
           node tests/frontend/test_endpoint_terminal_clipboard.cjs
+          node --check static/js/endpoint_printer_operations.js
+          node --check tests/frontend/test_endpoint_printer_operations_e2e.cjs
       - name: Alert policy configuration
         run: |
           node --test tests/frontend/test_alert_policies.cjs
@@ -104,6 +106,7 @@ jobs:
           dashboard.test_software_package_api.SoftwarePackageConcurrencyTests
           agents.test_software_publisher_policy_postgresql.PublisherPolicyPostgreSQLConcurrencyTests
           agents.test_execution_policies.ExecutionPolicyPostgresConcurrencyTests
+          agents.test_printer_operations.PrinterOperationPostgreSQLConcurrencyTests
           --noinput --verbosity 2
 
   windows-e2e:
@@ -129,6 +132,8 @@ jobs:
         with:
           node-version: '22'
       - run: python -m pip install -r requirements.txt
+      - name: Install pinned Playwright Node client for Windows E2E
+        run: npm install --no-save --no-package-lock --ignore-scripts playwright@1.63.0
       - name: Build the Windows agent test executable
         run: dotnet build NightOwl.Agent.Windows.Tests/NightOwl.Agent.Windows.Tests.csproj -c Release
       - name: Verify isolated Windows removal staging
@@ -232,6 +237,13 @@ jobs:
         with:
           name: printer-inventory-browser-screenshots
           path: ${{ runner.temp }}/nightowl-printer-inventory/*.png
+          if-no-files-found: warn
+      - name: Upload printer operations desktop and mobile screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: printer-operations-desktop-mobile
+          path: ${{ runner.temp }}/nightowl-printer-operations/*.png
           if-no-files-found: warn
       - name: Upload terminal admin desktop and mobile screenshots
         if: always()

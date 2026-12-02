@@ -49,6 +49,12 @@ def validate_payload(payload, *, allow_expired_policy_context=False):
             normalized['policy_context'] = validate_policy_context(
                 payload['policy_context'], allow_expired=allow_expired_policy_context)
         return normalized
+    if action == 'printer_profile_operation':
+        normalized = {'action_id': action, 'action_version': version,
+                      'parameters': validate_schema(schema, params)}
+        from .printer_operations import validate_parameters
+        normalized['parameters'] = validate_parameters(normalized['parameters'])
+        return normalized
     if action == 'disk_cleanup':
         from .disk_cleanup import normalize_parameters
         context = payload.get('policy_context')
@@ -130,6 +136,7 @@ def validate_dispatch(job, *, creating=False):
             or not internal_capability(endpoint, capability)):
         raise ValueError('action_capability_unconfirmed')
     maximum_timeout = (14400 if payload['action_id'] == 'windows_update_install'
+                       else 120 if payload['action_id'] == 'printer_profile_operation'
                        else 900 if payload['action_id'] == 'disk_cleanup' else TIMEOUT_SECONDS)
     if job.timeout_seconds is None or not 5 <= job.timeout_seconds <= maximum_timeout:
         raise ValueError('invalid_action_timeout')
@@ -154,6 +161,9 @@ def validate_dispatch(job, *, creating=False):
     if payload['action_id'] == 'run_approved_script':
         from .script_library import validate_dispatch as validate_script_dispatch
         validate_script_dispatch(job, payload['parameters'])
+    if payload['action_id'] == 'printer_profile_operation':
+        from .printer_operations import validate_printer_dispatch
+        validate_printer_dispatch(job, creating=creating)
 
 
 @transaction.atomic
@@ -207,6 +217,10 @@ def validate_completion(job, result):
     if payload['action_id'] == 'windows_update_install':
         from .windows_update import validate_install_result
         validate_install_result(job, output)
+        return
+    if payload['action_id'] == 'printer_profile_operation':
+        from .printer_operations import validate_printer_completion
+        validate_printer_completion(job, result)
         return
     if payload['action_id'] == 'disk_cleanup':
         from .disk_cleanup import validate_result

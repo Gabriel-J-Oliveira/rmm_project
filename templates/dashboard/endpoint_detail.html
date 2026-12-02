@@ -227,6 +227,21 @@
                 <div><h2><i data-lucide="printer"></i>Impressoras</h2><p>Filas, drivers, portas e estado. O inventário não inclui conteúdo nem histórico de impressão.</p></div>
                 {% if can_request_printer_inventory %}<button type="button" class="printer-inventory__refresh" data-printer-refresh disabled><i data-lucide="refresh-ccw"></i>Atualizar inventário</button>{% endif %}
             </header>
+            {% if can_manage_printer_operations %}
+            <div class="printer-operations" data-printer-operations
+                 data-api-url="{% url 'printer-operation-create' endpoint.id %}"
+                 data-endpoint-id="{{ endpoint.id }}" data-machine-id="{{ endpoint.machine_id }}">
+                <h3>Operações autorizadas</h3>
+                <p class="printer-inventory__scope-note">Operações usam a revisão aprovada do perfil e atuam somente neste endpoint. Alterações externas, filas gerenciadas por GPO e escopo de usuário não são contornados.</p>
+                <p class="printer-inventory__scope-note">Atualizar, reparar e remover exigem registro local de propriedade NightOwl. Filas UNC podem permanecer pendentes até o próximo logon; esse estado não confirma a mudança na sessão do usuário.</p>
+                <div class="printer-operations__controls">
+                    <label>Perfil aprovado<select data-printer-profile><option value="">Carregando perfis disponíveis…</option></select></label>
+                    <label>Operação<select data-printer-operation><option value="verify">Verificar</option><option value="install">Instalar</option><option value="update">Atualizar</option><option value="repair">Reparar</option><option value="remove">Remover</option></select></label>
+                    <button type="button" data-printer-operate disabled>Continuar</button>
+                </div>
+                <p class="printer-operations__status" data-printer-operation-status role="status" aria-live="polite">Consultando elegibilidade do agente…</p>
+            </div>
+            {% endif %}
             {% if printer_inventory_preview %}
             <p class="printer-inventory__message">Inventário real de impressoras indisponível no modo de visualização. Nenhuma fila demonstrativa é apresentada.</p>
             {% elif not can_view_printer_inventory %}
@@ -579,6 +594,7 @@
 <script src="{% static 'js/endpoint_windows_update.js' %}?v=rc49-04c-1"></script>
 <script src="{% static 'js/endpoint_disk_cleanup.js' %}?v=rc49-04d-1"></script>
 <script src="{% static 'js/endpoint_printer_inventory.js' %}?v=rc49-08a-1"></script>
+{% if can_manage_printer_operations %}<script src="{% static 'js/endpoint_printer_operations.js' %}?v=rc49-08c-1"></script>{% endif %}
 <script src="{% static 'js/endpoint_approved_scripts.js' %}?v=pilot-scope-1"></script>
 <script src="{% static 'js/endpoint_live.js' %}?v=rc47-hotfix-47-1"></script>
 {% if can_view_physical_assets %}<script src="{% static 'js/endpoint_asset_records.js' %}?v=rc49-01b-2"></script>{% endif %}

@@ -25,6 +25,21 @@ internal static class OperationalActionTests
                 StatePath = Path.Combine(root, "state.json"), PendingResultsPath = Path.Combine(root, "results"), LogPath = Path.Combine(root, "log.jsonl") };
             JobExecutionPolicy policy = new(new JobStore(config.JobsPath));
             Check(!policy.Prepare(config, Job()).ShouldExecute, "Disabled job type accepted");
+            Check(!OperationalActions.Capabilities(new AgentConfig()).Contains("operational_action:printer_profile_operation:2"),
+                "Printer operation capability was available on a default local configuration");
+            Check(OperationalActions.Catalog["printer_profile_operation"].Version == 2,
+                "Typed printer evidence contract was not versioned independently");
+            string printerScript = PrinterProfileOperationAgent.ScriptForTests;
+            Check(printerScript.Contains("Win32_TCPIPPrinterPort", StringComparison.Ordinal)
+                && printerScript.Contains("expected_observation_json", StringComparison.Ordinal),
+                "Printer executor does not revalidate provider protocol and pre-mutation observation");
+            Check(!printerScript.Contains("Remove-PrinterPort", StringComparison.Ordinal)
+                && !printerScript.Contains("Remove-PrinterDriver", StringComparison.Ordinal),
+                "Printer executor must preserve shared or pre-existing ports and drivers");
+            Check(printerScript.Contains("pending_install", StringComparison.Ordinal)
+                && printerScript.Contains("pending_remove", StringComparison.Ordinal)
+                && printerScript.Contains("session_effectiveness", StringComparison.Ordinal),
+                "UNC printer state does not distinguish machine registration from user-session effectiveness");
             config.AllowedJobTypes.Add("operational_action");
             Check(!policy.Prepare(config, Job()).ShouldExecute, "Disabled catalog accepted");
             config.OperationalActionsEnabled = true;
@@ -135,6 +150,52 @@ internal static class OperationalActionTests
             var regularActionTimeout = Job("query_service"); regularActionTimeout.TimeoutSeconds = 999;
             Check(JobExecutionPolicy.ResolveTimeoutSeconds(regularActionTimeout) == 15,
                 "Windows Update timeout leaked into other operational actions");
+
+            var (printerConfig, printerJob) = PrinterFixture(root, "install");
+            Check(JobExecutionPolicy.ResolveTimeoutSeconds(printerJob) == 120,
+                "Printer operation did not use its bounded 120-second timeout");
+            var printerRequest = OperationalActions.Validate(printerConfig, printerJob).PrinterOperation;
+            Check(printerRequest is not null && printerRequest.Operation == "install"
+                && printerRequest.RequestId.ToString("D") == printerJob.CorrelationId,
+                "Typed printer profile operation envelope was not accepted");
+            using (JsonDocument validSnapshot = JsonDocument.Parse(printerRequest!.ProfileSnapshotJson))
+                PrinterProfileOperationAgent.ValidateSnapshot(validSnapshot.RootElement);
+            var mismatchedCorrelation = PrinterFixture(root, "remove");
+            mismatchedCorrelation.Job.CorrelationId = Guid.NewGuid().ToString("D");
+            foreach (var (invalidConfig, invalidPrinterJob) in new[]
+            {
+                (printerConfig, Job("printer_profile_operation", new { operation = "install", command = "whoami" })),
+                PrinterFixture(root, "install", scope: "user"),
+                PrinterFixture(root, "install", corruptDigest: true),
+                mismatchedCorrelation,
+            })
+            {
+                bool rejected = false;
+                try
+                {
+                    var invalidRequest = OperationalActions.Validate(invalidConfig, invalidPrinterJob).PrinterOperation;
+                    using JsonDocument invalidSnapshot = JsonDocument.Parse(invalidRequest!.ProfileSnapshotJson);
+                    PrinterProfileOperationAgent.ValidateSnapshot(invalidSnapshot.RootElement);
+                }
+                catch (InvalidOperationException) { rejected = true; }
+                Check(rejected, "Invalid, user-scoped, digest-mismatched or unbound printer operation was accepted");
+            }
+
+            using var printerStarted = new ManualResetEventSlim();
+            using var printerRelease = new ManualResetEventSlim();
+            var printerFake = new PrinterOperationFake(printerStarted, printerRelease);
+            var printerPolicy = new JobExecutionPolicy(new JobStore(printerConfig.JobsPath));
+            var printerExecutor = new JobExecutor(new WindowsInventoryCollector(new JsonlLogger(printerConfig.LogPath), _ => throw new Exception()),
+                new JsonlLogger(printerConfig.LogPath), printerPolicy,
+                operationalActions: new OperationalActions(printerOperation: printerFake));
+            using var printerCancellation = new CancellationTokenSource();
+            Task<JobExecutionResult> printerLate = printerExecutor.ExecuteAsync(printerConfig, printerJob, printerCancellation.Token);
+            Check(printerStarted.Wait(TimeSpan.FromSeconds(5)), "Printer operation did not enter the typed executor");
+            printerCancellation.Cancel();
+            try { Check(!printerLate.IsCompleted, "Printer job released its result ownership before the synchronous operation returned"); }
+            finally { printerRelease.Set(); }
+            Check((await printerLate).Status == "completed" && printerFake.Calls == 1,
+                "Late printer operation result was discarded or executed more than once");
 
             Native native = new();
             JsonlLogger logger = new(config.LogPath);
@@ -262,5 +323,63 @@ internal static class OperationalActionTests
             Blocked?.Wait();
             return new { machine_id = config.MachineId, output = new { test_executor = true } };
         }
+    }
+
+    private sealed class PrinterOperationFake(ManualResetEventSlim started, ManualResetEventSlim release) : IPrinterProfileOperationAction
+    {
+        public int Calls { get; private set; }
+        public object Execute(AgentConfig config, AgentJobRequest job, PrinterProfileOperationRequest request, CancellationToken ct)
+        {
+            Calls++;
+            started.Set();
+            release.Wait();
+            var observation = new { observation = "absent", context = "service", session_effectiveness = "unavailable",
+                queue = (object?)null, port = (object?)null };
+            return new { schema_version = 2, action_id = "printer_profile_operation", action_version = 2,
+                success = true, machine_id = config.MachineId, profile_id = Guid.NewGuid().ToString(), revision = 1,
+                configuration_sha256 = new string('a', 64), operation = request.Operation, state = "pending_install",
+                queue_name = @"\\print01.example.test\Finance", changed = true,
+                requires_logon = true, error_code = "", evidence = new { before = observation, after = observation } };
+        }
+    }
+
+    private static (AgentConfig Config, AgentJobRequest Job) PrinterFixture(string root, string operation,
+        string scope = "machine", bool corruptDigest = false)
+    {
+        string machineId = Guid.NewGuid().ToString("D");
+        string requestId = Guid.NewGuid().ToString("D");
+        string profileId = Guid.NewGuid().ToString("D");
+        string configuration = JsonSerializer.Serialize(new
+        {
+            schema_version = 2,
+            connection = new { type = "shared_unc", scope, path = @"\\print01.example.test\Finance" },
+            driver = new { strategy = "server_managed", name = "", architecture = "", architecture_compatibility = "managed_by_print_server",
+                reference_format = "", reference_name = "", reference_status = "not_applicable", package = (object?)null }
+        });
+        using JsonDocument configDoc = JsonDocument.Parse(configuration);
+        string digest = PrinterProfileOperationAgent.ComputeConfigurationDigest(configDoc.RootElement);
+        string snapshot = JsonSerializer.Serialize(new
+        {
+            profile_id = profileId, revision = 1,
+            configuration_sha256 = corruptDigest ? new string('0', 64) : digest,
+            configuration = configDoc.RootElement.Clone()
+        });
+        AgentConfig config = new()
+        {
+            MachineId = machineId, JobsPath = Path.Combine(root, "printer-jobs-" + requestId),
+            StatePath = Path.Combine(root, "printer-state-" + requestId),
+            PendingResultsPath = Path.Combine(root, "printer-results-" + requestId),
+            LogPath = Path.Combine(root, "printer-log-" + requestId), OperationalActionsEnabled = true
+        };
+        config.AllowedJobTypes.Add("operational_action");
+        config.AllowedOperationalActions.Add("printer_profile_operation");
+        AgentJobRequest job = Job("printer_profile_operation", new
+        {
+            operation, request_id = requestId, confirmed_endpoint_id = Guid.NewGuid().ToString("D"),
+            endpoint_machine_id = machineId, operator_snapshot = "synthetic-operator", profile_snapshot_json = snapshot
+        });
+        job.CorrelationId = requestId;
+        job.TimeoutSeconds = 120;
+        return (config, job);
     }
 }
