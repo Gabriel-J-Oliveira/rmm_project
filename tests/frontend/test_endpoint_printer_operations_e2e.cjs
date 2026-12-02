@@ -78,7 +78,7 @@ let phase = 'initialization';
         const root = panel.locator('[data-printer-operations]');
         await root.waitFor({state:'visible'});
         await page.getByLabel('Perfil aprovado').selectOption(profile.profile_id + '|2');
-        await page.getByLabel('Operação').selectOption('install');
+        await root.locator('[data-printer-operation]').selectOption('install');
         const action = root.locator('[data-printer-operate]');
         await page.waitForFunction(() => document.querySelector('[data-printer-operate]')?.disabled === false);
         phase = 'explicit_endpoint_confirmation';
