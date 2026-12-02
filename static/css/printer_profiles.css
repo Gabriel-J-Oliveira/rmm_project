@@ -17,6 +17,8 @@ body.page-software .printer-profile-form legend{padding:0 6px;font-weight:750}
 body.page-software .printer-profile-ip-fields,body.page-software .printer-profile-reference{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 body.page-software .printer-profile-form [hidden]{display:none!important}
 body.page-software .printer-profile-form small{font-weight:400;line-height:1.45}
+body.page-software .printer-profile-form .printer-profile-checkbox{display:flex;align-items:flex-start;gap:8px;font-weight:500}
+body.page-software .printer-profile-form .printer-profile-checkbox input{width:auto;margin-top:2px}
 body.page-software .printer-profile-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
 body.page-software .printer-profile-message{min-height:1.3em;color:var(--text-secondary)}
 body.page-software .printer-profile-message[data-state="error"]{color:#f87171}

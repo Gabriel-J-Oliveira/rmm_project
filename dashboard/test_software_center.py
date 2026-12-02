@@ -223,8 +223,10 @@ class SoftwareCenterVisualTests(StaticLiveServerTestCase):
         approve_printer_profile_revision(operator, unc_profile.pk, 1, 'Fixture visual sintético')
         create_printer_profile_revision(operator, friendly_name='Reception Printer',
             description='Destino TCP/IP de fixture', reason='Fixture local visual', configuration={
-                'schema_version': 1,
-                'connection': {'type':'tcp_ip', 'scope':'user', 'address':'192.0.2.80', 'port':9100},
+                'schema_version': 2,
+                'connection': {'type':'tcp_ip', 'scope':'user', 'address':'192.0.2.80',
+                               'queue_name':'Reception Queue', 'protocol':'raw',
+                               'protocol_parameters':{'port':9100}},
                 'driver': {'strategy':'preinstalled', 'name':'Contoso Universal', 'architecture':'x64'},
             })
         jobs_before_browser = AgentJob.objects.count()

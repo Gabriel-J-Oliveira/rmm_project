@@ -216,7 +216,11 @@ const {chromium} = require('playwright');
         assert.equal(await printerForm.locator('[data-connection-ip]').isVisible(), true);
         assert.equal(await printerForm.locator('[data-connection-unc]').isVisible(), false);
         await printerForm.locator('input[name="address"]').fill('192.0.2.90');
-        await printerForm.locator('input[name="port"]').fill('9100');
+        await printerForm.locator('input[name="queue_name"]').fill('Desktop Queue RAW');
+        await printerForm.locator('[name="protocol"]').selectOption('raw');
+        assert.equal(await printerForm.locator('[data-raw-parameters]').isVisible(), true);
+        assert.equal(await printerForm.locator('[data-lpr-parameters]').isVisible(), false);
+        await printerForm.locator('input[name="raw_port"]').fill('9100');
         await printerForm.locator('input[name="driver_name"]').fill('Test Universal Driver');
         await printerForm.locator('[name="driver_strategy"]').selectOption('preinstalled');
         assert.equal(await printerForm.locator('[name="architecture"]').getAttribute('required'), '',
@@ -227,6 +231,30 @@ const {chromium} = require('playwright');
         const createdProfile = await profileCreateResponse;
         assert.equal(createdProfile.status(), 200, 'Profile create response: ' + await createdProfile.text());
         await printerProfileGrid.getByRole('button', {name: 'Desktop Test Queue'}).waitFor();
+        await page.getByRole('button', {name: 'Novo perfil'}).click();
+        const lprForm = page.locator('[data-printer-profile-form]');
+        await lprForm.locator('input[name="friendly_name"]').fill('LPR Test Queue');
+        await lprForm.locator('input[name="reason"]').fill('Cadastro de teste visual LPR');
+        await lprForm.locator('[data-connection-type]').selectOption('tcp_ip');
+        await lprForm.locator('input[name="address"]').fill('192.0.2.91');
+        await lprForm.locator('input[name="queue_name"]').fill('Desktop Queue LPR');
+        await lprForm.locator('[name="protocol"]').selectOption('lpr');
+        assert.equal(await lprForm.locator('[data-lpr-parameters]').isVisible(), true);
+        assert.equal(await lprForm.locator('[data-raw-parameters]').isVisible(), false);
+        await lprForm.locator('input[name="lpr_port"]').fill('515');
+        await lprForm.locator('input[name="lpr_queue_name"]').fill('RemoteFollowMe');
+        await lprForm.locator('input[name="lpr_byte_counting"]').check();
+        await lprForm.locator('input[name="driver_name"]').fill('Test Universal Driver');
+        await lprForm.locator('[name="driver_strategy"]').selectOption('preinstalled');
+        await lprForm.locator('[name="architecture"]').selectOption('x64');
+        const lprCreateResponse = page.waitForResponse(response => response.url().endsWith('/software/printer-profiles/create/') && response.request().method() === 'POST');
+        await lprForm.getByRole('button', {name: 'Salvar como nova revisão'}).click();
+        const createdLpr = await lprCreateResponse;
+        assert.equal(createdLpr.status(), 200, 'LPR profile create response: ' + await createdLpr.text());
+        await printerProfileGrid.getByRole('button', {name: 'LPR Test Queue'}).waitFor();
+        await printerProfileGrid.getByRole('button', {name: 'LPR Test Queue'}).click();
+        await page.locator('[data-software-drawer]').getByText(/LPR · porta 515 · fila remota RemoteFollowMe · byte counting ativado/).waitFor();
+        await page.locator('[data-software-drawer-close]').click();
         await page.screenshot({path: path.join(out, 'printer-profiles-desktop.png'), fullPage: true});
         assert.equal(await page.locator('[data-printer-profile-approve]').count(), 0,
             'Profile list does not present operational or hidden approval actions without opening the draft');
@@ -286,8 +314,8 @@ const {chromium} = require('playwright');
         assert.deepEqual(errors, []);
         assert.ok(writes.filter(item => item.path.startsWith('/software/packages/')).length >= 4,
             'Existing package operations must continue using the authenticated package APIs');
-        assert.equal(writes.filter(item => item.path === '/software/printer-profiles/create/').length, 1,
-            'The profile form must persist once through the authenticated typed profile API');
+        assert.equal(writes.filter(item => item.path === '/software/printer-profiles/create/').length, 2,
+            'RAW and LPR profiles must persist through the authenticated typed profile API');
         assert.ok(writes.every(item => item.path.startsWith('/software/packages/') || item.path.startsWith('/software/printer-profiles/')),
             'Central Software mutations must use existing package or typed profile APIs: ' + JSON.stringify(writes));
     } finally {

@@ -4,9 +4,11 @@
 
 O incremento acrescenta à Central de Software uma aba **Perfis de impressão** para registrar configurações desejadas tipadas, versionadas e auditáveis. Um perfil tem UUID estável; cada alteração cria revisão imutável em rascunho com hash SHA-256 canônico. Aprovação e revogação exigem permissão própria e motivo, e preservam autor, aprovador, revogador e horários. A edição de uma revisão nunca reescreve seu conteúdo nem reaproveita a aprovação anterior.
 
-O esquema v1 oferece fila compartilhada UNC e destino TCP/IP com endereço/porta, escopo de máquina ou usuário, nome amigável separado dos identificadores técnicos e três estratégias de driver: gerenciado pelo servidor, pacote MSI/EXE aprovado no NightOwl ou driver compatível já presente no endpoint. Pacotes são referenciados por UUID e a revisão inclui snapshot de revisão/hash/metadados; o binário continua no armazenamento privado da Central de Software. A aprovação do pacote não substitui a política de confiança do publisher.
+O contrato de configuração v2 oferece fila compartilhada UNC e destino TCP/IP, escopo de máquina ou usuário e três estratégias de driver: gerenciado pelo servidor, pacote MSI/EXE aprovado no NightOwl ou driver compatível já presente no endpoint. Para TCP/IP, o perfil registra endereço, nome técnico da fila e protocolo explícito RAW ou LPR. RAW exige sua porta; LPR exige porta, fila remota e opção booleana de byte counting. O formulário não escolhe silenciosamente o protocolo nem presume nomes, destinos ou parâmetros do FollowMe. Perfis TCP antigos em schema v1 continuam visíveis como histórico, mas exigem uma nova revisão com protocolo e parâmetros explícitos antes de poderem ser resolvidos para uso futuro.
 
-Referências INF/CAT são metadados informativos. Não constituem validação de assinatura, confiança, autorização de driver nem instrução de instalação. Este incremento não executa configuração de impressoras, instala drivers, cria jobs ou altera endpoints.
+Estratégias `preinstalled` e `approved_package` exigem arquitetura conhecida declarada (`x86`, `x64` ou `arm64`). A declaração do operador não comprova compatibilidade real do driver com o endpoint; essa validação depende do futuro executor. Para driver gerenciado pelo servidor, a arquitetura é informada pelo servidor e não é apresentada como verificada pelo NightOwl. Pacotes são referenciados por UUID e a revisão inclui snapshot de revisão/hash/metadados; o binário continua no armazenamento privado da Central de Software. A aprovação do pacote não substitui a política de confiança do publisher.
+
+Referências INF/CAT são metadados informativos. Não constituem validação de assinatura, confiança, autorização de driver nem instrução de instalação. Revisões são imutáveis também por operações de atualização em QuerySet; a única limpeza de relacionamento permitida é SET_NULL de uma conta removida, preservando o snapshot de nome de operador. Criar uma nova revisão após revogação mantém a revisão revogada e suas evidências intactas. Revisão, aprovação e pacote são bloqueados em ordem consistente (perfil → revisão → pacote) nas operações de perfil; novas referências aprovadas também recalculam o digest canônico antes de retornar a configuração. Este incremento não executa configuração de impressoras, instala drivers, cria jobs ou altera endpoints.
 
 ## API e permissões
 
@@ -25,7 +27,7 @@ O inventário observado permanece na infraestrutura da RC49-08A. O perfil é ape
 
 ## Migrations e coordenação
 
-A PR #94 permanece responsável pela migration `0072_intelligent_execution_policies`. A migration deste incremento deve usar o próximo número linear, `0073_rc49_printer_profiles`, dependente de `agents.0072_intelligent_execution_policies`, após a integração da #94. Não foi criado um ramo de migration concorrente nem se deve editar migration integrada. Antes de publicar a migration, sincronizar esta branch com a main que contém a #94, gerar/verificar o grafo e executar `makemigrations --check --dry-run`.
+A migration `0073_rc49_printer_profiles` depende linearmente de `0072_intelligent_execution_policies`. Os ajustes de contrato v2 e validação usam o JSON já persistido; não requerem migration nem modificam a 0073.
 
 ## Limites e próximos passos
 

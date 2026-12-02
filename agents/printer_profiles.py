@@ -21,6 +21,7 @@ class PrinterProfileError(Exception):
 
 
 _ARCHITECTURES = {'x86', 'x64', 'arm64', 'unknown'}
+_KNOWN_ARCHITECTURES = {'x86', 'x64', 'arm64'}
 _DRIVER_STRATEGIES = {'server_managed', 'approved_package', 'preinstalled'}
 _REFERENCE_FORMATS = {'inf', 'cat'}
 _HOST_LABEL = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$')
@@ -68,8 +69,9 @@ def _host(value):
 def normalize_printer_configuration(value, *, lock_package=False):
     if not isinstance(value, dict) or set(value) != {'schema_version', 'connection', 'driver'}:
         raise PrinterProfileError('configuration_invalid')
-    if type(value.get('schema_version')) is not int or value['schema_version'] != 1:
+    if type(value.get('schema_version')) is not int or value['schema_version'] not in {1, 2}:
         raise PrinterProfileError('configuration_version_unsupported')
+    schema_version = value['schema_version']
 
     connection = value.get('connection')
     if (not isinstance(connection, dict) or not isinstance(connection.get('scope'), str)
@@ -95,13 +97,38 @@ def normalize_printer_configuration(value, *, lock_package=False):
             raise PrinterProfileError('unc_path_invalid')
         normalized_connection = {'type': kind, 'scope': connection['scope'], 'path': '\\\\' + server.lower() + '\\' + parts[1]}
     elif kind == 'tcp_ip':
-        if set(connection) != {'type', 'scope', 'address', 'port'}:
+        if schema_version == 1:
+            if set(connection) != {'type', 'scope', 'address', 'port'}:
+                raise PrinterProfileError('connection_invalid')
+            raise PrinterProfileError('tcp_profile_contract_incomplete', 409)
+        if set(connection) != {'type', 'scope', 'address', 'queue_name', 'protocol', 'protocol_parameters'}:
             raise PrinterProfileError('connection_invalid')
-        port = connection.get('port')
-        if type(port) is not int or not 1 <= port <= 65535:
-            raise PrinterProfileError('tcp_port_invalid')
+        queue_name = _text(connection.get('queue_name'), 'queue_name', 180, required=True)
+        protocol = connection.get('protocol')
+        parameters = connection.get('protocol_parameters')
+        if not isinstance(protocol, str) or protocol not in {'raw', 'lpr'} or not isinstance(parameters, dict):
+            raise PrinterProfileError('tcp_protocol_invalid')
+        if protocol == 'raw':
+            if set(parameters) != {'port'}:
+                raise PrinterProfileError('tcp_protocol_parameters_invalid')
+            port = parameters.get('port')
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise PrinterProfileError('tcp_port_invalid')
+            normalized_parameters = {'port': port}
+        else:
+            if set(parameters) != {'port', 'remote_queue_name', 'byte_counting'}:
+                raise PrinterProfileError('tcp_protocol_parameters_invalid')
+            port = parameters.get('port')
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise PrinterProfileError('tcp_port_invalid')
+            remote_queue_name = _text(parameters.get('remote_queue_name'), 'lpr_queue_name', 180, required=True)
+            if type(parameters.get('byte_counting')) is not bool:
+                raise PrinterProfileError('lpr_byte_counting_invalid')
+            normalized_parameters = {'port': port, 'remote_queue_name': remote_queue_name,
+                                     'byte_counting': parameters['byte_counting']}
         normalized_connection = {'type': kind, 'scope': connection['scope'],
-                                 'address': _host(connection.get('address')), 'port': port}
+                                 'address': _host(connection.get('address')), 'queue_name': queue_name,
+                                 'protocol': protocol, 'protocol_parameters': normalized_parameters}
     else:
         raise PrinterProfileError('connection_type_unsupported')
 
@@ -117,6 +144,8 @@ def normalize_printer_configuration(value, *, lock_package=False):
     if (not isinstance(architecture, str) or architecture not in _ARCHITECTURES
             and not (architecture == '' and strategy == 'server_managed')):
         raise PrinterProfileError('driver_architecture_invalid')
+    if strategy in {'preinstalled', 'approved_package'} and architecture not in _KNOWN_ARCHITECTURES:
+        raise PrinterProfileError('driver_architecture_required')
     package = None
     package_id = driver.get('package_id')
     if strategy == 'approved_package':
@@ -151,6 +180,8 @@ def normalize_printer_configuration(value, *, lock_package=False):
         raise PrinterProfileError('driver_reference_unsupported')
     normalized_driver = {
         'strategy': strategy, 'name': name, 'architecture': architecture,
+        'architecture_compatibility': ('not_verified' if strategy in {'preinstalled', 'approved_package'}
+                                       else 'managed_by_print_server'),
         'reference_format': reference_format, 'reference_name': reference_name,
         'reference_status': 'reference_only' if reference_format else 'not_applicable',
     }
@@ -167,12 +198,18 @@ def normalize_printer_configuration(value, *, lock_package=False):
     else:
         normalized_driver['package'] = None
 
-    return {'schema_version': 1, 'connection': normalized_connection, 'driver': normalized_driver}, package
+    return {'schema_version': 2, 'connection': normalized_connection, 'driver': normalized_driver}, package
 
 
 def _digest(configuration):
     canonical = json.dumps(configuration, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _revision_digest_matches(revision):
+    return bool(re.fullmatch(r'[0-9a-f]{64}', revision.configuration_sha256 or '')
+                and isinstance(revision.configuration, dict)
+                and _digest(revision.configuration) == revision.configuration_sha256)
 
 
 def _audit(actor, profile, revision, event, title, reason=''):
@@ -208,10 +245,12 @@ def create_printer_profile_revision(actor, *, friendly_name, description, reason
     description = _text(description or '', 'description', 1000)
     reason = _text(reason or '', 'reason', 500, required=True)
     with transaction.atomic():
-        normalized, package = normalize_printer_configuration(configuration, lock_package=True)
         if profile_id is None:
             if expected_revision not in (None, '', 0):
                 raise PrinterProfileError('revision_unexpected')
+            # New profiles have no shared profile row to lock. Resolve and lock
+            # the package before inserting the new profile/revision.
+            normalized, package = normalize_printer_configuration(configuration, lock_package=True)
             profile = PrinterProfile.objects.create(friendly_name=friendly_name,
                 status=PrinterProfile.STATUS_DRAFT, created_by=actor,
                 created_by_snapshot=actor.get_username())
@@ -237,7 +276,11 @@ def create_printer_profile_revision(actor, *, friendly_name, description, reason
                                        PrinterProfileRevision.STATUS_APPROVED,
                                        PrinterProfileRevision.STATUS_REVOKED}:
                 raise PrinterProfileError('profile_revision_state_invalid', 409)
-            if previous.status != PrinterProfileRevision.STATUS_SUPERSEDED:
+            # Lock order for existing profiles is always profile → revision →
+            # package, matching approval and preventing cross-operation cycles.
+            normalized, package = normalize_printer_configuration(configuration, lock_package=True)
+            if previous.status in {PrinterProfileRevision.STATUS_DRAFT,
+                                   PrinterProfileRevision.STATUS_APPROVED}:
                 previous.status = PrinterProfileRevision.STATUS_SUPERSEDED
                 previous.superseded_at = timezone.now()
                 previous.save(update_fields=['status', 'superseded_at'])
@@ -270,6 +313,8 @@ def approve_printer_profile_revision(actor, profile_id, revision_number, reason)
             raise PrinterProfileError('revision_not_found', 404)
         if revision.revision != profile.current_revision or revision.status != PrinterProfileRevision.STATUS_DRAFT:
             raise PrinterProfileError('revision_not_approvable', 409)
+        if not _revision_digest_matches(revision):
+            raise PrinterProfileError('printer_profile_digest_mismatch', 409)
         if revision.software_package_id:
             package = SoftwarePackageRecord.objects.select_for_update().filter(pk=revision.software_package_id).first()
             expected_package = (revision.configuration.get('driver') or {}).get('package') or {}
@@ -331,6 +376,11 @@ def approved_printer_profile_snapshot(profile_id, revision_number):
     ).first()
     if revision is None:
         raise PrinterProfileError('printer_profile_revision_not_approved', 409)
+    if not _revision_digest_matches(revision):
+        raise PrinterProfileError('printer_profile_digest_mismatch', 409)
+    if (revision.configuration.get('connection', {}).get('type') == 'tcp_ip'
+            and revision.configuration.get('schema_version') != 2):
+        raise PrinterProfileError('printer_profile_connection_contract_incomplete', 409)
     if revision.software_package_id:
         package = SoftwarePackageRecord.objects.filter(pk=revision.software_package_id).first()
         expected_package = (revision.configuration.get('driver') or {}).get('package') or {}

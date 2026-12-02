@@ -11,15 +11,26 @@ from django.utils import timezone
 
 
 class _PrinterProfileRevisionQuerySet(models.QuerySet):
-    IMMUTABLE_FIELDS = {'profile_id', 'revision', 'friendly_name', 'description', 'configuration',
-                        'configuration_sha256', 'software_package_id', 'created_by_id',
-                        'created_by_snapshot', 'created_at'}
-    GOVERNANCE_FIELDS = {'status', 'approved_by_id', 'approved_by_snapshot', 'approved_at',
-                         'approval_reason', 'revoked_by_id', 'revoked_by_snapshot',
-                         'revoked_at', 'revocation_reason', 'superseded_at'}
+    IMMUTABLE_FIELDS = {
+        'id', 'pk', 'profile', 'profile_id', 'revision', 'friendly_name', 'description',
+        'change_reason', 'configuration', 'configuration_sha256', 'software_package',
+        'software_package_id', 'created_by', 'created_by_id', 'created_by_snapshot', 'created_at',
+    }
+    GOVERNANCE_FIELDS = {
+        'status', 'approved_by', 'approved_by_id', 'approved_by_snapshot', 'approved_at',
+        'approval_reason', 'revoked_by', 'revoked_by_id', 'revoked_by_snapshot',
+        'revoked_at', 'revocation_reason', 'superseded_at',
+    }
+    ACTOR_REFERENCE_FIELDS = {'created_by', 'created_by_id', 'approved_by', 'approved_by_id',
+                             'revoked_by', 'revoked_by_id'}
 
     def update(self, **kwargs):
-        if (self.IMMUTABLE_FIELDS | self.GOVERNANCE_FIELDS).intersection(kwargs):
+        protected = (self.IMMUTABLE_FIELDS | self.GOVERNANCE_FIELDS).intersection(kwargs)
+        # SET_NULL cleanup after deleting a user may clear only the FK; the
+        # immutable username snapshot remains the durable historical identity.
+        forbidden = {name for name in protected
+                     if not (name in self.ACTOR_REFERENCE_FIELDS and kwargs[name] is None)}
+        if forbidden:
             raise ValidationError('Printer profile revisions must be changed through governed transitions.')
         return super().update(**kwargs)
 

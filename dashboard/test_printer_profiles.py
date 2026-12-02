@@ -22,13 +22,14 @@ def configuration(connection_type='shared_unc', strategy=None, **overrides):
     if connection_type == 'shared_unc':
         connection = {'type': 'shared_unc', 'scope': 'machine', 'path': r'\\print01.example.test\Finance'}
     else:
-        connection = {'type': 'tcp_ip', 'scope': 'user', 'address': '192.0.2.45', 'port': 9100}
+        connection = {'type': 'tcp_ip', 'scope': 'user', 'address': '192.0.2.45',
+                      'queue_name': 'Finance TCP', 'protocol': 'raw', 'protocol_parameters': {'port': 9100}}
     if strategy is None:
         strategy = 'server_managed' if connection_type == 'shared_unc' else 'preinstalled'
     driver = {'strategy': strategy, 'name': 'Contoso Universal' if strategy == 'preinstalled' else '',
               'architecture': 'x64' if strategy == 'preinstalled' else ''}
     driver.update(overrides)
-    return {'schema_version': 1, 'connection': connection, 'driver': driver}
+    return {'schema_version': 2, 'connection': connection, 'driver': driver}
 
 
 class PrinterProfileServiceTests(TestCase):
@@ -48,11 +49,37 @@ class PrinterProfileServiceTests(TestCase):
             value['connection']['address'] = address
             normalized, _ = normalize_printer_configuration(value)
             self.assertEqual(normalized['connection']['address'], expected)
+            self.assertEqual(normalized['connection']['queue_name'], 'Finance TCP')
+            self.assertEqual(normalized['connection']['protocol'], 'raw')
+            self.assertEqual(normalized['connection']['protocol_parameters'], {'port': 9100})
+            self.assertEqual(normalized['schema_version'], 2)
         value = configuration('tcp_ip')
-        value['connection']['port'] = 65536
+        value['connection']['protocol_parameters']['port'] = 65536
         with self.assertRaises(PrinterProfileError) as error:
             normalize_printer_configuration(value)
         self.assertEqual(error.exception.code, 'tcp_port_invalid')
+
+    def test_lpr_requires_explicit_remote_queue_and_typed_byte_counting(self):
+        value = configuration('tcp_ip')
+        value['connection']['protocol'] = 'lpr'
+        value['connection']['protocol_parameters'] = {
+            'port': 515, 'remote_queue_name': 'FollowMe-Test', 'byte_counting': True,
+        }
+        normalized, _ = normalize_printer_configuration(value)
+        self.assertEqual(normalized['connection']['protocol_parameters']['remote_queue_name'], 'FollowMe-Test')
+        self.assertTrue(normalized['connection']['protocol_parameters']['byte_counting'])
+        value['connection']['protocol_parameters']['byte_counting'] = 'true'
+        with self.assertRaises(PrinterProfileError) as error:
+            normalize_printer_configuration(value)
+        self.assertEqual(error.exception.code, 'lpr_byte_counting_invalid')
+
+    def test_legacy_tcp_configuration_requires_explicit_protocol_and_queue_fields(self):
+        value = configuration('tcp_ip')
+        value['schema_version'] = 1
+        value['connection'] = {'type': 'tcp_ip', 'scope': 'user', 'address': '192.0.2.45', 'port': 9100}
+        with self.assertRaises(PrinterProfileError) as error:
+            normalize_printer_configuration(value)
+        self.assertEqual(error.exception.code, 'tcp_profile_contract_incomplete')
 
     def test_unc_blocks_traversal_and_non_unc_managed_server_strategy(self):
         value = configuration()
@@ -70,10 +97,19 @@ class PrinterProfileServiceTests(TestCase):
         normalized, _ = normalize_printer_configuration(value)
         self.assertEqual(normalized['driver']['reference_status'], 'reference_only')
         self.assertEqual(normalized['driver']['reference_name'], 'contoso.inf')
+        self.assertEqual(normalized['driver']['architecture'], 'x64')
+        self.assertEqual(normalized['driver']['architecture_compatibility'], 'not_verified')
         self.assertNotIn('install', normalized)
         value['driver']['reference_format'] = 'exe'
         with self.assertRaises(PrinterProfileError):
             normalize_printer_configuration(value)
+
+    def test_executable_driver_strategies_reject_unknown_or_missing_architecture(self):
+        for strategy in ('preinstalled', 'approved_package'):
+            value = configuration('tcp_ip', strategy=strategy, name='Driver', architecture='unknown')
+            with self.assertRaises(PrinterProfileError) as error:
+                normalize_printer_configuration(value)
+            self.assertEqual(error.exception.code, 'driver_architecture_required')
 
     def test_approved_driver_package_is_snapshotted_without_duplicating_artifact_or_trust(self):
         package = SoftwarePackageRecord.objects.create(
@@ -140,6 +176,23 @@ class PrinterProfileServiceTests(TestCase):
         self.assertEqual(revision2.status, PrinterProfileRevision.STATUS_REVOKED)
         self.assertEqual(AuditEvent.objects.filter(event_type__startswith='printer_profile.').count(), 5)
 
+    def test_new_revision_after_revocation_preserves_revoked_revision_and_history(self):
+        profile, first = create_printer_profile_revision(
+            self.actor, friendly_name='FollowMe', description='', reason='Initial', configuration=configuration())
+        approve_printer_profile_revision(self.actor, profile.pk, 1, 'Approved')
+        revoke_printer_profile_revision(self.actor, profile.pk, 1, 'Certificate policy changed')
+        profile, second = create_printer_profile_revision(
+            self.actor, friendly_name='FollowMe', description='Updated port', reason='New reviewed configuration',
+            configuration=configuration('tcp_ip'), profile_id=profile.pk, expected_revision=1)
+        first.refresh_from_db()
+        self.assertEqual(first.status, PrinterProfileRevision.STATUS_REVOKED)
+        self.assertEqual(first.revocation_reason, 'Certificate policy changed')
+        self.assertIsNotNone(first.revoked_at)
+        self.assertEqual(second.revision, 2)
+        self.assertEqual(second.status, PrinterProfileRevision.STATUS_DRAFT)
+        self.assertEqual(profile.status, PrinterProfile.STATUS_DRAFT)
+        self.assertEqual(profile.revisions.count(), 2)
+
     def test_stale_edit_and_empty_approval_or_revocation_reason_are_rejected(self):
         profile, _ = create_printer_profile_revision(self.actor, friendly_name='A', description='', reason='Initial', configuration=configuration())
         with self.assertRaises(PrinterProfileError) as error:
@@ -159,7 +212,7 @@ class PrinterProfileServiceTests(TestCase):
         self.assertEqual(snapshot['profile_id'], str(profile.pk))
         self.assertEqual(snapshot['revision'], 1)
         self.assertEqual(len(snapshot['configuration_sha256']), 64)
-        self.assertEqual(snapshot['configuration']['schema_version'], 1)
+        self.assertEqual(snapshot['configuration']['schema_version'], 2)
         with self.assertRaises(PrinterProfileError):
             approved_printer_profile_snapshot(profile.pk, True)
 
@@ -172,6 +225,40 @@ class PrinterProfileServiceTests(TestCase):
             PrinterProfileRevision.objects.filter(pk=revision.pk).update(status=PrinterProfileRevision.STATUS_APPROVED)
         with self.assertRaises(ValidationError):
             revision.delete()
+
+    def test_queryset_update_and_bulk_update_cannot_rewrite_history_or_governance(self):
+        profile, revision = create_printer_profile_revision(
+            self.actor, friendly_name='Immutable', description='', reason='Original reason', configuration=configuration())
+        protected_updates = [
+            {'change_reason': 'rewritten'}, {'friendly_name': 'rewritten'},
+            {'configuration_sha256': '0' * 64}, {'created_by': self.actor}, {'approved_by': self.actor},
+            {'status': PrinterProfileRevision.STATUS_APPROVED}, {'revocation_reason': 'rewritten'},
+        ]
+        for values in protected_updates:
+            with self.subTest(values=tuple(values)):
+                with self.assertRaises(ValidationError):
+                    PrinterProfileRevision.objects.filter(pk=revision.pk).update(**values)
+        revision.description = 'rewritten through bulk_update'
+        with self.assertRaises(ValidationError):
+            PrinterProfileRevision.objects.bulk_update([revision], ['description'])
+
+    def test_user_fk_cleanup_preserves_immutable_operator_snapshot(self):
+        profile, revision = create_printer_profile_revision(
+            self.actor, friendly_name='Actor snapshot', description='', reason='Initial', configuration=configuration())
+        actor_name = self.actor.get_username()
+        self.actor.delete()
+        revision.refresh_from_db()
+        self.assertIsNone(revision.created_by_id)
+        self.assertEqual(revision.created_by_snapshot, actor_name)
+
+    def test_approved_snapshot_recomputes_digest_before_returning_configuration(self):
+        profile, revision = create_printer_profile_revision(
+            self.actor, friendly_name='Digest check', description='', reason='Create', configuration=configuration())
+        approve_printer_profile_revision(self.actor, profile.pk, 1, 'Approve')
+        with mock.patch('agents.printer_profiles._digest', return_value='0' * 64):
+            with self.assertRaises(PrinterProfileError) as error:
+                approved_printer_profile_snapshot(profile.pk, 1)
+        self.assertEqual(error.exception.code, 'printer_profile_digest_mismatch')
 
     def test_audit_failure_rolls_back_profile_and_revision_changes(self):
         with mock.patch('agents.printer_profiles.create_audit_event', return_value=None):
@@ -220,7 +307,7 @@ class PrinterProfileApiTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'data-software-tab="printer-profiles"')
         self.assertContains(response, 'data-printer-profile-create-url')
-        self.assertContains(response, 'printer_profiles.js?v=rc49-08b-1')
+        self.assertContains(response, 'printer_profiles.js?v=rc49-08b-2')
         self.assertNotContains(response, 'Instalar agora')
         self.assertEqual(AgentJob.objects.count(), 0)
 
@@ -277,3 +364,49 @@ class PrinterProfilePostgreSQLConcurrencyTests(TransactionTestCase):
         self.assertEqual(PrinterProfileRevision.objects.filter(profile=profile).count(), 2)
         profile.refresh_from_db()
         self.assertEqual(profile.current_revision, 2)
+
+    def test_revision_and_approval_with_shared_package_lock_order_completes_without_deadlock(self):
+        actor = get_user_model().objects.create_superuser('printer-lock-order')
+        package = SoftwarePackageRecord.objects.create(
+            friendly_name='Approved driver bundle', package_type=SoftwarePackageRecord.TYPE_MSI,
+            approval_status=SoftwarePackageRecord.STATUS_APPROVED, artifact_key='private/driver.msi',
+            sha256='a' * 64, size_bytes=4096, artifact_revision=1, revision=1)
+        config = configuration('tcp_ip', strategy='approved_package', name='Approved PCL',
+                               architecture='x64', package_id=str(package.pk))
+        profile, _ = create_printer_profile_revision(
+            actor, friendly_name='Network Queue', description='', reason='Initial', configuration=config)
+        barrier = threading.Barrier(2)
+
+        def approve():
+            close_old_connections()
+            try:
+                local_actor = get_user_model().objects.get(pk=actor.pk)
+                barrier.wait(timeout=5)
+                try:
+                    approve_printer_profile_revision(local_actor, profile.pk, 1, 'Concurrent approval')
+                    return 'approved'
+                except PrinterProfileError as exc:
+                    return exc.code
+            finally:
+                close_old_connections()
+
+        def revise():
+            close_old_connections()
+            try:
+                local_actor = get_user_model().objects.get(pk=actor.pk)
+                barrier.wait(timeout=5)
+                try:
+                    create_printer_profile_revision(local_actor, friendly_name='Network Queue', description='Updated',
+                        reason='Concurrent edit', configuration=config, profile_id=profile.pk, expected_revision=1)
+                    return 'revised'
+                except PrinterProfileError as exc:
+                    return exc.code
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(approve), pool.submit(revise)]
+            outcomes = [future.result(timeout=15) for future in futures]
+        self.assertIn('revised', outcomes)
+        self.assertTrue('approved' in outcomes or 'revision_not_approvable' in outcomes)
+        self.assertEqual(PrinterProfileRevision.objects.filter(profile=profile).count(), 2)
