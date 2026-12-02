@@ -2707,3 +2707,4 @@ from .software_publisher_models import (SoftwarePublisherGrant, SoftwarePublishe
                                         SoftwarePublisherPolicyRevision, SoftwarePublisherRecord)
 from .software_campaign_models import (SoftwareDeploymentAttempt, SoftwareDeploymentCampaign,
                                         SoftwareDeploymentSchedulerState, SoftwareDeploymentTarget)
+from .printer_profile_models import PrinterProfile, PrinterProfileRevision

@@ -47,6 +47,11 @@ def software_center(request):
         'software_campaign_global_concurrency': int(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY', 25)),
         'software_campaign_default_timezone': str(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_TIMEZONE', 'America/Sao_Paulo')),
         'can_manage_publishers': request.user.is_superuser or request.user.has_perm('agents.add_softwarepublisherrecord'),
+        'can_view_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.view_printerprofile'),
+        'can_create_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.add_printerprofile'),
+        'can_edit_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.change_printerprofile'),
+        'can_approve_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.approve_printerprofile'),
+        'can_revoke_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.revoke_printerprofile'),
     })
 
 

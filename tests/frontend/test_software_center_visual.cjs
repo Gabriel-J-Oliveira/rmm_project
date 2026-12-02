@@ -27,7 +27,7 @@ const {chromium} = require('playwright');
         });
         await page.goto(server + '/software/');
         assert.equal(await page.getByRole('heading', {name: 'Central de Softwares'}).count(), 1);
-        assert.equal(await page.getByRole('tab').count(), 4);
+        assert.equal(await page.getByRole('tab').count(), 5);
         await page.getByText('Visual App', {exact: true}).waitFor();
         assert.equal(await page.locator('[data-software-inventory] .software-collected-card').count(), 2);
         assert.equal(await page.getByText('Visual Vendor', {exact: true}).count(), 1);
@@ -191,6 +191,74 @@ const {chromium} = require('playwright');
         assert.equal(await page.locator('[data-campaign-preview]').isDisabled(), true,
             'Campaign creation remains disabled when the server flag is off');
         await page.screenshot({path: path.join(out, 'software-campaigns-desktop.png'), fullPage: true});
+
+        const printerProfilesTab = page.getByRole('tab', {name: 'Perfis de impressão'});
+        const printerProfilesResponse = page.waitForResponse(response =>
+            response.url().endsWith('/software/printer-profiles/') && response.request().method() === 'GET');
+        await printerProfilesTab.click();
+        await page.getByRole('heading', {name: 'Catálogo de perfis de impressão'}).waitFor();
+        const printerProfilesPayload = await (await printerProfilesResponse).json();
+        assert.equal(printerProfilesPayload.items.length, 2, 'The API returns both persisted synthetic profile fixtures');
+        const printerProfileGrid = page.locator('[data-printer-profiles-list]');
+        await page.waitForFunction(() => document.querySelectorAll('[data-printer-profiles-list] .printer-profile-card').length === 2);
+        assert.equal(await printerProfileGrid.locator('.printer-profile-card').count(), 2);
+        assert.equal(await printerProfileGrid.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length), 2,
+            'Printer profiles use two columns on desktop');
+        await printerProfileGrid.getByRole('button', {name: 'Finance Queue'}).click();
+        await page.locator('[data-software-drawer]').getByText('Fila compartilhada UNC · \\\\print01.example.test\\Finance').waitFor();
+        await page.locator('[data-software-drawer]').getByText('Histórico imutável').waitFor();
+        await page.locator('[data-software-drawer-close]').click();
+        await page.getByRole('button', {name: 'Novo perfil'}).click();
+        const printerForm = page.locator('[data-printer-profile-form]');
+        await printerForm.locator('input[name="friendly_name"]').fill('Desktop Test Queue');
+        await printerForm.locator('input[name="reason"]').fill('Cadastro de teste visual');
+        await printerForm.locator('[data-connection-type]').selectOption('tcp_ip');
+        assert.equal(await printerForm.locator('[data-connection-ip]').isVisible(), true);
+        assert.equal(await printerForm.locator('[data-connection-unc]').isVisible(), false);
+        await printerForm.locator('input[name="address"]').fill('192.0.2.90');
+        await printerForm.locator('input[name="queue_name"]').fill('Desktop Queue RAW');
+        await printerForm.locator('[name="protocol"]').selectOption('raw');
+        assert.equal(await printerForm.locator('[data-raw-parameters]').isVisible(), true);
+        assert.equal(await printerForm.locator('[data-lpr-parameters]').isVisible(), false);
+        await printerForm.locator('input[name="raw_port"]').fill('9100');
+        await printerForm.locator('input[name="driver_name"]').fill('Test Universal Driver');
+        await printerForm.locator('[name="driver_strategy"]').selectOption('preinstalled');
+        assert.equal(await printerForm.locator('[name="architecture"]').getAttribute('required'), '',
+            'A preinstalled driver profile requires its target architecture');
+        await printerForm.locator('[name="architecture"]').selectOption('x64');
+        const profileCreateResponse = page.waitForResponse(response => response.url().endsWith('/software/printer-profiles/create/') && response.request().method() === 'POST');
+        await printerForm.getByRole('button', {name: 'Salvar como nova revisão'}).click();
+        const createdProfile = await profileCreateResponse;
+        assert.equal(createdProfile.status(), 200, 'Profile create response: ' + await createdProfile.text());
+        await printerProfileGrid.getByRole('button', {name: 'Desktop Test Queue'}).waitFor();
+        await page.getByRole('button', {name: 'Novo perfil'}).click();
+        const lprForm = page.locator('[data-printer-profile-form]');
+        await lprForm.locator('input[name="friendly_name"]').fill('LPR Test Queue');
+        await lprForm.locator('input[name="reason"]').fill('Cadastro de teste visual LPR');
+        await lprForm.locator('[data-connection-type]').selectOption('tcp_ip');
+        await lprForm.locator('input[name="address"]').fill('192.0.2.91');
+        await lprForm.locator('input[name="queue_name"]').fill('Desktop Queue LPR');
+        await lprForm.locator('[name="protocol"]').selectOption('lpr');
+        assert.equal(await lprForm.locator('[data-lpr-parameters]').isVisible(), true);
+        assert.equal(await lprForm.locator('[data-raw-parameters]').isVisible(), false);
+        await lprForm.locator('input[name="lpr_port"]').fill('515');
+        await lprForm.locator('input[name="lpr_queue_name"]').fill('RemoteFollowMe');
+        await lprForm.locator('input[name="lpr_byte_counting"]').check();
+        await lprForm.locator('input[name="driver_name"]').fill('Test Universal Driver');
+        await lprForm.locator('[name="driver_strategy"]').selectOption('preinstalled');
+        await lprForm.locator('[name="architecture"]').selectOption('x64');
+        const lprCreateResponse = page.waitForResponse(response => response.url().endsWith('/software/printer-profiles/create/') && response.request().method() === 'POST');
+        await lprForm.getByRole('button', {name: 'Salvar como nova revisão'}).click();
+        const createdLpr = await lprCreateResponse;
+        assert.equal(createdLpr.status(), 200, 'LPR profile create response: ' + await createdLpr.text());
+        await printerProfileGrid.getByRole('button', {name: 'LPR Test Queue'}).waitFor();
+        await printerProfileGrid.getByRole('button', {name: 'LPR Test Queue'}).click();
+        await page.locator('[data-software-drawer]').getByText(/LPR · porta 515 · fila remota RemoteFollowMe · byte counting ativado/).waitFor();
+        await page.locator('[data-software-drawer-close]').click();
+        await page.screenshot({path: path.join(out, 'printer-profiles-desktop.png'), fullPage: true});
+        assert.equal(await page.locator('[data-printer-profile-approve]').count(), 0,
+            'Profile list does not present operational or hidden approval actions without opening the draft');
+        await campaignsTab.click();
         await page.keyboard.press('Escape');
 
         await page.setViewportSize({width: 390, height: 844});
@@ -234,9 +302,22 @@ const {chromium} = require('playwright');
         await inventoryTab.click();
         assert.match(await inventoryTab.innerText(), /Softwares coletados/, 'The inventory tab remains labeled on mobile');
         await page.screenshot({path: path.join(out, 'software-inventory-mobile.png'), fullPage: true});
+
+        await printerProfilesTab.scrollIntoViewIfNeeded();
+        await printerProfilesTab.click();
+        const profileMobileColumns = await printerProfileGrid.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
+        assert.equal(profileMobileColumns, 1, 'Printer profiles collapse to one column on mobile');
+        const profileMobileBounds = await page.locator('[data-software-root]').evaluate(node => ({width: node.clientWidth, scroll: node.scrollWidth}));
+        await page.screenshot({path: path.join(out, 'printer-profiles-mobile.png'), fullPage: true});
+        assert.ok(profileMobileBounds.scroll <= profileMobileBounds.width + 1,
+            'Printer profile UI must not overflow horizontally on mobile: ' + JSON.stringify(profileMobileBounds));
         assert.deepEqual(errors, []);
-        assert.ok(writes.length >= 4, 'The UI must persist package operations through authenticated APIs');
-        assert.ok(writes.every(item => item.path.startsWith('/software/packages/')), 'Writes must use the package API only: ' + JSON.stringify(writes));
+        assert.ok(writes.filter(item => item.path.startsWith('/software/packages/')).length >= 4,
+            'Existing package operations must continue using the authenticated package APIs');
+        assert.equal(writes.filter(item => item.path === '/software/printer-profiles/create/').length, 2,
+            'RAW and LPR profiles must persist through the authenticated typed profile API');
+        assert.ok(writes.every(item => item.path.startsWith('/software/packages/') || item.path.startsWith('/software/printer-profiles/')),
+            'Central Software mutations must use existing package or typed profile APIs: ' + JSON.stringify(writes));
     } finally {
         await browser.close();
     }
