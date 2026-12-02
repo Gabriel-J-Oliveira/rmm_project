@@ -254,6 +254,10 @@ class PrinterOperationBrowserTests(LiveServerTestCase):
         endpoint, _ = AgentMachine.create_with_token(hostname='SYNTHETIC-PRINTER-OPS-UI',
             machine_id=str(uuid.uuid4()), agent_version='synthetic-printer-v2', last_seen_at=timezone.now(),
             status=AgentMachine.STATUS_ONLINE)
+        InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname,
+            collected_at=timezone.now(), os_name='Windows 11',
+            raw_payload={'machine_id': endpoint.machine_id, 'agent_version': endpoint.agent_version,
+                'collections': {}})
         user = get_user_model().objects.create_superuser('synthetic-printer-ops-ui', password='fixture-only')
         self.client.force_login(user)
         with override_settings(NIGHTOWL_TEST_PREVIEW_MODE=False):
