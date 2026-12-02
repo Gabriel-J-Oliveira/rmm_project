@@ -38,11 +38,16 @@ jobs:
       DJANGO_SECRET_KEY: synthetic-rc49-04c-test-key
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
           cache: pip
       - run: python -m pip install -r requirements.txt
+      - name: Build agent assembly required by Django protocol regression
+        run: dotnet build NightOwl.Agent.Windows.Tests/NightOwl.Agent.Windows.Tests.csproj --configuration Release
       - name: Django and migration checks
         run: |
           python manage.py check --settings=config.settings_test
