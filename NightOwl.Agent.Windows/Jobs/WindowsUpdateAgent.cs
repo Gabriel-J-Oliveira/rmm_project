@@ -537,7 +537,6 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
             }
             finally { Release(kbs); Release(categories); }
         }
-        catch { return false; }
         finally { Release(identity); }
     }
 
