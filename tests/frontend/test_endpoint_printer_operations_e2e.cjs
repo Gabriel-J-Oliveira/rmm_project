@@ -5,6 +5,8 @@ const path = require('node:path');
 const {chromium} = require('playwright');
 
 let phase = 'initialization';
+let pageForDiagnostics = null;
+let requestsForDiagnostics = null;
 (async () => {
     const server = process.env.NIGHTOWL_E2E_SERVER;
     assert(/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(server));
@@ -24,8 +26,10 @@ let phase = 'initialization';
         const context = await browser.newContext({viewport:{width:1440,height:1000}});
         await context.addCookies([{name:'sessionid', value:process.env.NIGHTOWL_E2E_SESSION, url:server}]);
         const page = await context.newPage();
+        pageForDiagnostics = page;
         const pageErrors = [];
         const requests = {get:0, post:0, jobPoll:0, csrf:'', body:null, unrelatedWrites:0};
+        requestsForDiagnostics = requests;
         page.on('pageerror', error => pageErrors.push(error.name));
         page.on('dialog', dialog => dialog.accept());
         await page.route('**/api/agent/printer-operations/**', async route => {
@@ -114,8 +118,15 @@ let phase = 'initialization';
         console.log('PASS printer operations browser: endpoint identity, explicit confirmation, CSRF, one API job, persisted pending-logon state, desktop/mobile. Fixture is synthetic; no remote operation occurred. Screenshots: ' + artifactDir);
         await context.close();
     } finally { await browser.close(); }
-})().catch(error => {
+})().catch(async error => {
+    let statusText = '';
+    try { statusText = pageForDiagnostics ? await pageForDiagnostics.locator('[data-printer-operation-status]').innerText({timeout:1000}) : ''; }
+    catch (_) { statusText = ''; }
+    const requestSummary = requestsForDiagnostics ? {get:requestsForDiagnostics.get, post:requestsForDiagnostics.post,
+        jobPoll:requestsForDiagnostics.jobPoll, hasCsrf:Boolean(requestsForDiagnostics.csrf),
+        hasBody:Boolean(requestsForDiagnostics.body), unrelatedWrites:requestsForDiagnostics.unrelatedWrites} : null;
     console.log('PRINTER_OPERATIONS_BROWSER_FAILURE=' + JSON.stringify({phase, error_type:error.name,
-        message:String(error.message).slice(0,200)}));
+        message:String(error.message).slice(0,200), status_text:statusText,
+        requests:requestSummary}));
     process.exitCode = 1;
 });
