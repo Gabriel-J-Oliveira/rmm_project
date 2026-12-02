@@ -15,7 +15,8 @@ from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from agents.models import AgentMachine, InventorySnapshot, SoftwarePackageRecord
+from agents.models import AgentMachine, InventorySnapshot, SoftwarePackageRecord, AgentJob
+from agents.printer_profiles import approve_printer_profile_revision, create_printer_profile_revision
 
 
 class SoftwareCenterDataTests(TestCase):
@@ -213,6 +214,22 @@ class SoftwareCenterVisualTests(StaticLiveServerTestCase):
             signer='Visual Vendor', approval_status=SoftwarePackageRecord.STATUS_DRAFT,
             created_by=operator,
         )
+        unc_profile, _ = create_printer_profile_revision(operator, friendly_name='Finance Queue',
+            description='Fila compartilhada para o fixture visual', reason='Fixture local visual', configuration={
+                'schema_version': 1,
+                'connection': {'type':'shared_unc', 'scope':'machine', 'path':r'\\print01.example.test\Finance'},
+                'driver': {'strategy':'server_managed', 'name':'', 'architecture':''},
+            })
+        approve_printer_profile_revision(operator, unc_profile.pk, 1, 'Fixture visual sintético')
+        create_printer_profile_revision(operator, friendly_name='Reception Printer',
+            description='Destino TCP/IP de fixture', reason='Fixture local visual', configuration={
+                'schema_version': 2,
+                'connection': {'type':'tcp_ip', 'scope':'user', 'address':'192.0.2.80',
+                               'queue_name':'Reception Queue', 'protocol':'raw',
+                               'protocol_parameters':{'port':9100}},
+                'driver': {'strategy':'preinstalled', 'name':'Contoso Universal', 'architecture':'x64'},
+            })
+        jobs_before_browser = AgentJob.objects.count()
         result = subprocess.run(
             ['node', str(Path(settings.BASE_DIR) / 'tests/frontend/test_software_center_visual.cjs')],
             env={**os.environ, 'NIGHTOWL_E2E_SERVER': self.live_server_url,
@@ -220,3 +237,5 @@ class SoftwareCenterVisualTests(StaticLiveServerTestCase):
             capture_output=True, encoding='utf-8', timeout=90,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(AgentJob.objects.count(), jobs_before_browser,
+                         'Printer profile management must never create remote jobs.')
