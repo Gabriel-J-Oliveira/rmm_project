@@ -72,7 +72,7 @@ def _action(action_id, version, name, description, category, modes, properties=N
             capability_any_of=(), dynamic_capability='', aliases=()):
     mode_capabilities = {mode: tuple(capabilities) for mode in modes}
     if 'automation' in modes:
-        mode_capabilities['automation'] = ('jobs_protocol_v2',)
+        mode_capabilities['automation'] = ('jobs_protocol_v2', *capabilities)
     return NativeAction(
         action_id=action_id, version=version, name=name, description=description,
         category=category, execution_modes=tuple(modes),
@@ -115,6 +115,30 @@ _actions = [
     _action('windows_update_scan', 1, 'Consulta Windows Update', 'Consulta atualizações; não instala nem reinicia.',
             'updates', ('manual', 'automation'), capabilities=(), timeout=900, icon='badge-check',
             display_in_quick_actions=True),
+    _action('windows_update_install', 1, 'Instalar atualizações autorizadas',
+            'Instala atualizações de segurança, críticas ou de qualidade selecionadas após prévia; não reinicia.',
+            'updates', ('manual', 'automation'), properties={
+                'selection_mode': _field('enum', 'Modo de seleção', choices=['categories']),
+                'categories': _field('multiselect', 'Categorias autorizadas',
+                                     choices=['security', 'critical', 'quality'], minItems=1, maxItems=3),
+                'reboot_behavior': _field('enum', 'Reinicialização', choices=['report_only'], default='report_only'),
+                'preview_job_id': _field('string', 'Job de prévia', minLength=36, maxLength=36,
+                                         pattern=r'^[0-9a-f-]{36}$'),
+                'preview_sha256': _field('string', 'Hash da prévia', minLength=64, maxLength=64,
+                                         pattern=r'^[0-9a-f]{64}$'),
+                'selected_updates': {'type': 'array', 'title': 'Atualizações selecionadas',
+                    'minItems': 1, 'maxItems': 50,
+                    'items': {'type': 'object', 'additionalProperties': False,
+                        'required': ['update_id', 'revision', 'category'], 'properties': {
+                            'update_id': _field('string', 'Windows Update ID', minLength=36, maxLength=36,
+                                                pattern=r'^[0-9a-f-]{36}$'),
+                            'revision': _field('integer', 'Revisão', minimum=1, maximum=2147483647),
+                            'category': _field('enum', 'Categoria', choices=['security', 'critical', 'quality'])}}},
+                'confirm_install': _field('boolean', 'Confirmo a instalação'),
+            }, required=('reboot_behavior',),
+            capabilities=('windows_update_install:1',), permissions=('agents.change_agentmachine',),
+            risk='high', confirmation=True, timeout=14400, idempotency='job_id_and_exact_update_revision',
+            validator='windows_update_install', icon='download-cloud'),
     _action('collect_services', 1, 'Consultar serviços', 'Consulta serviços pela coleta paginada autorizada.',
             'inventory', ('manual',), capabilities=(),
             capability_any_of=(('collect_services_paged:2', 'collect_services_paged:3'),), timeout=120),
@@ -193,7 +217,8 @@ NATIVE_ACTIONS = MappingProxyType({(item.action_id, item.version): item for item
 CURRENT_ACTIONS = MappingProxyType({item.action_id: item for item in _actions if item.available})
 AUTOMATION_ACTIONS = tuple(item for item in _actions if item.available and 'automation' in item.execution_modes)
 OPERATIONAL_ACTIONS = MappingProxyType({item.action_id: item for item in _actions
-    if item.category in ('operations', 'accounts') and item.validator in ('schema', 'approved_script', 'administrative')})
+    if (item.category in ('operations', 'accounts') and item.validator in ('schema', 'approved_script', 'administrative'))
+    or item.action_id == 'windows_update_install'})
 
 
 def get_action(action_id, version=None):
@@ -278,6 +303,10 @@ def _validate_value(field, value):
                   'required': field.get('required', []),
                   'additionalProperties': field.get('additionalProperties', False)}
         return isinstance(value, dict) and validate_schema(nested, value) == value
+    if kind == 'array':
+        items = field.get('items')
+        return (isinstance(value, list) and field.get('minItems', 0) <= len(value)
+                <= field.get('maxItems', 100) and all(_validate_value(items, item) for item in value))
     return False
 
 
@@ -387,6 +416,18 @@ class NativeActionCatalogView(APIView):
                     or internal_capability(endpoint, 'collect_services_paged:3')):
                 return {'enabled': False, 'reason': 'service_collection_capability_unconfirmed'}
             return {'enabled': True, 'reason': ''}
+        elif action.action_id == 'windows_update_install':
+            from django.conf import settings
+            from .internal_jobs import internal_capability
+            allowed_ids = getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS', ())
+            if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
+                return {'enabled': False, 'reason': 'operational_actions_disabled'}
+            if not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False):
+                return {'enabled': False, 'reason': 'windows_update_install_disabled'}
+            if str(endpoint.pk) not in {str(value) for value in allowed_ids}:
+                return {'enabled': False, 'reason': 'endpoint_not_allowed'}
+            if not internal_capability(endpoint, 'windows_update_install:1'):
+                return {'enabled': False, 'reason': 'action_capability_unconfirmed'}
         elif action.dynamic_capability:
             return {'enabled': False, 'reason': 'action_parameters_required_for_capability'}
         elif action.required_capabilities or action.capability_any_of:

@@ -31,6 +31,69 @@ internal static class OperationalActionTests
             Check(!policy.Prepare(config, Job()).ShouldExecute, "Unapproved action accepted");
             config.AllowedOperationalActions.AddRange(new[] { "flush_dns", "query_service" });
             Check(OperationalActions.Capabilities(config).Count() == 2, "Versioned capabilities missing");
+            var windowsUpdate = Job("windows_update_install", new {
+                preview_job_id = Guid.NewGuid().ToString(), selected_updates = new[] {
+                    new { update_id = Guid.NewGuid().ToString(), revision = 1, category = "security" } },
+                confirm_install = true, reboot_behavior = "report_only"
+            });
+            Check(!policy.Prepare(config, windowsUpdate).ShouldExecute &&
+                !OperationalActions.Capabilities(config).Contains("windows_update_install:1"),
+                "Windows Update install gate is not closed by default");
+            config.AllowedOperationalActions.Add("windows_update_install");
+            config.WindowsUpdateInstallEnabled = true;
+            Check(OperationalActions.Capabilities(config).Contains("windows_update_install:1"),
+                "Versioned Windows Update capability was not advertised after explicit local enablement");
+            string securityCategory = "0fa1201d-4330-4fa8-8ae9-b877473b6441";
+            string criticalCategory = "e6cf1350-c01b-414d-a61f-263d14d133b4";
+            string qualityCategory = "cd5ffd1e-e932-4e3a-bf74-18bf0b1bbd83";
+            string driversCategory = "ebfc1fc5-71a4-4f7b-9aca-3b9a503104a0";
+            string upgradesCategory = "3689bdc8-b205-4af4-8d4a-a63924c5e9d5";
+            Check(WindowsUpdateAgent.TryClassifyUpdate(1, false, true, "Security update",
+                    new[] { securityCategory }, out string classified) && classified == "security",
+                "Security category was not classified");
+            Check(WindowsUpdateAgent.TryClassifyUpdate(1, false, true, "Critical update",
+                    new[] { criticalCategory }, out classified) && classified == "critical",
+                "Critical category was not classified");
+            Check(WindowsUpdateAgent.TryClassifyUpdate(1, false, true, "Quality update",
+                    new[] { qualityCategory }, out classified) && classified == "quality",
+                "Quality category was not classified");
+            foreach (var excludedCategory in new[] { driversCategory, upgradesCategory })
+                Check(!WindowsUpdateAgent.TryClassifyUpdate(1, false, true, "Update",
+                        new[] { securityCategory, excludedCategory }, out _),
+                    "Driver or OS upgrade category was admitted");
+            foreach (var excludedTitle in new[] { "Preview update", "Feature update", "Version upgrade" })
+                Check(!WindowsUpdateAgent.TryClassifyUpdate(1, false, true, excludedTitle,
+                        new[] { qualityCategory }, out _), "Preview or feature upgrade was admitted");
+            Check(!WindowsUpdateAgent.TryClassifyUpdate(2, false, true, "Security update",
+                    new[] { securityCategory }, out _) &&
+                !WindowsUpdateAgent.TryClassifyUpdate(1, true, true, "Security update",
+                    new[] { securityCategory }, out _) &&
+                !WindowsUpdateAgent.TryClassifyUpdate(1, false, false, "Security update",
+                    new[] { securityCategory }, out _), "Unsupported, browse-only, or optional update was admitted");
+            using (JsonDocument conditionContext = JsonDocument.Parse(JsonSerializer.Serialize(new {
+                expires_at = DateTimeOffset.UtcNow.AddMinutes(5).ToString("O"),
+                conditions = new { @operator = "all", rules = new[] {
+                    new { signal = "inventory.disk_min_free_percent", comparator = "gte", value = 15d } } }
+            })))
+            {
+                var currentSamples = new Dictionary<string, double?> { ["inventory.disk_min_free_percent"] = 20d };
+                Check((string)WindowsUpdateAgent.EvaluatePolicyConditions(conditionContext.RootElement,
+                        currentSamples)["state"]! == "met",
+                    "Locally revalidated condition did not pass current evidence");
+                currentSamples["inventory.disk_min_free_percent"] = null;
+                Check((string)WindowsUpdateAgent.EvaluatePolicyConditions(conditionContext.RootElement,
+                        currentSamples)["state"]! == "indeterminate",
+                    "Missing local condition evidence did not fail closed");
+                currentSamples["inventory.disk_min_free_percent"] = 10d;
+                Check((string)WindowsUpdateAgent.EvaluatePolicyConditions(conditionContext.RootElement,
+                        currentSamples)["state"]! == "not_met",
+                    "Unsatisfied local condition was not blocked");
+                var expiredEvaluation = WindowsUpdateAgent.EvaluatePolicyConditions(conditionContext.RootElement,
+                    currentSamples, DateTimeOffset.UtcNow.AddMinutes(10));
+                Check((string)expiredEvaluation["state"]! == "indeterminate" &&
+                    (string)expiredEvaluation["reason"]! == "policy_window_expired",
+                    "Expired policy window did not fail closed locally");
+            }
             foreach (var invalid in new[] { Job("unknown"), Job(version: 2), Job(version: true), Job(version: "1"),
                 Job(parameters: new { service_name = "EventLog;whoami" }), Job(parameters: new { service_name = "../secret" }),
                 Job(parameters: new { service_name = "" }), Job(parameters: new { service_name = new string('x', 257) }),
@@ -40,6 +103,20 @@ internal static class OperationalActionTests
             Check(!policy.Prepare(config, extra).ShouldExecute, "Unknown envelope field accepted");
             var bounded = Job(); bounded.TimeoutSeconds = 999;
             Check(policy.Prepare(config, bounded).TimeoutSeconds == 15, "Action duration not capped");
+            var explicitWindowsUpdateTimeout = Job("windows_update_install", new {
+                preview_job_id = Guid.NewGuid().ToString(), selected_updates = new[] {
+                    new { update_id = Guid.NewGuid().ToString(), revision = 1, category = "security" } },
+                confirm_install = true, reboot_behavior = "report_only"
+            });
+            explicitWindowsUpdateTimeout.TimeoutSeconds = 14400;
+            var defaultWindowsUpdateTimeout = Job("windows_update_install", explicitWindowsUpdateTimeout.Payload);
+            defaultWindowsUpdateTimeout.TimeoutSeconds = 0;
+            Check(JobExecutionPolicy.ResolveTimeoutSeconds(explicitWindowsUpdateTimeout) == 14400 &&
+                JobExecutionPolicy.ResolveTimeoutSeconds(defaultWindowsUpdateTimeout) == 14400,
+                "Windows Update timeout did not use the dedicated four-hour limit");
+            var regularActionTimeout = Job("query_service"); regularActionTimeout.TimeoutSeconds = 999;
+            Check(JobExecutionPolicy.ResolveTimeoutSeconds(regularActionTimeout) == 15,
+                "Windows Update timeout leaked into other operational actions");
 
             Native native = new();
             JsonlLogger logger = new(config.LogPath);
@@ -60,6 +137,39 @@ internal static class OperationalActionTests
             var failed = await executor.ExecuteAsync(config, Job(), CancellationToken.None);
             Check(failed.Status == "failed" && !JsonSerializer.Serialize(failed).Contains("secret"), "Native details leaked");
             native.Throw = false;
+
+            AgentConfig updateConfig = new() { MachineId = Guid.NewGuid().ToString(), JobsPath = Path.Combine(root, "wu-jobs"),
+                StatePath = Path.Combine(root, "wu-state.json"), PendingResultsPath = Path.Combine(root, "wu-results"),
+                LogPath = Path.Combine(root, "wu-log.jsonl"), OperationalActionsEnabled = true,
+                WindowsUpdateInstallEnabled = true };
+            updateConfig.AllowedJobTypes.Add("operational_action");
+            updateConfig.AllowedOperationalActions.Add("windows_update_install");
+            var updateJob = Job("windows_update_install", new {
+                preview_job_id = Guid.NewGuid().ToString(), selected_updates = new[] {
+                    new { update_id = Guid.NewGuid().ToString(), revision = 2, category = "quality" } },
+                confirm_install = true, reboot_behavior = "report_only"
+            });
+            updateJob.TimeoutSeconds = 14400;
+            var updatePolicy = new JobExecutionPolicy(new JobStore(updateConfig.JobsPath));
+            Check(updatePolicy.Prepare(updateConfig, updateJob).ShouldExecute,
+                "Explicitly enabled Windows Update action was not accepted by its closed contract");
+            var updateExecutor = new JobExecutor(new WindowsInventoryCollector(new JsonlLogger(updateConfig.LogPath), _ => throw new Exception()),
+                new JsonlLogger(updateConfig.LogPath), updatePolicy,
+                operationalActions: new OperationalActions(windowsUpdate: new WindowsUpdateFake()));
+            Check((await updateExecutor.ExecuteAsync(updateConfig, updateJob, CancellationToken.None)).Status == "completed",
+                "Manual Windows Update action did not reach the injected native executor");
+            // Validation and policy-condition deferral are exercised without invoking Windows Update COM.
+            string contextExpiry = DateTimeOffset.UtcNow.AddMinutes(10).ToString("O");
+            var categoryPolicyJob = Job("windows_update_install", new {
+                selection_mode = "categories", categories = new[] { "security" }, reboot_behavior = "report_only" });
+            categoryPolicyJob.Payload["policy_context"] = JsonSerializer.Deserialize<Dictionary<string, object?>>(
+                JsonSerializer.Serialize(new { occurrence_id = Guid.NewGuid().ToString(), revision = 1,
+                    expires_at = contextExpiry, conditions = new { @operator = "all", rules = Array.Empty<object>() },
+                    condition_handling = "wait" }))!;
+            Check(updatePolicy.Prepare(updateConfig, categoryPolicyJob).ShouldExecute,
+                "Policy Windows Update action did not pass local closed-context validation");
+            Check((await updateExecutor.ExecuteAsync(updateConfig, categoryPolicyJob, CancellationToken.None)).Status == "completed",
+                "Policy Windows Update action did not reach the injected executor");
             using var blocked = new ManualResetEventSlim();
             native.Blocked = blocked;
             Task<JobExecutionResult> timeout = executor.ExecuteAsync(config, Job(), CancellationToken.None);
@@ -104,5 +214,11 @@ internal static class OperationalActionTests
             if (Throw) throw new Exception("secret native path and account");
             return "Running";
         }
+    }
+
+    private sealed class WindowsUpdateFake : IWindowsUpdateAction
+    {
+        public object Install(AgentConfig config, AgentJobRequest job, CancellationToken ct) =>
+            new { machine_id = config.MachineId, output = new { test_executor = true } };
     }
 }

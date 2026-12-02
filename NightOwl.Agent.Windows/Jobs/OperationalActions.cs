@@ -18,15 +18,23 @@ public interface IOperationalActionNative
     string QueryService(string name);
 }
 
+public interface IWindowsUpdateAction
+{
+    object Install(AgentConfig config, AgentJobRequest job, CancellationToken ct);
+}
+
 /// <summary>Closed native actions. No executable, script, or command is accepted.</summary>
 public sealed class OperationalActions
 {
     public const int MaxTimeoutSeconds = 15;
+    public const int MaxWindowsUpdateTimeoutSeconds = 14400;
     public static IReadOnlyDictionary<string, OperationalActionDefinition> Catalog { get; } =
         new ReadOnlyDictionary<string, OperationalActionDefinition>(new Dictionary<string, OperationalActionDefinition>(StringComparer.Ordinal)
         {
             ["flush_dns"] = new("flush_dns", 1, true, Array.Empty<string>()),
             ["query_service"] = new("query_service", 1, false, Array.AsReadOnly(new[] { "service_name" })),
+            ["windows_update_install"] = new("windows_update_install", 1, true,
+                Array.AsReadOnly(new[] { "preview_job_id", "selected_updates", "confirm_install", "reboot_behavior" })),
             ["run_approved_script"] = new("run_approved_script", 1, false, Array.AsReadOnly(new[] { "script_id", "script_version", "sha256", "parameters" })),
             ["start_service"] = new("start_service", 1, true, Array.AsReadOnly(new[] { "service_name" })),
             ["stop_service"] = new("stop_service", 1, true, Array.AsReadOnly(new[] { "service_name" })),
@@ -38,26 +46,38 @@ public sealed class OperationalActions
         });
     private readonly IOperationalActionNative _native;
     private readonly AdministrativeActions _administrative;
-    public OperationalActions(IOperationalActionNative? native = null, AdministrativeActions? administrative = null)
+    private readonly IWindowsUpdateAction _windowsUpdate;
+    public OperationalActions(IOperationalActionNative? native = null, AdministrativeActions? administrative = null,
+        IWindowsUpdateAction? windowsUpdate = null)
     {
         _native = native ?? new WindowsOperationalActionNative();
         _administrative = administrative ?? new AdministrativeActions();
+        _windowsUpdate = windowsUpdate ?? new WindowsUpdateAgent();
     }
 
     public static OperationalActionRequest Validate(AgentConfig config, AgentJobRequest job)
     {
         JsonElement p = JsonSerializer.SerializeToElement(job.Payload);
-        if (p.ValueKind != JsonValueKind.Object || p.EnumerateObject().Count() != 3 ||
+        bool hasPolicyContext = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("policy_context", out _);
+        if (p.ValueKind != JsonValueKind.Object || p.EnumerateObject().Count() != (hasPolicyContext ? 4 : 3) ||
             !p.TryGetProperty("action_id", out var id) || id.ValueKind != JsonValueKind.String ||
             !p.TryGetProperty("action_version", out var version) || version.ValueKind != JsonValueKind.Number ||
             !version.TryGetInt32(out int v) || !p.TryGetProperty("parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException("invalid_action_envelope");
         string action = id.GetString()!;
+        if (hasPolicyContext && action != "windows_update_install")
+            throw new InvalidOperationException("invalid_action_envelope");
         if (!Catalog.TryGetValue(action, out var definition)) throw new InvalidOperationException("unknown_action");
         if (v != definition.Version) throw new InvalidOperationException("unsupported_action_version");
         if (!config.OperationalActionsEnabled || !config.AllowedOperationalActions.Contains(action, StringComparer.Ordinal))
             throw new InvalidOperationException("action_not_authorized");
-        if (!parameters.EnumerateObject().Select(x => x.Name).Order().SequenceEqual(definition.Parameters.Order()))
+        if (action == "windows_update_install" && !config.WindowsUpdateInstallEnabled)
+            throw new InvalidOperationException("windows_update_install_disabled");
+        if (hasPolicyContext) WindowsUpdateAgent.ValidatePolicyContext(job.Payload);
+        string[] parameterNames = parameters.EnumerateObject().Select(x => x.Name).Order().ToArray();
+        bool categoryPolicy = action == "windows_update_install" && hasPolicyContext &&
+            parameterNames.SequenceEqual(new[] { "categories", "reboot_behavior", "selection_mode" });
+        if (!categoryPolicy && !parameterNames.SequenceEqual(definition.Parameters.Order()))
             throw new InvalidOperationException("invalid_action_parameters");
         string? name = null;
         if (action == "query_service")
@@ -77,7 +97,8 @@ public sealed class OperationalActions
             ? Catalog.Values.Where(x => config.AllowedOperationalActions.Contains(x.Id, StringComparer.Ordinal) &&
                     (x.Id != "run_approved_script" || ApprovedScripts.Enabled(config)))
                 .Where(x => !AdministrativeActions.Contains(x.Id) || AdministrativeActions.CanAdvertise(config, x.Id))
-                .Select(x => $"operational_action:{x.Id}:{x.Version}")
+                .Select(x => x.Id == "windows_update_install" ? "windows_update_install:1" : $"operational_action:{x.Id}:{x.Version}")
+                .Where(capability => capability != "windows_update_install:1" || config.WindowsUpdateInstallEnabled)
                 .Concat(config.AllowedOperationalActions.Contains("run_approved_script", StringComparer.Ordinal) && ApprovedScripts.Enabled(config)
                     ? new[] { ApprovedScripts.Capability } : Array.Empty<string>()) : Array.Empty<string>();
 
@@ -85,6 +106,7 @@ public sealed class OperationalActions
     {
         var request = Validate(config, job);
         if (AdministrativeActions.Contains(request.Id)) return _administrative.Execute(config, job, ct);
+        if (request.Id == "windows_update_install") return _windowsUpdate.Install(config, job, ct);
         if (request.Id == "run_approved_script") throw new InvalidOperationException("script_requires_async_executor");
         ct.ThrowIfCancellationRequested();
         try

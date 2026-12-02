@@ -119,6 +119,9 @@ def validate_payload(kind, payload, version=None):
     if not action or 'automation' not in action.execution_modes:
         raise ValueError('automation_action_version_unavailable' if version is not None else 'job_not_schedulable')
     try:
+        if kind == 'windows_update_install':
+            from .windows_update import validate_install_parameters
+            return validate_install_parameters(payload)
         return validate_schema(action.parameter_schema, payload,
             error_code=('invalid_log_limit' if action.validator == 'log_limit' else
                         'invalid_ping_count' if action.validator == 'ping_count' else 'unexpected_parameters'))
@@ -421,16 +424,29 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                 payload['target'] = endpoint.hostname.rstrip('.') + (
                     '.' + endpoint.domain.rstrip('.') if endpoint.domain and
                     not endpoint.hostname.lower().endswith('.' + endpoint.domain.lower()) else '')
+            scheduled_job_type = action_id
+            scheduled_payload = payload
+            if policy_revision and action_id == 'windows_update_install':
+                scheduled_job_type = 'operational_action'
+                scheduled_payload = {
+                    'action_id': action_id, 'action_version': action_version, 'parameters': payload,
+                    'policy_context': {
+                        'occurrence_id': str(occurrence.pk), 'revision': occurrence.revision,
+                        'expires_at': occurrence.expires_at.isoformat(),
+                        'conditions': occurrence_policy_revision.conditions,
+                        'condition_handling': occurrence_policy_revision.condition_handling,
+                    },
+                }
             if occurrence.job_id:
                 queued_job = AgentJob.objects.select_for_update().filter(
                     pk=occurrence.job_id, status=AgentJob.STATUS_QUEUED,
-                    expires_at=occurrence.expires_at, job_type=action_id, payload=payload).first()
+                    expires_at=occurrence.expires_at, job_type=scheduled_job_type, payload=scheduled_payload).first()
                 if not queued_job:
                     occurrence.status, occurrence.reason = 'blocked', 'policy_pending_job_contract_changed'
                 else:
                     occurrence.status, occurrence.reason = 'enqueued', ''
             else:
-                job = AgentJob.objects.create(endpoint=endpoint, job_type=action_id, payload=payload,
+                job = AgentJob.objects.create(endpoint=endpoint, job_type=scheduled_job_type, payload=scheduled_payload,
                     created_by=actor.get_username(), expires_at=occurrence.expires_at,
                     correlation_id=str(occurrence.pk), timeout_seconds=action.timeout_seconds)
                 occurrence.job = job
@@ -717,13 +733,31 @@ def validate_scheduled_dispatch(job):
     action_id = occurrence.snapshot.get('action_id', occurrence.snapshot.get('job_type'))
     action_version = occurrence.snapshot.get('action_version', 1)
     action = get_action(action_id, action_version)
-    if action is None or action.action_id != job.job_type:
+    expected_job_type = 'operational_action' if action_id == 'windows_update_install' else action_id
+    if action is None or action.action_id != action_id or job.job_type != expected_job_type:
         raise ValueError('automation_action_version_unavailable')
-    payload=validate_payload(job.job_type,occurrence.snapshot.get('payload',{}),version=action_version)
-    if job.job_type=='ping':
+    payload=validate_payload(action_id,occurrence.snapshot.get('payload',{}),version=action_version)
+    if job.job_type == 'operational_action' and action_id == 'windows_update_install':
+        from .models import IntelligentExecutionPolicyRevision
+        from .execution_policies import policy_revision_for_definition
+        revision = policy_revision_for_definition(occurrence.definition)
+        revision = (revision if revision and revision.revision == occurrence.revision else
+                    IntelligentExecutionPolicyRevision.objects.filter(
+                        policy_id=(occurrence.snapshot or {}).get('policy_id'), revision=occurrence.revision).first())
+        if revision is None:
+            raise ValueError('execution_policy_revision_unavailable')
+        payload = {
+            'action_id': action_id, 'action_version': action_version, 'parameters': payload,
+            'policy_context': {
+                'occurrence_id': str(occurrence.pk), 'revision': occurrence.revision,
+                'expires_at': occurrence.expires_at.isoformat(), 'conditions': revision.conditions,
+                'condition_handling': revision.condition_handling,
+            },
+        }
+    if action_id=='ping':
         endpoint=job.endpoint
         payload['target']=endpoint.hostname.rstrip('.') + ('.'+endpoint.domain.rstrip('.') if endpoint.domain and not endpoint.hostname.lower().endswith('.'+endpoint.domain.lower()) else '')
-    if (job.job_type!=occurrence.snapshot.get('job_type') or job.payload!=payload or
+    if (job.job_type!=expected_job_type or job.payload!=payload or
             job.expires_at!=occurrence.expires_at or timezone.now()<occurrence.scheduled_for):
         raise ValueError('automation_job_contract_changed')
     if not known_v2(job.endpoint):

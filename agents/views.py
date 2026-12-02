@@ -2268,6 +2268,18 @@ class AgentJobsResultView(APIView):
                 'result_received_at',
                 'updated_at',
             ])
+            if (job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION and job.status == AgentJob.STATUS_COMPLETED
+                    and isinstance(job.payload, dict) and job.payload.get('action_id') == 'windows_update_install'
+                    and isinstance(job.payload.get('policy_context'), dict)):
+                from .execution_policies import record_local_condition_result
+                record_local_condition_result(job, job.result)
+            elif (job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION
+                    and job.status in {AgentJob.STATUS_FAILED, AgentJob.STATUS_TIMED_OUT,
+                                       AgentJob.STATUS_INTERRUPTED, AgentJob.STATUS_CANCELLED}
+                    and isinstance(job.payload, dict) and job.payload.get('action_id') == 'windows_update_install'
+                    and isinstance(job.payload.get('policy_context'), dict)):
+                from .execution_policies import record_windows_update_policy_job_failure
+                record_windows_update_policy_job_failure(job)
             if job.job_type == AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY and job.status in RESULT_FINAL_STATUSES:
                 from .software_publisher_policy import record_policy_sync_result
                 record_policy_sync_result(job, payload)

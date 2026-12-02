@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+import re
 from datetime import timedelta
 from types import SimpleNamespace
 from uuid import UUID
@@ -198,6 +199,14 @@ def _policy_action_reason(user, endpoint, action):
         return str(error)
     if not known_v2(endpoint):
         return 'jobs_v2_capability_unconfirmed'
+    if action.action_id == 'windows_update_install':
+        from django.conf import settings
+        if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
+                or not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)):
+            return 'windows_update_install_disabled'
+        allowed = {str(item) for item in getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS', ())}
+        if str(endpoint.pk) not in allowed:
+            return 'endpoint_not_allowed'
     for permission in action.required_permissions:
         if not user.has_perm(permission):
             return 'action_permission_required'
@@ -635,7 +644,9 @@ def revalidate_policy_dispatch(job, occurrence):
     authorize(user, 'execute_policy')
     from .native_actions import get_action, validate_schema
     action = get_action(revision.action_id, revision.action_version)
-    if not action or action.action_id != job.job_type or action.version != revision.action_version:
+    expected_job_type = ('operational_action' if revision.action_id == 'windows_update_install'
+                         else revision.action_id)
+    if not action or action.action_id != revision.action_id or job.job_type != expected_job_type or action.version != revision.action_version:
         raise ValueError('automation_action_version_unavailable')
     action_reason = _policy_action_reason(user, job.endpoint, action)
     if action_reason:
@@ -649,6 +660,17 @@ def revalidate_policy_dispatch(job, occurrence):
         expected_payload['target'] = endpoint.hostname.rstrip('.') + (
             '.' + endpoint.domain.rstrip('.') if endpoint.domain and
             not endpoint.hostname.lower().endswith('.' + endpoint.domain.lower()) else '')
+    if revision.action_id == 'windows_update_install':
+        expected_payload = {
+            'action_id': revision.action_id, 'action_version': revision.action_version,
+            'parameters': expected_payload,
+            'policy_context': {
+                'occurrence_id': str(occurrence.pk), 'revision': occurrence.revision,
+                'expires_at': occurrence.expires_at.isoformat(),
+                'conditions': revision.conditions,
+                'condition_handling': revision.condition_handling,
+            },
+        }
     if (job.payload != expected_payload or job.expires_at != occurrence.expires_at
             or timezone.now() < occurrence.scheduled_for or occurrence.expires_at <= timezone.now()):
         raise ValueError('execution_policy_job_contract_changed')
@@ -673,6 +695,109 @@ def revalidate_policy_dispatch(job, occurrence):
                 actor_name='Sistema', metadata={'job_id': str(job.pk),
                     'occurrence_id': str(occurrence.pk), 'reason': reason})
         raise AutomationDispatchDeferred('execution_policy_condition_changed')
+
+
+def record_local_condition_result(job, result):
+    """Reconcile policy WU result into condition wait, success, or a non-success terminal state."""
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    context = payload.get('policy_context')
+    output = result.get('output') if isinstance(result, dict) else None
+    evaluation = output.get('policy_condition') if isinstance(output, dict) else None
+    if not isinstance(context, dict) or not isinstance(evaluation, dict):
+        return False
+    if evaluation.get('state') not in {'met', 'not_met', 'indeterminate'}:
+        raise ValueError('invalid_local_policy_condition_result')
+    from .models import AutomationOccurrence
+    occurrence = AutomationOccurrence.objects.select_for_update().filter(
+        pk=context.get('occurrence_id'), job=job, revision=context.get('revision')).first()
+    if not occurrence or occurrence.status != 'enqueued':
+        raise ValueError('policy_occurrence_result_binding_invalid')
+    policy = IntelligentExecutionPolicy.objects.filter(automation_definition=occurrence.definition).first()
+    revision = IntelligentExecutionPolicyRevision.objects.filter(
+        policy=policy, revision=occurrence.revision).first() if policy else None
+    if not revision or revision.condition_handling != context.get('condition_handling'):
+        raise ValueError('policy_occurrence_revision_invalid')
+    now = timezone.now()
+    snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
+    history = snapshot.get('local_condition_history')
+    history = history if isinstance(history, list) else []
+    history.append({'job_id': str(job.pk), 'evaluated_at': evaluation.get('evaluated_at'),
+                    'state': evaluation['state'], 'reason': evaluation.get('reason', ''),
+                    'rules': evaluation.get('rules', [])})
+    snapshot['local_condition_history'] = history[-50:]
+    occurrence.snapshot = snapshot
+    if evaluation['state'] == 'met':
+        rows = output.get('updates') if isinstance(output.get('updates'), list) else []
+        statuses = [row.get('status') for row in rows if isinstance(row, dict)]
+        summary = {state: statuses.count(state) for state in sorted(set(statuses))}
+        snapshot['windows_update_result'] = {'job_id': str(job.pk), 'states': summary,
+            'reboot_pending': bool(output.get('reboot_pending')),
+            'coverage_state': 'already_current' if output.get('selection_state') == 'no_updates_available'
+                              else 'installation_result'}
+        occurrence.snapshot = snapshot
+        if 'result_unknown' in statuses:
+            occurrence.status, occurrence.reason = 'blocked', 'windows_update_result_unknown'
+        elif any(state in statuses for state in ('recoverable_failure', 'permanent_failure')):
+            occurrence.status, occurrence.reason = 'failed', 'windows_update_item_failed'
+        else:
+            occurrence.status, occurrence.reason = 'succeeded', (
+                'already_current' if output.get('selection_state') == 'no_updates_available' else '')
+        occurrence.save(update_fields=['status', 'reason', 'snapshot'])
+        _audit_policy(policy, 'occurrence', None, revision, occurrence_id=str(occurrence.pk),
+                      endpoint_id=str(occurrence.endpoint_id), status=occurrence.status,
+                      reason=occurrence.reason, job_id=str(job.pk), windows_update_states=summary)
+        return True
+    occurrence.job = None
+    reason = 'local_condition_' + evaluation['state']
+    if revision.condition_handling == IntelligentExecutionPolicyRevision.CONDITION_WAIT and now < occurrence.expires_at:
+        occurrence.status = 'waiting_condition'
+    else:
+        occurrence.status = 'expired' if now >= occurrence.expires_at else 'skipped'
+    occurrence.reason = reason
+    occurrence.save(update_fields=['job', 'status', 'reason', 'snapshot'])
+    _audit_policy(policy, 'evaluated', None, revision,
+                  occurrence_id=str(occurrence.pk), endpoint_id=str(occurrence.endpoint_id),
+                  decision=occurrence.status, reason=reason,
+                  condition_state=evaluation['state'], job_id=str(job.pk), local=True)
+    return True
+
+
+def record_windows_update_policy_job_failure(job):
+    """Close a policy occurrence when the agent cannot return a WUA result envelope."""
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    context = payload.get('policy_context')
+    if (payload.get('action_id') != 'windows_update_install' or not isinstance(context, dict)
+            or job.status not in {'failed', 'timed_out', 'interrupted', 'cancelled'}):
+        return False
+    from .models import AutomationOccurrence
+    occurrence = AutomationOccurrence.objects.select_for_update().filter(
+        pk=context.get('occurrence_id'), job=job, revision=context.get('revision')).first()
+    if not occurrence or occurrence.status != 'enqueued':
+        return False
+    policy = IntelligentExecutionPolicy.objects.filter(automation_definition=occurrence.definition).first()
+    revision = IntelligentExecutionPolicyRevision.objects.filter(
+        policy=policy, revision=occurrence.revision).first() if policy else None
+    if not revision or revision.action_id != 'windows_update_install':
+        raise ValueError('policy_occurrence_revision_invalid')
+    error_code = str(job.error_code or '').upper()
+    if not re.fullmatch(r'[A-Z0-9_]{1,64}', error_code):
+        error_code = ''
+    uncertain = job.status in {'timed_out', 'interrupted', 'cancelled'}
+    occurrence.status = 'blocked' if uncertain else 'failed'
+    occurrence.reason = ('windows_update_result_unknown' if uncertain
+                         else 'windows_update_agent_failed')
+    snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
+    snapshot['windows_update_result'] = {
+        'job_id': str(job.pk), 'status': 'result_unknown' if uncertain else 'agent_failed',
+        'error_code': error_code, 'recorded_at': timezone.now().isoformat(),
+        'reconciliation_required': uncertain,
+    }
+    occurrence.snapshot = snapshot
+    occurrence.save(update_fields=['status', 'reason', 'snapshot'])
+    _audit_policy(policy, 'occurrence', None, revision, occurrence_id=str(occurrence.pk),
+        endpoint_id=str(occurrence.endpoint_id), status=occurrence.status, reason=occurrence.reason,
+        job_id=str(job.pk), error_code=error_code, reconciliation_required=uncertain)
+    return True
 
 
 def reevaluate_waiting_policy_occurrences(now=None, limit=100):

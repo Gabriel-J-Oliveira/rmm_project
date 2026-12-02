@@ -24,6 +24,7 @@ from .script_library import ApprovedScriptCatalogView
 from .service_manager import ServiceManagerAvailabilityView, ServiceManagerJobView, ServiceManagerActionView
 from .software_operation_views import AgentSoftwareOperationArtifactView, AgentSoftwareOperationProfileView
 from .printer_inventory import PrinterInventoryView
+from .windows_update import WindowsUpdateView
 
 urlpatterns = [
     path('terminal/admin-grants/<uuid:endpoint_id>/', AdminTerminalGrantView.as_view(), name='terminal-admin-grant'),
@@ -41,6 +42,8 @@ urlpatterns = [
     path('service-manager/<uuid:endpoint_id>/actions/<uuid:job_id>/', ServiceManagerActionView.as_view(), name='service-manager-action-status'),
     path('printer-inventory/<uuid:endpoint_id>/', PrinterInventoryView.as_view(), name='printer-inventory'),
     path('printer-inventory/<uuid:endpoint_id>/jobs/<uuid:job_id>/', PrinterInventoryView.as_view(), name='printer-inventory-job'),
+    path('windows-update/<uuid:endpoint_id>/', WindowsUpdateView.as_view(), name='windows-update'),
+    path('windows-update/<uuid:endpoint_id>/jobs/<uuid:job_id>/', WindowsUpdateView.as_view(), name='windows-update-job'),
     path('operational-actions/<uuid:endpoint_id>/', OperationalActionView.as_view(), name='operational-action-create'),
     path('native-actions/', NativeActionCatalogView.as_view(), name='native-action-catalog'),
     path('native-actions/<uuid:endpoint_id>/', NativeActionCatalogView.as_view(), name='native-action-catalog-endpoint'),

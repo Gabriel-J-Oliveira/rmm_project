@@ -156,7 +156,7 @@ public sealed class JobExecutor
                 "collect_disks" => new { disks = await RunCollectionAsync("disks", _collector.GetDisks, jobToken), collected_at = DateTimeOffset.UtcNow },
                 "collect_software" => new { installed_software = await RunCollectionAsync("software", _collector.GetSoftware, jobToken), collected_at = DateTimeOffset.UtcNow },
                 "collect_security" => await RunCollectionAsync("security", _collector.GetSecurity, jobToken),
-                "windows_update_scan" => await RunCollectionAsync("patches", _collector.GetPatchStatus, jobToken),
+                "windows_update_scan" => await RunCollectionAsync("patches", () => _collector.GetPatchStatus(config.MachineId), jobToken),
                 "collect_logs" => CollectLogs(config, job),
                 "ping" => await RunPingAsync(config, job, jobToken),
                 "collect_services" => await RunCollectionAsync("services", () =>

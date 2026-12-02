@@ -13,7 +13,7 @@ from .native_actions import (
 
 
 class NativeActionSchemaTests(TestCase):
-    def test_catalog_definitions_are_versioned_closed_and_not_policy_executable(self):
+    def test_catalog_definitions_are_versioned_closed_and_only_expose_real_executors(self):
         self.assertTrue(CURRENT_ACTIONS)
         self.assertEqual(len(CURRENT_ACTIONS), len(set(CURRENT_ACTIONS)))
         for action in CURRENT_ACTIONS.values():
@@ -23,7 +23,11 @@ class NativeActionSchemaTests(TestCase):
             self.assertFalse(action.parameter_schema['additionalProperties'])
             self.assertTrue(action.timeout_seconds > 0)
         self.assertIsNone(get_action('create_local_user'))
-        self.assertNotIn('windows_update_install', CURRENT_ACTIONS)
+        self.assertIn('windows_update_install', CURRENT_ACTIONS)
+        windows_update = get_action('windows_update_install')
+        self.assertEqual(windows_update.version, 1)
+        self.assertEqual(windows_update.timeout_seconds, 14400)
+        self.assertIn('windows_update_install:1', windows_update.required_capabilities)
         self.assertNotIn('disk_cleanup', CURRENT_ACTIONS)
         self.assertNotIn('reboot', CURRENT_ACTIONS)
         self.assertTrue(all('automation' in action.execution_modes for action in AUTOMATION_ACTIONS))
@@ -68,6 +72,22 @@ class NativeActionSchemaTests(TestCase):
         self.assertNotIn('detail', validate_schema(schema, hidden))
         with self.assertRaises(ValueError):
             validate_schema(schema, {**hidden, 'detail': 'must not be accepted'})
+
+    def test_windows_update_policy_parameters_are_category_scoped(self):
+        from .windows_update import validate_install_parameters
+        self.assertEqual(validate_install_parameters({
+            'selection_mode': 'categories', 'categories': ['security', 'quality'],
+            'reboot_behavior': 'report_only',
+        }), {'selection_mode': 'categories', 'categories': ['quality', 'security'],
+             'reboot_behavior': 'report_only'})
+        for invalid in (
+            {'selection_mode': 'categories', 'categories': ['drivers'], 'reboot_behavior': 'report_only'},
+            {'selection_mode': 'categories', 'categories': [], 'reboot_behavior': 'report_only'},
+            {'selection_mode': 'categories', 'categories': ['security', 'security'], 'reboot_behavior': 'report_only'},
+            {'selection_mode': 'categories', 'categories': ['security'], 'reboot_behavior': 'restart'},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_install_parameters(invalid)
 
 
 class NativeActionCatalogApiTests(TestCase):

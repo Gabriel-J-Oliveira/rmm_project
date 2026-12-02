@@ -487,6 +487,14 @@ except ValueError as exc:
 # Optional fail-closed pilot restriction; existing installations retain their policy.
 NIGHTOWL_OPERATIONAL_ACTION_SCOPED_ONLY = env.bool('NIGHTOWL_OPERATIONAL_ACTION_SCOPED_ONLY', default=False)
 NIGHTOWL_OPERATIONAL_ACTION_SCOPES = env.json('NIGHTOWL_OPERATIONAL_ACTION_SCOPES', default={})
+# Windows Update installation is opt-in and independently endpoint-scoped.
+NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED = env.bool('NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', default=False)
+try:
+    NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS = parse_endpoint_uuid_allowlist(
+        env.list('NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS', default=[]))
+except ValueError as exc:
+    raise ImproperlyConfigured(
+        'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS must contain only valid UUIDs.') from exc
 
 # D.1 relay is process-local; deployment must explicitly assert one ASGI process.
 NIGHTOWL_TERMINAL_ENABLED = env.bool('NIGHTOWL_TERMINAL_ENABLED', default=False)

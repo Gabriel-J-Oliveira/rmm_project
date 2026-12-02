@@ -13,7 +13,7 @@ from .automation import scheduler_round
 from .execution_policies import (
     control_execution_policy, evaluate_conditions, preview_execution_policy,
     reevaluate_waiting_policy_occurrences, revalidate_policy_dispatch,
-    run_execution_policy, save_execution_policy, validate_conditions,
+    record_local_condition_result, run_execution_policy, save_execution_policy, validate_conditions,
 )
 from .models import (
     AgentJob, AgentMachine, AuditEvent, AutomationOccurrence, InventorySnapshot,
@@ -53,6 +53,88 @@ class PolicyFixture:
 class ExecutionPolicyTests(PolicyFixture, TestCase):
     def setUp(self):
         self.prepare_policy_fixture()
+
+    def test_windows_update_policy_materializes_operational_job_and_reconciles_local_condition(self):
+        from .models import IntelligentExecutionPolicyRevision
+        InventorySnapshot.objects.create(machine=self.endpoint, collected_at=self.now, received_at=self.now,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
+                'agent_version': self.endpoint.agent_version,
+                'agent': {'capabilities': ['jobs_protocol_v2', 'windows_update_install:1']}})
+        with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
+                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED=True,
+                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            policy, definition, _ = save_execution_policy(self.user, self.policy_payload(
+                action_id='windows_update_install', action_version=1,
+                parameters={'selection_mode': 'categories', 'categories': ['security'],
+                            'reboot_behavior': 'report_only'}), now=self.now)
+            result = run_execution_policy(self.user, policy.pk, definition.revision, str(uuid.uuid4()), self.now)[0]
+            occurrence = AutomationOccurrence.objects.get(pk=result['id'])
+            job = AgentJob.objects.get(pk=result['job_id'])
+            self.assertEqual(job.job_type, 'operational_action')
+            self.assertEqual(job.payload['policy_context']['occurrence_id'], str(occurrence.pk))
+            self.assertEqual(job.payload['policy_context']['revision'], occurrence.revision)
+            self.assertEqual(job.payload['parameters']['categories'], ['security'])
+            condition_result = {'state': 'indeterminate', 'reason': 'local_condition_indeterminate',
+                'evaluated_at': timezone.now().isoformat(), 'operator': 'all',
+                'rules': [{'signal': 'inventory.disk_min_free_percent', 'state': 'indeterminate'}]}
+            job.result = {'machine_id': self.endpoint.machine_id, 'output': {
+                'policy_condition': condition_result, 'updates': [], 'reboot_pending': False}}
+            self.assertTrue(record_local_condition_result(job, job.result))
+            occurrence.refresh_from_db()
+            self.assertEqual((occurrence.status, occurrence.reason), ('waiting_condition', 'local_condition_indeterminate'))
+            self.assertIsNone(occurrence.job_id)
+            self.assertEqual(occurrence.snapshot['local_condition_history'][-1]['job_id'], str(job.pk))
+
+            occurrence.status = 'enqueued'
+            occurrence.job = job
+            occurrence.save(update_fields=['status', 'job'])
+            job.result['output']['policy_condition'] = {'state': 'met', 'reason': '',
+                'evaluated_at': timezone.now().isoformat(), 'operator': 'all', 'rules': []}
+            job.result['output']['updates'] = [{'update_id': str(uuid.uuid4()), 'revision': 1,
+                'category': 'security', 'status': 'already_current', 'hresult': ''}]
+            self.assertTrue(record_local_condition_result(job, job.result))
+            occurrence.refresh_from_db()
+            self.assertEqual((occurrence.status, occurrence.reason), ('succeeded', ''))
+            self.assertEqual(occurrence.snapshot['windows_update_result']['states'], {'already_current': 1})
+
+            occurrence.status = 'enqueued'
+            occurrence.job = job
+            occurrence.save(update_fields=['status', 'job'])
+            job.result['output']['selection_state'] = 'no_updates_available'
+            job.result['output']['updates'] = []
+            self.assertTrue(record_local_condition_result(job, job.result))
+            occurrence.refresh_from_db()
+            self.assertEqual((occurrence.status, occurrence.reason), ('succeeded', 'already_current'))
+            self.assertEqual(occurrence.snapshot['windows_update_result']['coverage_state'], 'already_current')
+
+    def test_windows_update_policy_failure_is_terminal_and_timeout_requires_reconciliation(self):
+        InventorySnapshot.objects.create(machine=self.endpoint, collected_at=self.now, received_at=self.now,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
+                'agent_version': self.endpoint.agent_version,
+                'agent': {'capabilities': ['jobs_protocol_v2', 'windows_update_install:1']}})
+        with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
+                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED=True,
+                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            policy, definition, _ = save_execution_policy(self.user, self.policy_payload(
+                action_id='windows_update_install', action_version=1,
+                parameters={'selection_mode': 'categories', 'categories': ['security'],
+                            'reboot_behavior': 'report_only'}), now=self.now)
+            result = run_execution_policy(self.user, policy.pk, definition.revision, str(uuid.uuid4()), self.now)[0]
+            occurrence = AutomationOccurrence.objects.get(pk=result['id'])
+            job = AgentJob.objects.get(pk=result['job_id'])
+            job.status = AgentJob.STATUS_TIMED_OUT
+            job.error_code = 'JOB_TIMEOUT'
+            job.save(update_fields=['status', 'error_code'])
+            from .execution_policies import record_windows_update_policy_job_failure
+            self.assertTrue(record_windows_update_policy_job_failure(job))
+            occurrence.refresh_from_db()
+            self.assertEqual((occurrence.status, occurrence.reason),
+                ('blocked', 'windows_update_result_unknown'))
+            evidence = occurrence.snapshot['windows_update_result']
+            self.assertEqual(evidence['status'], 'result_unknown')
+            self.assertTrue(evidence['reconciliation_required'])
+            self.assertEqual(evidence['error_code'], 'JOB_TIMEOUT')
+            self.assertFalse(record_windows_update_policy_job_failure(job))
 
     def test_typed_conditions_reject_unknown_signals_bad_types_and_out_of_range_values(self):
         self.assertEqual(validate_conditions(None), {'operator': 'all', 'rules': []})
