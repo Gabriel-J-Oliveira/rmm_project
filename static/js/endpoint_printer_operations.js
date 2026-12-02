@@ -19,7 +19,7 @@
     printer_user_scope_unsupported:'Este perfil é de escopo de usuário; o serviço não simula a sessão interativa.',
     printer_driver_package_execution_not_supported:'A instalação de pacote de driver exige um incremento próprio.',
     printer_tcp_driver_must_be_preinstalled:'O perfil TCP/IP precisa de driver preinstalado.',
-    printer_operation_reconciliation_required:'Existe uma operação anterior sem resultado reconciliado. Verifique-a antes de tentar novamente.',
+    printer_operation_reconciliation_required:'Existe uma operação anterior sem resultado reconciliado. Use Verificar; novas mutações ficam bloqueadas até a reconciliação.',
     printer_not_owned_by_nightowl:'A remoção, atualização ou reparo só pode alterar uma fila cujo vínculo de propriedade local esteja comprovado.',
     printer_external_management_conflict:'A fila já existe e não foi criada pelo NightOwl; nenhuma alteração foi aplicada.',
     printer_gpo_managed_conflict:'A fila aparece como administrada por política. O NightOwl não substitui nem contorna essa configuração.',
@@ -54,8 +54,10 @@
       const option = document.createElement('option'); option.value = '';
       option.textContent = 'Nenhum perfil aprovado compatível'; profileSelect.append(option);
     }
-    submit.disabled = !data.available || data.reconciliation_required || !eligible.length;
-    if (data.reconciliation_required) say('Uma tentativa anterior aguarda reconciliação. Não repita a operação até validar seu resultado.');
+    const verifyOnly = data.reconciliation_required;
+    operationSelect.querySelector('option[value="verify"]')?.toggleAttribute('disabled', !data.reconciliation_verify_allowed);
+    submit.disabled = !data.available || !eligible.length || (verifyOnly && operationSelect.value !== 'verify');
+    if (data.reconciliation_required) say('Uma tentativa anterior aguarda reconciliação. Use Verificar para consultar o estado; alterações permanecem bloqueadas.');
     else if (!data.available) say(errors[data.reason_code] || 'Operações indisponíveis (' + (data.reason_code || 'indisponível') + ').');
     else if (!eligible.length) say('Nenhum perfil aprovado com escopo de máquina e estratégia de driver compatível.');
     else say('Agente autorizado. Cada solicitação será confirmada para este endpoint e perfil.');
@@ -76,6 +78,14 @@
     try { renderProfiles(await json(apiUrl)); }
     catch (error) { submit.disabled = true; say(error.message); }
   }
+  operationSelect.addEventListener('change', () => {
+    const reconciliationRequired = status.textContent.includes('aguarda reconciliação');
+    submit.disabled = !profileSelect.selectedOptions.length || (reconciliationRequired && operationSelect.value !== 'verify');
+  });
+  profileSelect.addEventListener('change', () => {
+    if (profileSelect.selectedOptions.length && status.textContent.includes('aguarda reconciliação'))
+      submit.disabled = operationSelect.value !== 'verify';
+  });
   async function watch(jobId) {
     const deadline = Date.now() + 130000;
     submit.disabled = true;
@@ -84,12 +94,18 @@
       const job = await json(apiUrl + 'jobs/' + encodeURIComponent(jobId) + '/');
       if (job.status === 'completed') {
         const output = job.result?.output || job.result?.result?.output;
-        const completionMessage = output?.state === 'pending_logon'
-          ? 'A solicitação foi registrada pelo Windows e depende do próximo logon para se tornar efetiva.'
+        const completionMessage = output?.state === 'pending_install'
+          ? 'A conexão por máquina foi registrada. A efetividade na sessão interativa depende do próximo logon.'
+          : output?.state === 'pending_remove'
+            ? 'A remoção da conexão por máquina foi solicitada. A sessão interativa poderá mantê-la até o próximo logon.'
           : output?.state === 'removed'
             ? 'A remoção foi confirmada pelo agente.'
             : output?.state === 'not_present'
-              ? 'A fila não está presente no contexto de máquina consultado.'
+              ? 'A fila não está presente no contexto de máquina consultado; isso não descreve sessões de usuário.'
+              : output?.state === 'divergent'
+                ? 'A configuração observada diverge do perfil aprovado. Nenhuma nova mutação será tentada automaticamente.'
+                : output?.state === 'partial' || output?.state === 'inconclusive'
+                  ? 'O resultado não pode ser confirmado (' + (output?.error_code || output.state) + '). Reconciliação necessária.'
               : 'O agente confirmou o estado da fila: ' + (output?.state || 'resultado recebido') + '.';
         await load();
         say(completionMessage);
@@ -120,5 +136,6 @@
       say('Job criado. Aguardando confirmação real do endpoint…'); await watch(body.job_id);
     } catch (error) { say(error.message); await load(); }
   });
+  operationSelect.dispatchEvent(new Event('change'));
   load();
 })();

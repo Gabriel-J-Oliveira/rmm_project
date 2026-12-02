@@ -25,8 +25,21 @@ internal static class OperationalActionTests
                 StatePath = Path.Combine(root, "state.json"), PendingResultsPath = Path.Combine(root, "results"), LogPath = Path.Combine(root, "log.jsonl") };
             JobExecutionPolicy policy = new(new JobStore(config.JobsPath));
             Check(!policy.Prepare(config, Job()).ShouldExecute, "Disabled job type accepted");
-            Check(!OperationalActions.Capabilities(new AgentConfig()).Contains("operational_action:printer_profile_operation:1"),
+            Check(!OperationalActions.Capabilities(new AgentConfig()).Contains("operational_action:printer_profile_operation:2"),
                 "Printer operation capability was available on a default local configuration");
+            Check(OperationalActions.Catalog["printer_profile_operation"].Version == 2,
+                "Typed printer evidence contract was not versioned independently");
+            string printerScript = PrinterProfileOperationAgent.ScriptForTests;
+            Check(printerScript.Contains("Win32_TCPIPPrinterPort", StringComparison.Ordinal)
+                && printerScript.Contains("expected_observation_json", StringComparison.Ordinal),
+                "Printer executor does not revalidate provider protocol and pre-mutation observation");
+            Check(!printerScript.Contains("Remove-PrinterPort", StringComparison.Ordinal)
+                && !printerScript.Contains("Remove-PrinterDriver", StringComparison.Ordinal),
+                "Printer executor must preserve shared or pre-existing ports and drivers");
+            Check(printerScript.Contains("pending_install", StringComparison.Ordinal)
+                && printerScript.Contains("pending_remove", StringComparison.Ordinal)
+                && printerScript.Contains("session_effectiveness", StringComparison.Ordinal),
+                "UNC printer state does not distinguish machine registration from user-session effectiveness");
             config.AllowedJobTypes.Add("operational_action");
             Check(!policy.Prepare(config, Job()).ShouldExecute, "Disabled catalog accepted");
             config.OperationalActionsEnabled = true;
@@ -320,11 +333,13 @@ internal static class OperationalActionTests
             Calls++;
             started.Set();
             release.Wait();
-            return new { schema_version = 1, action_id = "printer_profile_operation", action_version = 1,
+            var observation = new { observation = "absent", context = "service", session_effectiveness = "unavailable",
+                queue = (object?)null, port = (object?)null };
+            return new { schema_version = 2, action_id = "printer_profile_operation", action_version = 2,
                 success = true, machine_id = config.MachineId, profile_id = Guid.NewGuid().ToString(), revision = 1,
-                configuration_sha256 = new string('a', 64), operation = request.Operation, state = "verified",
-                queue_name = @"\\print01.example.test\Finance", connection_state = "present", changed = true,
-                requires_logon = false, error_code = "" };
+                configuration_sha256 = new string('a', 64), operation = request.Operation, state = "pending_install",
+                queue_name = @"\\print01.example.test\Finance", changed = true,
+                requires_logon = true, error_code = "", evidence = new { before = observation, after = observation } };
         }
     }
 

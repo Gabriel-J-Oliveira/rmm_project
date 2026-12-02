@@ -171,7 +171,7 @@ _actions = [
             'operations', ('manual',), capabilities=('operational_action:gpupdate:1',),
             permissions=('agents.refresh_computer_policy',), risk='medium', confirmation=True, timeout=15,
             icon='refresh-cw', display_in_quick_actions=True),
-    _action('printer_profile_operation', 1, 'Gerenciar fila de impressão',
+    _action('printer_profile_operation', 2, 'Gerenciar fila de impressão',
             'Aplica ou verifica um perfil de impressão aprovado no endpoint selecionado.',
             'printers', ('manual',), {
                 'operation': _field('enum', 'Operação', choices=['install', 'update', 'repair', 'remove', 'verify']),
@@ -184,7 +184,7 @@ _actions = [
                 'operator_snapshot': _field('string', 'Operador solicitante', minLength=1, maxLength=150),
             }, required=('operation', 'request_id', 'confirmed_endpoint_id', 'profile_snapshot_json',
                          'endpoint_machine_id', 'operator_snapshot'),
-            capabilities=('operational_action:printer_profile_operation:1',),
+            capabilities=('operational_action:printer_profile_operation:2',),
             permissions=('agents.change_printerprofile',), risk='high', confirmation=True,
             timeout=120, idempotency='request_id_and_approved_profile_revision',
             validator='printer_profile_operation', icon='printer'),

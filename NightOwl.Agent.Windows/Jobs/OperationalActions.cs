@@ -50,7 +50,7 @@ public sealed class OperationalActions
             ["query_service"] = new("query_service", 1, false, Array.AsReadOnly(new[] { "service_name" })),
             ["windows_update_install"] = new("windows_update_install", 1, true,
                 Array.AsReadOnly(new[] { "preview_job_id", "selected_updates", "confirm_install", "reboot_behavior" })),
-            ["printer_profile_operation"] = new("printer_profile_operation", 1, true,
+            ["printer_profile_operation"] = new("printer_profile_operation", 2, true,
                 Array.AsReadOnly(new[] { "operation", "request_id", "confirmed_endpoint_id", "profile_snapshot_json", "endpoint_machine_id", "operator_snapshot" })),
             ["disk_cleanup"] = new("disk_cleanup", 1, true,
                 Array.AsReadOnly(new[] { "mode", "categories", "min_age_days", "max_bytes", "volume",

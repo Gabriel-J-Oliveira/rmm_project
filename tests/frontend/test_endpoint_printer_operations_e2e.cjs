@@ -21,6 +21,7 @@ let requestsForDiagnostics = null;
         friendly_name:'Fila de teste (dados sintéticos)', configuration_sha256:'a'.repeat(64),
         configuration:{schema_version:2, connection:{type:'shared_unc', scope:'machine', path:'\\\\print.invalid\\FollowMe'},
             driver:{strategy:'server_managed'}}};
+    let reconciliationRequired = false;
     const browser = await chromium.launch({headless:true, executablePath:chromePath});
     try {
         const context = await browser.newContext({viewport:{width:1440,height:1000}});
@@ -38,7 +39,8 @@ let requestsForDiagnostics = null;
             if (request.method() === 'GET' && url.pathname === apiPath) {
                 requests.get++;
                 return route.fulfill({status:200, contentType:'application/json', body:JSON.stringify({
-                    available:true, reason_code:'', machine_id:machineId, reconciliation_required:false,
+                    available:true, reason_code:'', machine_id:machineId, reconciliation_required:reconciliationRequired,
+                    reconciliation_verify_allowed:true,
                     profiles:[profile], history:[]
                 })});
             }
@@ -54,7 +56,7 @@ let requestsForDiagnostics = null;
                 requests.jobPoll++;
                 return route.fulfill({status:200, contentType:'application/json', body:JSON.stringify({
                     job_id:'2e4c746a-3e34-4a56-8b92-9bd02a3f38d1', status:'completed', result:{result:{output:{
-                        state:'pending_logon', operation:requests.body.operation, queue_name:'\\\\print.invalid\\FollowMe'
+                        state:'pending_install', operation:requests.body.operation, queue_name:'\\\\print.invalid\\FollowMe'
                     }}}
                 })});
             }
@@ -87,7 +89,7 @@ let requestsForDiagnostics = null;
         await page.waitForFunction(() => document.querySelector('[data-printer-operate]')?.disabled === false);
         phase = 'explicit_endpoint_confirmation';
         await action.click();
-        await page.getByText(/A solicitação foi registrada pelo Windows e depende do próximo logon/).waitFor({timeout:10000});
+        await page.getByText(/A conexão por máquina foi registrada/).waitFor({timeout:10000});
         assert.equal(requests.post, 1, 'One explicit confirmation should create one endpoint operation.');
         assert.equal(requests.body.confirmed_endpoint_id, endpointId);
         assert.equal(requests.body.profile_id, profile.profile_id);
@@ -98,6 +100,22 @@ let requestsForDiagnostics = null;
         assert.equal(requests.unrelatedWrites, 0, 'The browser must not perform other remote writes.');
         assert(requests.jobPoll >= 1, 'The UI must read the persisted AgentJob result.');
         assert((await root.innerText()).includes('revisão 2'));
+
+        reconciliationRequired = true;
+        await page.reload();
+        await page.locator('[data-endpoint-tab="inventory"]').click();
+        await root.waitFor({state:'visible'});
+        const operation = root.locator('[data-printer-operation]');
+        await operation.selectOption('verify');
+        await page.waitForFunction(() => document.querySelector('[data-printer-operate]')?.disabled === false);
+        await operation.selectOption('install');
+        assert.equal(await action.isDisabled(), true,
+            'A conflict receipt must allow read-only verification but block another mutation.');
+        assert.equal(requests.post, 1, 'Changing the operation selector must never create a job.');
+        reconciliationRequired = false;
+        await page.reload();
+        await page.locator('[data-endpoint-tab="inventory"]').click();
+        await root.waitFor({state:'visible'});
 
         const artifacts = process.env.NIGHTOWL_E2E_ARTIFACT_DIR || os.tmpdir();
         const artifactDir = path.join(artifacts, 'nightowl-printer-operations');

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -32,6 +33,20 @@ def _unc_profile(actor):
     return profile, revision
 
 
+def _tcp_profile(actor, protocol='raw'):
+    parameters = ({'port': 9100} if protocol == 'raw'
+                  else {'port': 515, 'remote_queue_name': 'queue-main', 'byte_counting': True})
+    profile, revision = create_printer_profile_revision(actor, friendly_name='Synthetic TCP printer',
+        description='Synthetic approved printer', reason='Test fixture only', configuration={
+            'schema_version': 2,
+            'connection': {'type': 'tcp_ip', 'scope': 'machine', 'address': '192.0.2.55',
+                'queue_name': 'Synthetic Queue', 'protocol': protocol, 'protocol_parameters': parameters},
+            'driver': {'strategy': 'preinstalled', 'name': 'Synthetic Driver', 'architecture': 'x64'},
+        })
+    approve_printer_profile_revision(actor, profile.pk, revision.revision, 'Test approval only')
+    return profile, revision
+
+
 @override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
                    NIGHTOWL_PRINTER_OPERATIONS_ENABLED=True)
 class PrinterOperationContractTests(TestCase):
@@ -46,7 +61,7 @@ class PrinterOperationContractTests(TestCase):
         self.snapshot = InventorySnapshot.objects.create(machine=self.machine, hostname=self.machine.hostname,
             collected_at=timezone.now(), raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.machine.machine_id,
                 'agent_version': self.machine.agent_version,
-                'agent': {'capabilities': ['jobs_protocol_v2', 'operational_action:printer_profile_operation:1']}})
+                'agent': {'capabilities': ['jobs_protocol_v2', 'operational_action:printer_profile_operation:2']}})
         self.url = reverse('printer-operation-create', args=[self.machine.pk])
 
     def request_body(self, operation='install', request_id=None):
@@ -54,16 +69,42 @@ class PrinterOperationContractTests(TestCase):
                 'operation': operation, 'request_id': request_id or self.request_id,
                 'confirmed_endpoint_id': str(self.machine.pk)}
 
-    def output(self, job, *, state='pending_logon'):
+    def output(self, job, *, state='pending_install', observation='absent', before_observation='absent', protocol=None):
         params = job.payload['parameters']
         snapshot = json.loads(params['profile_snapshot_json'])
-        return {'schema_version': 1, 'action_id': 'printer_profile_operation', 'action_version': 1,
-            'success': True, 'machine_id': self.machine.machine_id,
+        connection = snapshot['configuration']['connection']
+        queue_name = connection.get('path') or connection['queue_name']
+        is_unc = connection['type'] == 'shared_unc'
+        session_effectiveness = 'unavailable' if is_unc else 'not_applicable'
+        def evidence_observation(name):
+            queue = None
+            port = None
+            if name == 'present':
+                queue = {'name': queue_name, 'driver_name': snapshot['configuration']['driver']['name'],
+                    'driver_architecture': {'x64': 'Windows x64', 'x86': 'Windows NT x86',
+                        'arm64': 'Windows ARM64'}.get(snapshot['configuration']['driver']['architecture']),
+                    'port_name': 'NW-' + hashlib.sha256(params['profile_snapshot_json'].encode()).hexdigest().upper()[:24],
+                    'computer_name': '', 'shared': False, 'share_name': ''}
+                if not is_unc:
+                    port = {'name': queue['port_name'], 'port_monitor': 'Standard TCP/IP Port',
+                        'protocol': protocol or connection['protocol'], 'address': connection['address'],
+                        'port_number': connection['protocol_parameters']['port'],
+                        'lpr_queue_name': connection['protocol_parameters']['remote_queue_name'] if connection['protocol'] == 'lpr' else None,
+                        'lpr_byte_counting': connection['protocol_parameters']['byte_counting'] if connection['protocol'] == 'lpr' else None}
+            return {'observation': name, 'context': 'service', 'session_effectiveness': session_effectiveness,
+                'queue': queue, 'port': port}
+        before = evidence_observation(before_observation)
+        after_name = observation
+        success = state in {'verified', 'removed', 'not_present', 'pending_install', 'pending_remove'}
+        error_code = '' if success else ('printer_external_management_conflict' if state == 'divergent'
+            else 'printer_operation_partial' if state == 'partial' else 'printer_state_inconclusive')
+        return {'schema_version': 2, 'action_id': 'printer_profile_operation', 'action_version': 2,
+            'success': success, 'machine_id': self.machine.machine_id,
             'profile_id': snapshot['profile_id'], 'revision': snapshot['revision'],
             'configuration_sha256': snapshot['configuration_sha256'],
-            'operation': params['operation'], 'state': state, 'queue_name': r'\\print01.example.test\Finance',
-            'connection_state': ('present' if state == 'verified' else 'unknown' if state == 'pending_logon' else 'absent'),
-            'changed': params['operation'] != 'verify', 'requires_logon': state == 'pending_logon', 'error_code': ''}
+            'operation': params['operation'], 'state': state, 'queue_name': queue_name,
+            'changed': params['operation'] != 'verify', 'requires_logon': state in {'pending_install', 'pending_remove'},
+            'error_code': error_code, 'evidence': {'before': before, 'after': evidence_observation(after_name)}}
 
     def test_feature_default_and_allowlist_fail_closed(self):
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ENABLED=False):
@@ -149,20 +190,87 @@ class PrinterOperationContractTests(TestCase):
     def test_completion_state_is_bound_to_the_requested_operation_and_profile(self):
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=(str(self.machine.pk),)):
             for operation, valid_state, invalid_state in (
-                    ('install', 'verified', 'removed'), ('update', 'pending_logon', 'not_present'),
-                    ('repair', 'verified', 'removed'), ('remove', 'removed', 'verified'),
-                    ('verify', 'not_present', 'removed')):
+                    ('install', 'pending_install', 'pending_remove'), ('update', 'pending_install', 'verified'),
+                    ('repair', 'pending_install', 'removed'), ('remove', 'pending_remove', 'pending_install'),
+                    ('verify', 'pending_install', 'pending_remove')):
                 request_id = str(uuid.uuid4())
                 job = create_printer_operation_job(self.operator, self.machine.pk, self.profile.pk, 1,
                     operation, request_id, str(self.machine.pk))
                 result = {'machine_id': self.machine.machine_id, 'output': self.output(job, state=valid_state)}
                 self.assertTrue(validate_printer_completion(job, result))
                 invalid = self.output(job, state=invalid_state)
-                invalid['connection_state'] = 'absent' if invalid_state in {'removed', 'not_present'} else 'present'
-                invalid['requires_logon'] = invalid_state == 'pending_logon'
                 with self.assertRaises(ValueError):
                     validate_printer_completion(job, {'machine_id': self.machine.machine_id, 'output': invalid})
                 AgentJob.objects.filter(pk=job.pk).update(status=AgentJob.STATUS_FAILED)
+
+    def test_unc_service_observation_never_proves_interactive_effectiveness(self):
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=(str(self.machine.pk),)):
+            for operation, state in (('install', 'verified'), ('remove', 'removed')):
+                job = create_printer_operation_job(self.operator, self.machine.pk, self.profile.pk, 1,
+                    operation, str(uuid.uuid4()), str(self.machine.pk))
+                observed = self.output(job, state=state, observation='present' if state == 'verified' else 'absent')
+                with self.assertRaises(ValueError):
+                    validate_printer_completion(job, {'machine_id': self.machine.machine_id, 'output': observed})
+                AgentJob.objects.filter(pk=job.pk).update(status=AgentJob.STATUS_FAILED)
+
+    def test_typed_evidence_preserves_absence_divergence_partial_and_unavailable_context(self):
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=(str(self.machine.pk),)):
+            for state, observation, context in (
+                    ('inconclusive', 'unavailable', 'unavailable'),
+                    ('partial', 'partial', 'service'),
+                    ('divergent', 'divergent', 'service')):
+                job = create_printer_operation_job(self.operator, self.machine.pk, self.profile.pk, 1,
+                    'install', str(uuid.uuid4()), str(self.machine.pk))
+                result = self.output(job, state=state, observation=observation, before_observation=observation)
+                result['evidence']['after']['context'] = context
+                result['evidence']['before']['context'] = context
+                self.assertTrue(validate_printer_completion(job, {'machine_id': self.machine.machine_id, 'output': result}))
+                AgentJob.objects.filter(pk=job.pk).update(status=AgentJob.STATUS_FAILED)
+
+    def test_tcp_ip_contract_requires_effective_raw_or_lpr_provider_evidence(self):
+        original_allowlist = settings.NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS
+        self.addCleanup(setattr, settings, 'NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS', original_allowlist)
+        settings.NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS = (str(self.machine.pk),)
+        for protocol in ('raw', 'lpr'):
+            profile, revision = _tcp_profile(self.operator, protocol)
+            job = create_printer_operation_job(self.operator, self.machine.pk, profile.pk, revision.revision,
+                'install', str(uuid.uuid4()), str(self.machine.pk))
+            valid = self.output(job, state='verified', observation='present')
+            self.assertTrue(validate_printer_completion(job, {'machine_id': self.machine.machine_id, 'output': valid}))
+            invalid = self.output(job, state='verified', observation='present',
+                protocol='lpr' if protocol == 'raw' else 'raw')
+            with self.assertRaises(ValueError):
+                validate_printer_completion(job, {'machine_id': self.machine.machine_id, 'output': invalid})
+            invalid = self.output(job, state='verified', observation='present')
+            invalid['evidence']['after']['queue']['driver_name'] = 'Substituted Driver'
+            with self.assertRaises(ValueError):
+                validate_printer_completion(job, {'machine_id': self.machine.machine_id, 'output': invalid})
+            invalid = self.output(job, state='verified', observation='present')
+            invalid['evidence']['after']['queue']['driver_architecture'] = 'Windows NT x86'
+            with self.assertRaises(ValueError):
+                validate_printer_completion(job, {'machine_id': self.machine.machine_id, 'output': invalid})
+            invalid = self.output(job, state='verified', observation='present')
+            invalid['evidence']['after']['port']['port_monitor'] = 'Third-party Port Monitor'
+            with self.assertRaises(ValueError):
+                validate_printer_completion(job, {'machine_id': self.machine.machine_id, 'output': invalid})
+            AgentJob.objects.filter(pk=job.pk).update(status=AgentJob.STATUS_FAILED)
+
+    def test_conflicting_completed_receipt_blocks_mutations_but_not_read_only_verify(self):
+        from .models import AgentJobResultReceipt
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=(str(self.machine.pk),)):
+            first = create_printer_operation_job(self.operator, self.machine.pk, self.profile.pk, 1,
+                'install', str(uuid.uuid4()), str(self.machine.pk))
+            AgentJob.objects.filter(pk=first.pk).update(status=AgentJob.STATUS_COMPLETED)
+            AgentJobResultReceipt.objects.create(result_id='synthetic-printer-conflict', job=first,
+                endpoint=self.machine, payload_sha256='a' * 64, first_payload={},
+                conflict_count=1, last_conflict_at=timezone.now())
+            self.assertEqual(unreconciled_printer_operation(self.machine).pk, first.pk)
+            with self.assertRaisesRegex(ValueError, 'printer_operation_reconciliation_required'):
+                create_printer_operation_job(self.operator, self.machine.pk, self.profile.pk, 1,
+                    'remove', str(uuid.uuid4()), str(self.machine.pk))
+            verify = create_printer_operation_job(self.operator, self.machine.pk, self.profile.pk, 1,
+                'verify', str(uuid.uuid4()), str(self.machine.pk))
+            self.assertEqual(verify.payload['parameters']['operation'], 'verify')
 
     def test_expired_capability_and_duplicate_machine_identity_fail_closed(self):
         from .printer_operations import _endpoint_allowed
@@ -227,7 +335,7 @@ class PrinterOperationPostgreSQLConcurrencyTests(TransactionTestCase):
             collected_at=timezone.now(), raw_payload={'snapshot_source': 'heartbeat',
                 'machine_id': machine.machine_id, 'agent_version': machine.agent_version,
                 'agent': {'capabilities': ['jobs_protocol_v2',
-                    'operational_action:printer_profile_operation:1']}})
+                    'operational_action:printer_profile_operation:2']}})
         request_id = str(uuid.uuid4())
         override = override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=(str(machine.pk),))
         with override:

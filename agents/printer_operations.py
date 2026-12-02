@@ -1,6 +1,7 @@
 """Fail-closed dispatch and reconciliation for approved printer profiles."""
-import uuid
+import hashlib
 import json
+import uuid
 from datetime import timedelta
 
 from django.conf import settings
@@ -20,7 +21,7 @@ from .printer_profiles import PrinterProfileError, approved_printer_profile_snap
 from .services import create_audit_event
 
 ACTION_ID = 'printer_profile_operation'
-ACTION_VERSION = 1
+ACTION_VERSION = 2
 OPERATIONS = {'install', 'update', 'repair', 'remove', 'verify'}
 ACTIVE = {AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING}
 UNCERTAIN = {AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED, AgentJob.STATUS_EXPIRED,
@@ -205,9 +206,13 @@ def create_printer_operation_job(operator, endpoint_id, profile_id, revision, op
         raise ValueError(reason)
     if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
         raise ValueError('operational_actions_disabled')
-    assert_no_unreconciled_printer_operation(endpoint)
-    if endpoint.jobs.filter(status__in=ACTIVE).exists():
-        raise ValueError('job_conflict')
+    # A read-only verification is the only safe way to reconcile an uncertain
+    # mutation. It may run while a conflict receipt exists, but never authorizes
+    # a second state-changing operation.
+    if operation != 'verify':
+        assert_no_unreconciled_printer_operation(endpoint)
+        if endpoint.jobs.filter(status__in=ACTIVE).exists():
+            raise ValueError('job_conflict')
     payload = {'action_id': ACTION_ID, 'action_version': ACTION_VERSION, 'parameters': params}
     job = AgentJob(endpoint=endpoint, job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
         payload=payload, created_by=operator.get_username(), timeout_seconds=120,
@@ -239,35 +244,110 @@ def validate_printer_completion(job, result):
     expected_queue = ((connection or {}).get('path') if (connection or {}).get('type') == 'shared_unc'
                       else (connection or {}).get('queue_name'))
     operation = params.get('operation')
-    allowed_states = {
-        'install': {'verified', 'pending_logon'},
-        'update': {'verified', 'pending_logon'},
-        'repair': {'verified', 'pending_logon'},
-        'remove': {'removed', 'not_present', 'pending_logon'},
-        'verify': {'verified', 'not_present', 'pending_logon'},
-    }.get(operation, set())
+    connection_type = (connection or {}).get('type')
+    allowed_states = ({
+        'install': {'verified', 'pending_install', 'partial', 'divergent', 'inconclusive'},
+        'update': {'verified', 'pending_install', 'partial', 'divergent', 'inconclusive'},
+        'repair': {'verified', 'pending_install', 'partial', 'divergent', 'inconclusive'},
+        'remove': {'removed', 'not_present', 'pending_remove', 'partial', 'divergent', 'inconclusive'},
+        'verify': {'verified', 'removed', 'not_present', 'pending_install', 'pending_remove',
+                   'partial', 'divergent', 'inconclusive'},
+    }.get(operation, set()))
+    output_state = output.get('state') if isinstance(output, dict) else None
+    valid_success_states = {'verified', 'removed', 'not_present', 'pending_install', 'pending_remove'}
+    valid_error_codes = {'printer_operation_partial', 'printer_state_inconclusive',
+                         'printer_external_management_conflict'}
+    evidence = output.get('evidence') if isinstance(output, dict) else None
+    def valid_observation(value):
+        if not isinstance(value, dict) or set(value) != {
+                'observation', 'context', 'session_effectiveness', 'queue', 'port'}:
+            return False
+        if (value.get('observation') not in {'present', 'absent', 'divergent', 'partial', 'unavailable'}
+                or value.get('context') not in {'service', 'unavailable'}
+                or value.get('session_effectiveness') not in {'unknown', 'unavailable', 'not_applicable'}):
+            return False
+        queue = value.get('queue')
+        if queue is not None and (not isinstance(queue, dict) or set(queue) != {
+                'name', 'driver_name', 'driver_architecture', 'port_name', 'computer_name', 'shared', 'share_name'}
+                or any(item is not None and (not isinstance(item, str) or len(item) > 512)
+                       for key, item in queue.items() if key != 'shared')
+                or type(queue.get('shared')) is not bool):
+            return False
+        port = value.get('port')
+        if port is not None and (not isinstance(port, dict) or set(port) != {
+                'name', 'port_monitor', 'protocol', 'address', 'port_number',
+                'lpr_queue_name', 'lpr_byte_counting'}
+                or any(port.get(key) is not None and (not isinstance(port.get(key), str)
+                    or len(port[key]) > 512) for key in ('name', 'port_monitor', 'protocol', 'address', 'lpr_queue_name'))
+                or (port.get('port_number') is not None and type(port['port_number']) is not int)
+                or (port.get('lpr_byte_counting') is not None and type(port['lpr_byte_counting']) is not bool)):
+            return False
+        return True
+    evidence_valid = (isinstance(evidence, dict) and set(evidence) == {'before', 'after'}
+                      and valid_observation(evidence.get('before')) and valid_observation(evidence.get('after')))
+    before = evidence.get('before') if evidence_valid else {}
+    after = evidence.get('after') if evidence_valid else {}
+    state_contract_valid = False
+    if evidence_valid and output_state in allowed_states:
+        if output_state in {'pending_install', 'pending_remove'}:
+            expected_pending_state = 'pending_remove' if operation == 'remove' else 'pending_install'
+            state_contract_valid = (connection_type == 'shared_unc' and output_state == expected_pending_state
+                and output.get('requires_logon') is True
+                and after.get('session_effectiveness') == 'unavailable'
+                and after.get('context') == 'service')
+        elif output_state == 'verified':
+            expected_port_name = 'NW-' + hashlib.sha256(
+                params.get('profile_snapshot_json', '').encode('utf-8')).hexdigest().upper()[:24]
+            state_contract_valid = (connection_type == 'tcp_ip' and after.get('observation') == 'present'
+                and after.get('session_effectiveness') == 'not_applicable'
+                and isinstance(after.get('queue'), dict)
+                and after['queue'].get('name', '').casefold() == (expected_queue or '').casefold()
+                and after['queue'].get('driver_name') == (configuration.get('driver') or {}).get('name')
+                and after['queue'].get('driver_architecture') == ({'x64': 'Windows x64', 'x86': 'Windows NT x86',
+                    'arm64': 'Windows ARM64'}.get((configuration.get('driver') or {}).get('architecture')))
+                and after['queue'].get('port_name') == expected_port_name
+                and isinstance(after.get('port'), dict)
+                and after['port'].get('port_monitor') == 'Standard TCP/IP Port'
+                and after['port'].get('protocol') == connection.get('protocol')
+                and after['port'].get('address') == connection.get('address')
+                and (connection.get('protocol') != 'raw' or
+                     after['port'].get('port_number') == (connection.get('protocol_parameters') or {}).get('port'))
+                and (connection.get('protocol') != 'lpr' or
+                     (after['port'].get('port_number') == 515
+                      and after['port'].get('lpr_queue_name') == (connection.get('protocol_parameters') or {}).get('remote_queue_name')
+                      and after['port'].get('lpr_byte_counting') is (connection.get('protocol_parameters') or {}).get('byte_counting'))))
+        elif output_state == 'removed':
+            state_contract_valid = (connection_type == 'tcp_ip' and after.get('observation') == 'absent'
+                and after.get('session_effectiveness') == 'not_applicable'
+                and operation == 'remove' and before.get('observation') == 'present')
+        elif output_state == 'not_present':
+            state_contract_valid = (connection_type == 'tcp_ip' and after.get('observation') == 'absent'
+                and after.get('session_effectiveness') == 'not_applicable' and operation in {'verify', 'remove'})
+        else:
+            state_contract_valid = (output.get('success') is False
+                and output.get('error_code') in valid_error_codes
+                and output.get('requires_logon') is False)
     if (payload.get('action_id') != ACTION_ID or not isinstance(result, dict)
             or result.get('machine_id') != params.get('endpoint_machine_id')
             or not isinstance(output, dict)
             or set(output) != {'schema_version', 'action_id', 'action_version', 'success', 'machine_id',
                                'profile_id', 'revision', 'configuration_sha256', 'operation', 'state',
-                               'queue_name', 'connection_state', 'changed', 'requires_logon', 'error_code'}
-            or output.get('schema_version') != 1 or output.get('action_id') != ACTION_ID
-            or output.get('action_version') != ACTION_VERSION or output.get('success') is not True
+                               'queue_name', 'changed', 'requires_logon', 'error_code', 'evidence'}
+            or output.get('schema_version') != 2 or output.get('action_id') != ACTION_ID
+            or output.get('action_version') != ACTION_VERSION or type(output.get('success')) is not bool
             or output.get('machine_id') != params.get('endpoint_machine_id')
             or output.get('profile_id') != snapshot.get('profile_id')
             or output.get('revision') != snapshot.get('revision')
             or output.get('configuration_sha256') != snapshot.get('configuration_sha256')
             or output.get('operation') != operation
-            or output.get('state') not in allowed_states
+            or output_state not in allowed_states or not state_contract_valid
             or not isinstance(expected_queue, str) or not isinstance(output.get('queue_name'), str)
             or len(output['queue_name']) > 512
             or output['queue_name'].casefold() != expected_queue.casefold()
-            or output.get('connection_state') != ('present' if output.get('state') == 'verified' else
-                                                  'unknown' if output.get('state') == 'pending_logon' else 'absent')
-            or output.get('error_code') != ''
+            or (output.get('success') is True) != (output_state in valid_success_states)
+            or (output.get('error_code') != '' if output.get('success') else output.get('error_code') not in valid_error_codes)
             or type(output.get('changed')) is not bool
-            or output.get('requires_logon') is not (output.get('state') == 'pending_logon')):
+            or output.get('requires_logon') is not (output_state in {'pending_install', 'pending_remove'})):
         raise ValueError('printer_operation_confirmation_invalid')
     return True
 
@@ -305,6 +385,9 @@ def unreconciled_printer_operation(endpoint, *, exclude_job_id=None):
     if exclude_job_id:
         jobs = jobs.exclude(pk=exclude_job_id)
     for job in jobs:
+        receipts = AgentJobResultReceipt.objects.filter(job=job)
+        if receipts.filter(conflict_count__gt=0).exists() or receipts.filter(last_conflict_at__isnull=False).exists():
+            return job
         if job.status in ACTIVE:
             return job
         if job.status == AgentJob.STATUS_COMPLETED and (_valid_result(job, job.result) or _late_receipt_reconciles(job)):
@@ -387,6 +470,7 @@ class PrinterOperationView(APIView):
         return _private(Response({'available': allowed, 'reason_code': reason,
             'machine_id': endpoint.machine_id, 'profiles': profiles,
             'reconciliation_required': bool(unreconciled_printer_operation(endpoint)),
+            'reconciliation_verify_allowed': True,
             'history': [{'job_id': str(job.pk), 'status': job.status, 'error_code': job.error_code or '',
                          'created_at': job.created_at.isoformat(), 'operation':
                          (job.payload.get('parameters') or {}).get('operation', '')}
