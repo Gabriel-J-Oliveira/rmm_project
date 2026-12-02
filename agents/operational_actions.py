@@ -55,6 +55,21 @@ def validate_payload(payload, *, allow_expired_policy_context=False):
         from .printer_operations import validate_parameters
         normalized['parameters'] = validate_parameters(normalized['parameters'])
         return normalized
+    if action == 'disk_cleanup':
+        from .disk_cleanup import normalize_parameters
+        context = payload.get('policy_context')
+        params = normalize_parameters(payload['parameters'])
+        if params['mode'] == 'policy':
+            if not isinstance(context, dict):
+                raise ValueError('disk_cleanup_policy_context_missing')
+            from .windows_update import validate_policy_context
+            normalized = {'action_id': action, 'action_version': version, 'parameters': params,
+                          'policy_context': validate_policy_context(
+                              context, allow_expired=allow_expired_policy_context)}
+            return normalized
+        if 'policy_context' in payload:
+            raise ValueError('disk_cleanup_invalid_policy_context')
+        return {'action_id': action, 'action_version': version, 'parameters': params}
     if 'policy_context' in payload:
         raise ValueError('invalid_action_envelope')
     if action == 'run_approved_script':
@@ -107,15 +122,22 @@ def validate_dispatch(job, *, creating=False):
     authorize_scope(operator, job.endpoint, payload['action_id'], payload['parameters'])
     if payload['action_id'] in admin.PERMISSIONS:
         admin.validate_dispatch(job, operator, creating)
+    if payload['action_id'] == 'disk_cleanup':
+        if (payload['parameters']['mode'] in {'execute', 'policy'}
+                and not operator.has_perm('agents.change_agentmachine')):
+            raise PermissionError('action_forbidden')
+        from .disk_cleanup import validate_dispatch as validate_disk_cleanup_dispatch
+        validate_disk_cleanup_dispatch(job, creating=creating)
     endpoint = job.endpoint
     capability = ('windows_update_install:1' if payload['action_id'] == 'windows_update_install'
+                  else 'disk_cleanup:1' if payload['action_id'] == 'disk_cleanup'
                   else f"operational_action:{payload['action_id']}:{payload['action_version']}")
     if (not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1
             or not internal_capability(endpoint, capability)):
         raise ValueError('action_capability_unconfirmed')
     maximum_timeout = (14400 if payload['action_id'] == 'windows_update_install'
                        else 120 if payload['action_id'] == 'printer_profile_operation'
-                       else TIMEOUT_SECONDS)
+                       else 900 if payload['action_id'] == 'disk_cleanup' else TIMEOUT_SECONDS)
     if job.timeout_seconds is None or not 5 <= job.timeout_seconds <= maximum_timeout:
         raise ValueError('invalid_action_timeout')
     if payload['action_id'] == 'windows_update_install':
@@ -132,6 +154,10 @@ def validate_dispatch(job, *, creating=False):
             validate_policy_parameters(payload['parameters'])
         else:
             validate_preview_binding(job.endpoint, payload['parameters'], actor_name=job.created_by)
+    if payload['action_id'] == 'disk_cleanup':
+        from .disk_cleanup import assert_no_unresolved_cleanup
+        if payload['parameters']['mode'] in {'execute', 'policy'}:
+            assert_no_unresolved_cleanup(endpoint, exclude_job_id=job.pk)
     if payload['action_id'] == 'run_approved_script':
         from .script_library import validate_dispatch as validate_script_dispatch
         validate_script_dispatch(job, payload['parameters'])
@@ -195,6 +221,10 @@ def validate_completion(job, result):
     if payload['action_id'] == 'printer_profile_operation':
         from .printer_operations import validate_printer_completion
         validate_printer_completion(job, result)
+        return
+    if payload['action_id'] == 'disk_cleanup':
+        from .disk_cleanup import validate_result
+        validate_result(job, output)
         return
     common = {'schema_version', 'action_id', 'action_version', 'success'}
     fields = {'service_name', 'state'} if payload['action_id'] == 'query_service' else set()

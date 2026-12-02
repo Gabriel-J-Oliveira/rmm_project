@@ -153,10 +153,20 @@ public sealed class JobExecutor
                 && GetPayloadString(job, "action_id", "") == "windows_update_install";
             bool printerProfileOperation = job.Type == "operational_action"
                 && GetPayloadString(job, "action_id", "") == "printer_profile_operation";
+            bool diskCleanupMutation = false;
+            if (job.Type == "operational_action" && GetPayloadString(job, "action_id", "") == "disk_cleanup"
+                && job.Payload.TryGetValue("parameters", out object? cleanupParameters) && cleanupParameters is not null)
+            {
+                JsonElement cleanup = JsonSerializer.SerializeToElement(cleanupParameters);
+                diskCleanupMutation = cleanup.TryGetProperty("mode", out JsonElement cleanupMode)
+                    && cleanupMode.ValueKind == JsonValueKind.String
+                    && cleanupMode.GetString() is "execute" or "policy";
+            }
+            bool preserveMutationResultAfterCancellation = windowsUpdateInstall || printerProfileOperation || diskCleanupMutation;
             object result = script?.Output ?? (job.Type switch
             {
                 "operational_action" => await RunCollectionAsync("operational_action", () => _operationalActions.Execute(config, job, jobToken),
-                    jobToken, preserveResultAfterCancellation: windowsUpdateInstall || printerProfileOperation),
+                    jobToken, preserveResultAfterCancellation: preserveMutationResultAfterCancellation),
                 "force_inventory" => await RunCollectionAsync("inventory", () => _collector.BuildCollectPayload(config), jobToken),
                 "collect_disks" => new { disks = await RunCollectionAsync("disks", _collector.GetDisks, jobToken), collected_at = DateTimeOffset.UtcNow },
                 "collect_software" => new { installed_software = await RunCollectionAsync("software", _collector.GetSoftware, jobToken), collected_at = DateTimeOffset.UtcNow },
@@ -204,7 +214,7 @@ public sealed class JobExecutor
             completed = LimitResult(config, job, completed);
             _policy.MarkFinal(config, job, completed);
             await _logger.LogAsync("job.completed", "Job completed.", BuildJobLog(job, completed.Status, "", completed.DurationSeconds, decision.TimeoutSeconds),
-                (windowsUpdateInstall || printerProfileOperation) && jobToken.IsCancellationRequested ? CancellationToken.None : ct);
+                preserveMutationResultAfterCancellation && jobToken.IsCancellationRequested ? CancellationToken.None : ct);
             return completed;
         }
         catch (Exception) when (job.Type == "configure_telemetry")
@@ -317,6 +327,14 @@ public sealed class JobExecutor
             }
             try { await task; } catch (Exception) { }
             throw;
+        }
+        catch (OperationCanceledException) when (preserveResultAfterCancellation && task?.IsCompletedSuccessfully == true)
+        {
+            T lateResult = await task;
+            await _logger.LogAsync($"collection.{section}.completed_after_timeout",
+                $"{section} completed with a preserved mutation result at the cancellation boundary.", null,
+                CancellationToken.None, "warning");
+            return lateResult;
         }
         catch (Exception ex)
         {

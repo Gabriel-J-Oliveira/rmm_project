@@ -502,6 +502,14 @@ try:
 except ValueError as exc:
     raise ImproperlyConfigured(
         'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS must contain only valid UUIDs.') from exc
+# RC49-04D is opt-in and endpoint-scoped; the empty default is fail-closed.
+NIGHTOWL_DISK_CLEANUP_ENABLED = env.bool('NIGHTOWL_DISK_CLEANUP_ENABLED', default=False)
+try:
+    NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS = parse_endpoint_uuid_allowlist(
+        env.list('NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS', default=[]))
+except ValueError as exc:
+    raise ImproperlyConfigured(
+        'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS must contain only valid UUIDs.') from exc
 
 # D.1 relay is process-local; deployment must explicitly assert one ASGI process.
 NIGHTOWL_TERMINAL_ENABLED = env.bool('NIGHTOWL_TERMINAL_ENABLED', default=False)

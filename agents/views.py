@@ -2023,7 +2023,7 @@ class AgentJobsResultView(APIView):
         printer_operation_late_resolution = False
         if (job is not None and job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION
                 and isinstance(job.payload, dict)
-                and job.payload.get('action_id') == 'windows_update_install'
+                and job.payload.get('action_id') in {'windows_update_install', 'disk_cleanup'}
                 and job_status == AgentJob.STATUS_COMPLETED):
             from .operational_actions import validate_completion
             try:
@@ -2302,14 +2302,14 @@ class AgentJobsResultView(APIView):
                 'updated_at',
             ])
             if (job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION and job.status == AgentJob.STATUS_COMPLETED
-                    and isinstance(job.payload, dict) and job.payload.get('action_id') == 'windows_update_install'
+                    and isinstance(job.payload, dict) and job.payload.get('action_id') in {'windows_update_install', 'disk_cleanup'}
                     and isinstance(job.payload.get('policy_context'), dict)):
                 from .execution_policies import record_local_condition_result
                 record_local_condition_result(job, job.result)
             elif (job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION
                     and job.status in {AgentJob.STATUS_FAILED, AgentJob.STATUS_TIMED_OUT,
                                        AgentJob.STATUS_INTERRUPTED, AgentJob.STATUS_CANCELLED}
-                    and isinstance(job.payload, dict) and job.payload.get('action_id') == 'windows_update_install'
+                    and isinstance(job.payload, dict) and job.payload.get('action_id') in {'windows_update_install', 'disk_cleanup'}
                     and isinstance(job.payload.get('policy_context'), dict)):
                 from .execution_policies import record_windows_update_policy_job_failure
                 record_windows_update_policy_job_failure(job)

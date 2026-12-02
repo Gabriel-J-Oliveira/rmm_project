@@ -26,6 +26,7 @@ from .software_operation_views import AgentSoftwareOperationArtifactView, AgentS
 from .printer_inventory import PrinterInventoryView
 from .printer_operations import PrinterOperationView
 from .windows_update import WindowsUpdateView
+from .disk_cleanup import DiskCleanupView
 
 urlpatterns = [
     path('terminal/admin-grants/<uuid:endpoint_id>/', AdminTerminalGrantView.as_view(), name='terminal-admin-grant'),
@@ -47,6 +48,8 @@ urlpatterns = [
     path('printer-operations/<uuid:endpoint_id>/jobs/<uuid:job_id>/', PrinterOperationView.as_view(), name='printer-operation-job'),
     path('windows-update/<uuid:endpoint_id>/', WindowsUpdateView.as_view(), name='windows-update'),
     path('windows-update/<uuid:endpoint_id>/jobs/<uuid:job_id>/', WindowsUpdateView.as_view(), name='windows-update-job'),
+    path('disk-cleanup/<uuid:endpoint_id>/', DiskCleanupView.as_view(), name='disk-cleanup'),
+    path('disk-cleanup/<uuid:endpoint_id>/jobs/<uuid:job_id>/', DiskCleanupView.as_view(), name='disk-cleanup-job'),
     path('operational-actions/<uuid:endpoint_id>/', OperationalActionView.as_view(), name='operational-action-create'),
     path('native-actions/', NativeActionCatalogView.as_view(), name='native-action-catalog'),
     path('native-actions/<uuid:endpoint_id>/', NativeActionCatalogView.as_view(), name='native-action-catalog-endpoint'),
