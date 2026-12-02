@@ -170,7 +170,7 @@
             var cfg = current.configuration || {};
             var conn = cfg.connection || {};
             var driver = cfg.driver || {};
-            var connectionLabel = conn.type === 'shared_unc' ? 'Fila UNC · ' + conn.path : conn.type === 'tcp_ip' ? 'TCP/IP · ' + conn.address + ':' + conn.port : 'Não definida';
+            var connectionLabel = conn.type === 'shared_unc' ? 'Fila compartilhada UNC · ' + conn.path : conn.type === 'tcp_ip' ? 'TCP/IP · ' + conn.address + ':' + conn.port : 'Não definida';
             var history = (item.revisions || []).map(function (revision) {
                 return '<li><div><strong>Revisão ' + esc(revision.revision) + ' · ' + esc(statusLabel(revision.status)) + '</strong><span>' + esc(revision.friendly_name) + ' · ' + esc(new Date(revision.created_at).toLocaleString('pt-BR')) + '</span><code>SHA-256 configuração: ' + esc(revision.configuration_sha256) + '</code></div>' +
                     '<small>Alteração: ' + esc(revision.change_reason || 'Não informado') + '</small>' +
