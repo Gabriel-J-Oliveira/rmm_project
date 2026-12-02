@@ -91,9 +91,27 @@ internal static class OperationalActionTests
                 var expiredEvaluation = WindowsUpdateAgent.EvaluatePolicyConditions(conditionContext.RootElement,
                     currentSamples, DateTimeOffset.UtcNow.AddMinutes(10));
                 Check((string)expiredEvaluation["state"]! == "indeterminate" &&
-                    (string)expiredEvaluation["reason"]! == "policy_window_expired",
-                    "Expired policy window did not fail closed locally");
+                    (string)expiredEvaluation["reason"]! == "policy_window_expired" &&
+                    (string)expiredEvaluation["operator"]! == "all",
+                    "Expired policy window did not fail closed with the complete result envelope");
             }
+            Check(WindowsUpdateAgent.IsSuccessfulWuaOperation(2, "0x00000000") &&
+                !WindowsUpdateAgent.IsSuccessfulWuaOperation(3, "0x00000000") &&
+                !WindowsUpdateAgent.IsSuccessfulWuaOperation(2, "0x80244022"),
+                "Partial or failed WUA search/operation was treated as complete");
+            Check(WindowsUpdateAgent.SelectionMatches("b4821d3c-01a5-4b6d-a345-a245aaddffee", 4, "security",
+                    "B4821D3C-01A5-4B6D-A345-A245AADDFFEE", 4, "security") &&
+                !WindowsUpdateAgent.SelectionMatches("b4821d3c-01a5-4b6d-a345-a245aaddffee", 4, "security",
+                    "B4821D3C-01A5-4B6D-A345-A245AADDFFEE", 4, "quality") &&
+                !WindowsUpdateAgent.SelectionMatches("b4821d3c-01a5-4b6d-a345-a245aaddffee", 4, "security",
+                    "B4821D3C-01A5-4B6D-A345-A245AADDFFEE", 5, "security"),
+                "Authorized update category or revision was not immutable during final selection");
+            Check(WindowsUpdateAgent.ClassifyItemResult(2, "0x00000000", "download_completed") == "download_completed" &&
+                WindowsUpdateAgent.ClassifyItemResult(3, "0x00000000", "download_completed") == "result_unknown" &&
+                WindowsUpdateAgent.ClassifyItemResult(4, "0x80244022", "download_completed") == "recoverable_failure" &&
+                WindowsUpdateAgent.ClassifyItemResult(4, "0x8024FFFF", "download_completed") == "permanent_failure" &&
+                WindowsUpdateAgent.ClassifyItemResult(1, "0x00000000", "download_completed") == "result_unknown",
+                "Per-update ResultCode or exact transient HRESULT classification is unsafe");
             foreach (var invalid in new[] { Job("unknown"), Job(version: 2), Job(version: true), Job(version: "1"),
                 Job(parameters: new { service_name = "EventLog;whoami" }), Job(parameters: new { service_name = "../secret" }),
                 Job(parameters: new { service_name = "" }), Job(parameters: new { service_name = new string('x', 257) }),
@@ -153,9 +171,10 @@ internal static class OperationalActionTests
             var updatePolicy = new JobExecutionPolicy(new JobStore(updateConfig.JobsPath));
             Check(updatePolicy.Prepare(updateConfig, updateJob).ShouldExecute,
                 "Explicitly enabled Windows Update action was not accepted by its closed contract");
+            var windowsUpdateFake = new WindowsUpdateFake();
             var updateExecutor = new JobExecutor(new WindowsInventoryCollector(new JsonlLogger(updateConfig.LogPath), _ => throw new Exception()),
                 new JsonlLogger(updateConfig.LogPath), updatePolicy,
-                operationalActions: new OperationalActions(windowsUpdate: new WindowsUpdateFake()));
+                operationalActions: new OperationalActions(windowsUpdate: windowsUpdateFake));
             Check((await updateExecutor.ExecuteAsync(updateConfig, updateJob, CancellationToken.None)).Status == "completed",
                 "Manual Windows Update action did not reach the injected native executor");
             // Validation and policy-condition deferral are exercised without invoking Windows Update COM.
@@ -170,6 +189,25 @@ internal static class OperationalActionTests
                 "Policy Windows Update action did not pass local closed-context validation");
             Check((await updateExecutor.ExecuteAsync(updateConfig, categoryPolicyJob, CancellationToken.None)).Status == "completed",
                 "Policy Windows Update action did not reach the injected executor");
+            using var updateBlocked = new ManualResetEventSlim();
+            windowsUpdateFake.Blocked = updateBlocked;
+            var slowUpdateJob = Job("windows_update_install", new {
+                preview_job_id = Guid.NewGuid().ToString(), selected_updates = new[] {
+                    new { update_id = Guid.NewGuid().ToString(), revision = 1, category = "security" } },
+                confirm_install = true, reboot_behavior = "report_only"
+            });
+            slowUpdateJob.TimeoutSeconds = 5;
+            Task<JobExecutionResult> lateUpdate = updateExecutor.ExecuteAsync(updateConfig, slowUpdateJob, CancellationToken.None);
+            try
+            {
+                await Task.Delay(5300);
+                Check(!lateUpdate.IsCompleted, "Synchronous Windows Update ownership was released at the timeout signal");
+            }
+            finally { updateBlocked.Set(); }
+            JobExecutionResult lateUpdateResult = await lateUpdate;
+            Check(lateUpdateResult.Status == "completed" && updatePolicy.Store.Load(slowUpdateJob.Id)?.Status == "completed",
+                "Completed synchronous Windows Update result was discarded after the timeout signal");
+            windowsUpdateFake.Blocked = null;
             using var blocked = new ManualResetEventSlim();
             native.Blocked = blocked;
             Task<JobExecutionResult> timeout = executor.ExecuteAsync(config, Job(), CancellationToken.None);
@@ -218,7 +256,11 @@ internal static class OperationalActionTests
 
     private sealed class WindowsUpdateFake : IWindowsUpdateAction
     {
-        public object Install(AgentConfig config, AgentJobRequest job, CancellationToken ct) =>
-            new { machine_id = config.MachineId, output = new { test_executor = true } };
+        public ManualResetEventSlim? Blocked { get; set; }
+        public object Install(AgentConfig config, AgentJobRequest job, CancellationToken ct)
+        {
+            Blocked?.Wait();
+            return new { machine_id = config.MachineId, output = new { test_executor = true } };
+        }
     }
 }

@@ -437,7 +437,13 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                         'condition_handling': occurrence_policy_revision.condition_handling,
                     },
                 }
-            if occurrence.job_id:
+            update_blocker = None
+            if action_id == 'windows_update_install':
+                from .windows_update import windows_update_unreconciled_job
+                update_blocker = windows_update_unreconciled_job(endpoint, exclude_job_id=occurrence.job_id)
+            if update_blocker:
+                occurrence.status, occurrence.reason = 'blocked', 'windows_update_result_reconciliation_required'
+            elif occurrence.job_id:
                 queued_job = AgentJob.objects.select_for_update().filter(
                     pk=occurrence.job_id, status=AgentJob.STATUS_QUEUED,
                     expires_at=occurrence.expires_at, job_type=scheduled_job_type, payload=scheduled_payload).first()

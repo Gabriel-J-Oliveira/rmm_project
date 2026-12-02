@@ -126,7 +126,7 @@ def validate_policy_parameters(parameters):
     return normalized
 
 
-def validate_policy_context(value):
+def validate_policy_context(value, *, allow_expired=False):
     if not isinstance(value, dict) or set(value) != {
             'occurrence_id', 'revision', 'expires_at', 'conditions', 'condition_handling'}:
         raise ValueError('invalid_windows_update_policy_context')
@@ -136,7 +136,7 @@ def validate_policy_context(value):
         raise ValueError('invalid_windows_update_policy_context')
     try:
         expiry = datetime.fromisoformat(value['expires_at'].replace('Z', '+00:00'))
-        if timezone.is_naive(expiry) or expiry <= timezone.now():
+        if timezone.is_naive(expiry) or (not allow_expired and expiry <= timezone.now()):
             raise ValueError('invalid_windows_update_policy_context')
         from .execution_policies import validate_conditions
         conditions = validate_conditions(value['conditions'])
@@ -145,6 +145,60 @@ def validate_policy_context(value):
     return {'occurrence_id': value['occurrence_id'].lower(), 'revision': value['revision'],
             'expires_at': expiry.isoformat(), 'conditions': conditions,
             'condition_handling': value['condition_handling']}
+
+
+def _known_install_result(job, result):
+    if not isinstance(result, dict) or not isinstance(result.get('output'), dict):
+        return False
+    try:
+        validate_install_result(job, result['output'])
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return False
+    return not any(row.get('status') == 'result_unknown' for row in result['output']['updates'])
+
+
+def _late_receipt_reconciles(job):
+    from .models import AgentJobResultReceipt
+    receipts = list(AgentJobResultReceipt.objects.filter(job=job).order_by('received_at'))
+    if not receipts or any(receipt.conflict_count or receipt.last_conflict_at for receipt in receipts):
+        return False
+    for receipt in receipts:
+        payloads = [receipt.first_payload]
+        payloads.extend(receipt.progressions.order_by('received_at').values_list('payload', flat=True))
+        for payload in payloads:
+            if isinstance(payload, dict) and payload.get('status') == 'completed':
+                if _known_install_result(job, payload.get('result')):
+                    return True
+    return False
+
+
+def windows_update_unreconciled_job(endpoint, *, exclude_job_id=None):
+    """Return an unresolved WUA install, including uncertain late results."""
+    from .models import AgentJob
+    jobs = AgentJob.objects.filter(endpoint=endpoint, job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+        payload__action_id='windows_update_install').order_by('created_at', 'pk')
+    if exclude_job_id:
+        jobs = jobs.exclude(pk=exclude_job_id)
+    active = {AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING}
+    uncertain = {AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED, AgentJob.STATUS_EXPIRED,
+                 AgentJob.STATUS_FAILED, AgentJob.STATUS_CANCELLED}
+    for job in jobs:
+        if job.status in active:
+            return job
+        if job.status == AgentJob.STATUS_COMPLETED:
+            if _known_install_result(job, job.result) or _late_receipt_reconciles(job):
+                continue
+            return job
+        if job.status in uncertain and (job.dispatched_at or job.started_at):
+            if _known_install_result(job, job.result) or _late_receipt_reconciles(job):
+                continue
+            return job
+    return None
+
+
+def assert_no_unreconciled_windows_update(endpoint, *, exclude_job_id=None):
+    if windows_update_unreconciled_job(endpoint, exclude_job_id=exclude_job_id):
+        raise ValueError('windows_update_result_reconciliation_required')
 
 
 def validate_install_result(job, output):
@@ -175,7 +229,8 @@ def validate_install_result(job, output):
                 or not isinstance(policy_condition.get('rules'), list)):
             raise ValueError('windows_update_result_invalid')
         if policy_condition['state'] != 'met' and any(
-                not isinstance(row, dict) or row.get('status') != 'available' for row in output['updates']):
+                not isinstance(row, dict) or row.get('status') not in {'available', 'download_completed'}
+                for row in output['updates']):
             raise ValueError('windows_update_result_invalid')
     elif policy_condition is not None:
         raise ValueError('windows_update_result_invalid')
@@ -279,6 +334,9 @@ class WindowsUpdateView(APIView):
         endpoint, denied = self._endpoint(request, endpoint_id)
         if denied:
             return denied
+        # Serialize preview idempotency and installs for this endpoint across DB sessions.
+        from .models import AgentMachine
+        endpoint = AgentMachine.objects.select_for_update().get(pk=endpoint.pk)
         body = request.data
         if not isinstance(body, dict) or body.get('action') not in {'preview', 'install'}:
             return Response({'error': 'invalid_windows_update_request'}, status=400)

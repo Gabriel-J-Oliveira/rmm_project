@@ -70,6 +70,7 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
             searcher.ServerSelection = 0;
             searcher.Online = true;
             result = searcher.Search("IsInstalled=0 and IsHidden=0");
+            EnsureSuccessfulSearch(result);
             updates = result.Updates;
             var rows = new List<Dictionary<string, object?>>();
             int count = Convert.ToInt32(updates.Count, CultureInfo.InvariantCulture);
@@ -157,15 +158,6 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
             if (identities.Count > 200)
                 throw new InvalidOperationException("windows_update_selection_limit_exceeded");
         }
-        else
-        {
-            foreach (var identity in identities)
-            {
-                var row = available.FirstOrDefault(item => string.Equals(item["update_id"]?.ToString(), identity.Id, StringComparison.OrdinalIgnoreCase)
-                    && Convert.ToInt32(item["revision"], CultureInfo.InvariantCulture) == identity.Revision && item["excluded"] is false);
-                if (row is not null) selectedCategories[identity] = row["category"]?.ToString() ?? "";
-            }
-        }
         if (policyExecution)
         {
             policyEvaluation = EvaluatePolicyConditions(policyContext);
@@ -193,17 +185,18 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
             searcher.ServerSelection = 0;
             searcher.Online = true;
             searchResult = searcher.Search("IsInstalled=0 and IsHidden=0");
+            EnsureSuccessfulSearch(searchResult);
             updates = searchResult.Updates;
             foreach (var requested in identities)
             {
                 var previewRow = available.FirstOrDefault(row =>
-                    string.Equals(row["update_id"]?.ToString(), requested.Id, StringComparison.OrdinalIgnoreCase)
-                    && Convert.ToInt32(row["revision"], CultureInfo.InvariantCulture) == requested.Revision
-                    && string.Equals(row["category"]?.ToString(), selectedCategories.GetValueOrDefault(requested), StringComparison.Ordinal)
+                    SelectionMatches(requested.Id, requested.Revision, selectedCategories.GetValueOrDefault(requested, ""),
+                        row["update_id"]?.ToString() ?? "", Convert.ToInt32(row["revision"], CultureInfo.InvariantCulture),
+                        row["category"]?.ToString() ?? "")
                     && row["excluded"] is false);
                 if (previewRow is null)
                 {
-                    if (IsInstalled(searcher, requested))
+                    if (IsInstalled(searcher, requested, selectedCategories.GetValueOrDefault(requested, "")))
                     {
                         outcomes.Add(Row(requested, selectedCategories.GetValueOrDefault(requested, ""), "already_current", ""));
                         continue;
@@ -221,8 +214,9 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
                     bool excluded;
                     if (TryMap(candidate, out candidateCategory, out candidateId, out candidateRevision,
                             out candidateTitle, out candidateKbs, out excluded)
-                            && !excluded && requested.Id.Equals(candidateId, StringComparison.OrdinalIgnoreCase)
-                            && requested.Revision == candidateRevision)
+                            && !excluded && SelectionMatches(requested.Id, requested.Revision,
+                                selectedCategories.GetValueOrDefault(requested, ""), candidateId, candidateRevision,
+                                candidateCategory))
                     {
                         match = candidate;
                         break;
@@ -271,6 +265,10 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
             }
             updateOperationStarted = true;
             downloadResult = downloader.Download();
+            int downloadOperationCode = Convert.ToInt32(downloadResult.ResultCode, CultureInfo.InvariantCulture);
+            if (!IsSuccessfulWuaOperation(downloadOperationCode, FormatHResult(downloadResult.HResult)))
+                return UnknownResult(job, config, previewJobId, identities, selectedCategories,
+                    FormatHResult(downloadResult.HResult), policyEvaluation);
             var downloaded = new List<Dictionary<string, object?>>();
             bool downloadFailed = false;
             for (int index = 0; index < installIdentities.Count; index++)
@@ -278,18 +276,30 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
                 dynamic itemResult = downloadResult.GetUpdateResult(index);
                 int code = Convert.ToInt32(itemResult.ResultCode, CultureInfo.InvariantCulture);
                 string hresult = FormatHResult(itemResult.HResult);
-                string status = code is 2 or 3 ? "download_completed" : IsRecoverable(code, hresult)
-                    ? "recoverable_failure" : "permanent_failure";
+                string status = ClassifyItemResult(code, hresult, "download_completed");
                 downloadFailed |= status != "download_completed";
                 downloaded.Add(Row(installIdentities[index], selectedCategories.GetValueOrDefault(installIdentities[index], ""), status, hresult));
                 Release(itemResult);
             }
             if (downloadFailed) return Result(job, config, previewJobId, outcomes.Concat(downloaded).ToList(), Array.Empty<string>(), policyEvaluation);
-            ct.ThrowIfCancellationRequested();
 
             installer = session.CreateUpdateInstaller();
             installer.Updates = collection;
+            if (policyExecution)
+            {
+                // Keep local conditions/window immediately adjacent to the mutating WUA call.
+                policyEvaluation = EvaluatePolicyConditions(policyContext);
+                if (!string.Equals(policyEvaluation["state"]?.ToString(), "met", StringComparison.Ordinal))
+                    return Result(job, config, previewJobId, identities.Select(item => Row(item,
+                        selectedCategories.GetValueOrDefault(item, ""), "download_completed", "")).ToList(),
+                        Array.Empty<string>(), policyEvaluation);
+            }
+            ct.ThrowIfCancellationRequested();
             installResult = installer.Install();
+            int installOperationCode = Convert.ToInt32(installResult.ResultCode, CultureInfo.InvariantCulture);
+            if (!IsSuccessfulWuaOperation(installOperationCode, FormatHResult(installResult.HResult)))
+                return UnknownResult(job, config, previewJobId, identities, selectedCategories,
+                    FormatHResult(installResult.HResult), policyEvaluation);
             bool rebootPending = Convert.ToBoolean(installResult.RebootRequired, CultureInfo.InvariantCulture);
             var installedOutcomes = new List<Dictionary<string, object?>>();
             for (int index = 0; index < installIdentities.Count; index++)
@@ -297,9 +307,11 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
                 dynamic itemResult = installResult.GetUpdateResult(index);
                 int code = Convert.ToInt32(itemResult.ResultCode, CultureInfo.InvariantCulture);
                 string hresult = FormatHResult(itemResult.HResult);
-                bool verified = IsInstalled(searcher, installIdentities[index]);
+                string category = selectedCategories.GetValueOrDefault(installIdentities[index], "");
+                string itemState = ClassifyItemResult(code, hresult, "installed_verified");
+                bool verified = itemState == "installed_verified" && IsInstalled(searcher, installIdentities[index], category);
                 string state = verified ? (rebootPending ? "reboot_pending" : "installed_verified")
-                    : IsRecoverable(code, hresult) ? "recoverable_failure" : "permanent_failure";
+                    : itemState == "installed_verified" ? "result_unknown" : itemState;
                 installedOutcomes.Add(Row(installIdentities[index], selectedCategories.GetValueOrDefault(installIdentities[index], ""), state, hresult));
                 Release(itemResult);
             }
@@ -352,8 +364,13 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
         DateTimeOffset now = evaluatedAt ?? DateTimeOffset.UtcNow;
         if (!DateTimeOffset.TryParse(context.GetProperty("expires_at").GetString(), CultureInfo.InvariantCulture,
                 DateTimeStyles.RoundtripKind, out DateTimeOffset expiry) || expiry <= now)
+        {
+            string policyOperator = context.TryGetProperty("conditions", out JsonElement expiredConditions)
+                && expiredConditions.TryGetProperty("operator", out JsonElement expiredOperator)
+                ? expiredOperator.GetString() ?? "all" : "all";
             return new() { ["state"] = "indeterminate", ["reason"] = "policy_window_expired",
-                ["evaluated_at"] = now, ["rules"] = Array.Empty<object>() };
+                ["evaluated_at"] = now, ["operator"] = policyOperator, ["rules"] = Array.Empty<object>() };
+        }
         JsonElement conditions = context.GetProperty("conditions");
         JsonElement rules = conditions.GetProperty("rules");
         if (rules.GetArrayLength() == 0)
@@ -475,13 +492,14 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetSystemTimes(out FileTime idle, out FileTime kernel, out FileTime user);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GlobalMemoryStatusEx(ref MemoryStatus buffer);
 
-    private static bool IsInstalled(dynamic searcher, (string Id, int Revision) identity)
+    private static bool IsInstalled(dynamic searcher, (string Id, int Revision) identity, string expectedCategory)
     {
         dynamic? result = null;
         dynamic? updates = null;
         try
         {
             result = searcher.Search("IsInstalled=1");
+            EnsureSuccessfulSearch(result);
             updates = result.Updates;
             for (int index = 0; index < Convert.ToInt32(updates.Count, CultureInfo.InvariantCulture); index++)
             {
@@ -490,8 +508,17 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
                 try
                 {
                     installedIdentity = item.Identity;
+                    string installedCategoryValue = "";
+                    string ignoredUpdateId = "";
+                    int ignoredRevision = 0;
+                    string ignoredTitle = "";
+                    string[] ignoredKbIds = Array.Empty<string>();
+                    bool excluded = true;
                     if (identity.Id.Equals((string)installedIdentity.UpdateID, StringComparison.OrdinalIgnoreCase)
-                            && Convert.ToInt32(installedIdentity.RevisionNumber, CultureInfo.InvariantCulture) >= identity.Revision)
+                            && Convert.ToInt32(installedIdentity.RevisionNumber, CultureInfo.InvariantCulture) >= identity.Revision
+                            && TryMap((object)item, out installedCategoryValue, out ignoredUpdateId, out ignoredRevision,
+                                out ignoredTitle, out ignoredKbIds, out excluded)
+                            && !excluded && string.Equals(installedCategoryValue, expectedCategory, StringComparison.Ordinal))
                         return true;
                 }
                 finally { Release(installedIdentity); Release(item); }
@@ -575,8 +602,33 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
         catch { return ""; }
     }
 
-    private static bool IsRecoverable(int resultCode, string hresult) => resultCode is 0 or 1 or 3
-        || hresult.StartsWith("0x8024", StringComparison.OrdinalIgnoreCase);
+    private static void EnsureSuccessfulSearch(dynamic result)
+    {
+        int resultCode = Convert.ToInt32(result.ResultCode, CultureInfo.InvariantCulture);
+        string hresult = FormatHResult(result.HResult);
+        if (!IsSuccessfulWuaOperation(resultCode, hresult))
+            throw new InvalidOperationException("windows_update_search_incomplete");
+    }
+
+    public static bool IsSuccessfulWuaOperation(int resultCode, string hresult) =>
+        resultCode == 2 && string.Equals(hresult, "0x00000000", StringComparison.OrdinalIgnoreCase);
+
+    public static bool SelectionMatches(string requestedId, int requestedRevision, string requestedCategory,
+        string observedId, int observedRevision, string observedCategory) =>
+        requestedId.Equals(observedId, StringComparison.OrdinalIgnoreCase)
+        && requestedRevision == observedRevision
+        && string.Equals(requestedCategory, observedCategory, StringComparison.Ordinal);
+
+    public static string ClassifyItemResult(int resultCode, string hresult, string successState)
+    {
+        if (resultCode == 2 && string.Equals(hresult, "0x00000000", StringComparison.OrdinalIgnoreCase))
+            return successState;
+        if (resultCode != 4) return "result_unknown";
+        return IsRecoverable(resultCode, hresult) ? "recoverable_failure" : "permanent_failure";
+    }
+
+    public static bool IsRecoverable(int resultCode, string hresult) => resultCode == 4 && hresult.ToUpperInvariant() is
+        "0X8024001E" or "0X8024401C" or "0X80244022" or "0X8024402C";
 
     private static string GetString(Dictionary<string, object?> payload, string key) =>
         payload.TryGetValue(key, out object? value) ? value?.ToString() ?? "" : "";

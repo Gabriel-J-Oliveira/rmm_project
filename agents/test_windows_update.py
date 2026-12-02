@@ -6,7 +6,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from .models import AgentJob, AgentMachine, InventorySnapshot
+from .models import AgentJob, AgentJobResultReceipt, AgentMachine, InventorySnapshot
 from .windows_update import (preview_digest, preview_updates, validate_install_parameters,
                              validate_install_result, validate_policy_context)
 
@@ -150,6 +150,95 @@ class WindowsUpdateContractTests(TestCase):
             'updates': [{'update_id': row['update_id'], 'revision': 3, 'category': 'security',
                          'status': 'installed_verified', 'hresult': ''}],
             'reboot_pending': False, 'reboot_pending_reasons': [], 'policy_condition': None})
+
+    def test_policy_ack_after_window_and_flag_revocation_remains_valid(self):
+        from .execution_policies import run_execution_policy, save_execution_policy
+        from .models import AutomationOccurrence
+        now = timezone.now()
+        with self.settings(NIGHTOWL_JOB_AUTOMATIONS_ENABLED=True,
+                           NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
+                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED=True,
+                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            policy, definition, _ = save_execution_policy(self.user, {
+                'name': 'Synthetic WU expiry ACK', 'description': 'test only',
+                'action_id': 'windows_update_install', 'action_version': 1,
+                'parameters': {'selection_mode': 'categories', 'categories': ['security'],
+                               'reboot_behavior': 'report_only'},
+                'endpoint_ids': [str(self.endpoint.pk)], 'trigger': 'manual',
+                'timezone': 'UTC', 'window_seconds': 900,
+                'conditions': {'operator': 'all', 'rules': []}, 'concurrency_limit': 1,
+                'offline_policy': 'wait', 'condition_handling': 'wait'}, now=now)
+            created = run_execution_policy(self.user, policy.pk, definition.revision,
+                                           str(uuid.uuid4()), now)[0]
+        job = AgentJob.objects.get(pk=created['job_id'])
+        occurrence = AutomationOccurrence.objects.get(pk=created['id'])
+        expired_at = timezone.now() - timedelta(seconds=1)
+        context = job.payload['policy_context']
+        context['expires_at'] = expired_at.isoformat()
+        job.payload['policy_context'] = context
+        job.status = AgentJob.STATUS_TIMED_OUT
+        job.dispatched_at = expired_at
+        job.started_at = expired_at
+        job.save(update_fields=['payload', 'status', 'dispatched_at', 'started_at'])
+        occurrence.expires_at = expired_at
+        occurrence.save(update_fields=['expires_at'])
+        result = {'machine_id': self.endpoint.machine_id, 'output': {
+            'schema_version': 1, 'action_id': 'windows_update_install', 'action_version': 1,
+            'success': True, 'machine_id': self.endpoint.machine_id, 'preview_job_id': '',
+            'selection_state': 'updates_selected', 'updates': [], 'reboot_pending': False,
+            'reboot_pending_reasons': [], 'policy_condition': {
+                'state': 'indeterminate', 'reason': 'policy_window_expired',
+                'evaluated_at': timezone.now().isoformat(), 'operator': 'all', 'rules': []}}}
+        payload = {'job_id': str(job.pk), 'status': 'completed', 'machine_id': self.endpoint.machine_id,
+                   'result': result, 'finished_at': timezone.now().isoformat()}
+        with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=False,
+                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED=False,
+                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS=[]):
+            response = self.client.post(reverse('agent-jobs-result'), payload,
+                content_type='application/json', HTTP_AUTHORIZATION=f'Bearer {self.token}',
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(response.status_code, 200, response.content)
+        job.refresh_from_db()
+        occurrence.refresh_from_db()
+        self.assertEqual(job.status, AgentJob.STATUS_COMPLETED)
+        self.assertEqual((occurrence.status, occurrence.reason), ('expired', 'local_condition_indeterminate'))
+        self.assertEqual(AgentJobResultReceipt.objects.filter(job=job).count(), 1)
+
+    def test_unreconciled_install_blocks_manual_creation_until_clean_late_receipt(self):
+        from .operational_actions import create_action_job
+        from .windows_update import windows_update_unreconciled_job
+        preview, row = self.preview_job()
+        now = timezone.now()
+        old = AgentJob.objects.create(endpoint=self.endpoint, job_type='operational_action',
+            created_by=self.user.get_username(), payload={'action_id': 'windows_update_install',
+                'action_version': 1, 'parameters': {'preview_job_id': str(preview.pk),
+                    'selected_updates': [{'update_id': row['update_id'], 'revision': row['revision'],
+                                          'category': row['category']}],
+                    'confirm_install': True, 'reboot_behavior': 'report_only'}},
+            status=AgentJob.STATUS_TIMED_OUT, dispatched_at=now, started_at=now)
+        new_payload = {'action_id': 'windows_update_install', 'action_version': 1,
+            'parameters': {'preview_job_id': str(preview.pk),
+                'selected_updates': [{'update_id': row['update_id'], 'revision': row['revision'],
+                                      'category': row['category']}],
+                'confirm_install': True, 'reboot_behavior': 'report_only'}}
+        with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
+                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED=True,
+                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            with self.assertRaisesMessage(ValueError, 'windows_update_result_reconciliation_required'):
+                create_action_job(self.user, self.endpoint.pk, new_payload, request_id=str(uuid.uuid4()))
+        self.assertEqual(windows_update_unreconciled_job(self.endpoint).pk, old.pk)
+        output = {'schema_version': 1, 'action_id': 'windows_update_install', 'action_version': 1,
+            'success': True, 'machine_id': self.endpoint.machine_id, 'preview_job_id': str(preview.pk),
+            'selection_state': 'updates_selected', 'updates': [{'update_id': row['update_id'],
+                'revision': row['revision'], 'category': row['category'],
+                'status': 'installed_verified', 'hresult': ''}], 'reboot_pending': False,
+            'reboot_pending_reasons': [], 'policy_condition': None}
+        AgentJobResultReceipt.objects.create(result_id=str(uuid.uuid4()), job=old, endpoint=self.endpoint,
+            payload_sha256='a' * 64, first_payload={'status': 'completed', 'result': {
+                'machine_id': self.endpoint.machine_id, 'output': output}})
+        self.assertIsNone(windows_update_unreconciled_job(self.endpoint))
+        AgentJobResultReceipt.objects.filter(job=old).update(conflict_count=1, last_conflict_at=timezone.now())
+        self.assertEqual(windows_update_unreconciled_job(self.endpoint).pk, old.pk)
 
     def test_policy_context_is_closed_versioned_and_bounded(self):
         context = {'occurrence_id': str(uuid.uuid4()), 'revision': 4,

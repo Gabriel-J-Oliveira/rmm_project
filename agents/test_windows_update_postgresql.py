@@ -2,10 +2,12 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest import skipUnless
 import uuid
+import json
 
 from django.contrib.auth import get_user_model
 from django.db import close_old_connections, connection
-from django.test import TransactionTestCase, override_settings
+from django.test import Client, TransactionTestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
 
 from .models import AgentJob, AgentMachine, InventorySnapshot
@@ -58,3 +60,30 @@ class WindowsUpdateCreationConcurrencyTests(TransactionTestCase):
         self.assertEqual(ids[0], ids[1])
         self.assertEqual(AgentJob.objects.filter(endpoint=self.endpoint,
             job_type='operational_action', correlation_id=request_id).count(), 1)
+
+    def test_same_preview_request_is_serialized_by_endpoint_lock(self):
+        actor_id, endpoint_id = self.operator.pk, self.endpoint.pk
+        request_id = str(uuid.uuid4())
+        barrier = Barrier(2)
+
+        def post_preview():
+            close_old_connections()
+            try:
+                actor = get_user_model().objects.get(pk=actor_id)
+                client = Client()
+                client.force_login(actor)
+                barrier.wait(timeout=10)
+                response = client.post(reverse('windows-update', args=[endpoint_id]),
+                    data=json.dumps({'action': 'preview', 'request_id': request_id}),
+                    content_type='application/json')
+                return response.status_code, response.json()['job_id']
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda _: post_preview(), range(2)))
+        self.assertEqual(responses[0][0], 202)
+        self.assertEqual(responses[1][0], 200)
+        self.assertEqual(responses[0][1], responses[1][1])
+        self.assertEqual(AgentJob.objects.filter(endpoint=self.endpoint,
+            job_type='windows_update_scan', correlation_id=request_id).count(), 1)

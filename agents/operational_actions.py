@@ -26,7 +26,7 @@ CATALOG = MappingProxyType({
 TIMEOUT_SECONDS = 15
 
 
-def validate_payload(payload):
+def validate_payload(payload, *, allow_expired_policy_context=False):
     if (not isinstance(payload, dict)
             or set(payload) not in ({'action_id', 'action_version', 'parameters'},
                                     {'action_id', 'action_version', 'parameters', 'policy_context'})):
@@ -46,7 +46,8 @@ def validate_payload(payload):
                       'parameters': validate_install_parameters(params)}
         if 'policy_context' in payload:
             from .windows_update import validate_policy_context
-            normalized['policy_context'] = validate_policy_context(payload['policy_context'])
+            normalized['policy_context'] = validate_policy_context(
+                payload['policy_context'], allow_expired=allow_expired_policy_context)
         return normalized
     if 'policy_context' in payload:
         raise ValueError('invalid_action_envelope')
@@ -110,7 +111,9 @@ def validate_dispatch(job, *, creating=False):
     if job.timeout_seconds is None or not 5 <= job.timeout_seconds <= maximum_timeout:
         raise ValueError('invalid_action_timeout')
     if payload['action_id'] == 'windows_update_install':
-        from .windows_update import validate_policy_parameters, validate_preview_binding
+        from .windows_update import (assert_no_unreconciled_windows_update,
+                                     validate_policy_parameters, validate_preview_binding)
+        assert_no_unreconciled_windows_update(endpoint, exclude_job_id=job.pk)
         if 'policy_context' in payload:
             try:
                 occurrence = job.automation_occurrence
@@ -167,7 +170,7 @@ def validate_completion(job, result):
             raise ValueError('invalid_action_confirmation')
         validate_script_completion(job.payload['parameters'], result.get('output'))
         return
-    payload = validate_payload(job.payload)
+    payload = validate_payload(job.payload, allow_expired_policy_context=True)
     if not isinstance(result, dict) or result.get('machine_id') != job.endpoint.machine_id or result.get('output_truncated'):
         raise ValueError('invalid_action_confirmation')
     output = result.get('output')
