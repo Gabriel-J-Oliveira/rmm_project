@@ -84,14 +84,16 @@
       const job = await json(apiUrl + 'jobs/' + encodeURIComponent(jobId) + '/');
       if (job.status === 'completed') {
         const output = job.result?.output || job.result?.result?.output;
-        say(output?.state === 'pending_logon'
+        const completionMessage = output?.state === 'pending_logon'
           ? 'A solicitação foi registrada pelo Windows e depende do próximo logon para se tornar efetiva.'
           : output?.state === 'removed'
             ? 'A remoção foi confirmada pelo agente.'
             : output?.state === 'not_present'
               ? 'A fila não está presente no contexto de máquina consultado.'
-              : 'O agente confirmou o estado da fila: ' + (output?.state || 'resultado recebido') + '.');
-        await load(); return;
+              : 'O agente confirmou o estado da fila: ' + (output?.state || 'resultado recebido') + '.';
+        await load();
+        say(completionMessage);
+        return;
       }
       if (['failed','expired','cancelled','timed_out','unsupported','invalid_parameters','interrupted'].includes(job.status)) {
         say('Operação sem confirmação de sucesso: ' + (job.error_code || job.status) +
