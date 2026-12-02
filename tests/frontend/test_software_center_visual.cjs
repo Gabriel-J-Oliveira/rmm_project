@@ -193,9 +193,14 @@ const {chromium} = require('playwright');
         await page.screenshot({path: path.join(out, 'software-campaigns-desktop.png'), fullPage: true});
 
         const printerProfilesTab = page.getByRole('tab', {name: 'Perfis de impressão'});
+        const printerProfilesResponse = page.waitForResponse(response =>
+            response.url().endsWith('/software/printer-profiles/') && response.request().method() === 'GET');
         await printerProfilesTab.click();
         await page.getByRole('heading', {name: 'Catálogo de perfis de impressão'}).waitFor();
+        const printerProfilesPayload = await (await printerProfilesResponse).json();
+        assert.equal(printerProfilesPayload.items.length, 2, 'The API returns both persisted synthetic profile fixtures');
         const printerProfileGrid = page.locator('[data-printer-profiles-list]');
+        await page.waitForFunction(() => document.querySelectorAll('[data-printer-profiles-list] .printer-profile-card').length === 2);
         assert.equal(await printerProfileGrid.locator('.printer-profile-card').count(), 2);
         assert.equal(await printerProfileGrid.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length), 2,
             'Printer profiles use two columns on desktop');
