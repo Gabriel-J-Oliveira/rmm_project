@@ -122,6 +122,9 @@ def validate_payload(kind, payload, version=None):
         if kind == 'windows_update_install':
             from .windows_update import validate_install_parameters
             return validate_install_parameters(payload)
+        if kind == 'disk_cleanup':
+            from .disk_cleanup import validate_policy_parameters
+            return validate_policy_parameters(payload)
         return validate_schema(action.parameter_schema, payload,
             error_code=('invalid_log_limit' if action.validator == 'log_limit' else
                         'invalid_ping_count' if action.validator == 'ping_count' else 'unexpected_parameters'))
@@ -426,7 +429,14 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                     not endpoint.hostname.lower().endswith('.' + endpoint.domain.lower()) else '')
             scheduled_job_type = action_id
             scheduled_payload = payload
-            if policy_revision and action_id == 'windows_update_install':
+            if action_id == 'disk_cleanup' and not policy_revision:
+                occurrence.status, occurrence.reason = 'blocked', 'disk_cleanup_requires_execution_policy'
+                occurrence.save(update_fields=['status', 'reason'])
+                audit(definition, 'occurrence', actor, occurrence_id=str(occurrence.pk),
+                      endpoint_id=str(endpoint.pk), action_id=action_id, action_version=action_version,
+                      status=occurrence.status, reason=occurrence.reason)
+                continue
+            if policy_revision and action_id in {'windows_update_install', 'disk_cleanup'}:
                 scheduled_job_type = 'operational_action'
                 scheduled_payload = {
                     'action_id': action_id, 'action_version': action_version, 'parameters': payload,
@@ -438,11 +448,17 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                     },
                 }
             update_blocker = None
-            if action_id == 'windows_update_install':
-                from .windows_update import windows_update_unreconciled_job
-                update_blocker = windows_update_unreconciled_job(endpoint, exclude_job_id=occurrence.job_id)
+            if action_id in {'windows_update_install', 'disk_cleanup'}:
+                if action_id == 'windows_update_install':
+                    from .windows_update import windows_update_unreconciled_job
+                    update_blocker = windows_update_unreconciled_job(endpoint, exclude_job_id=occurrence.job_id)
+                    blocker_reason = 'windows_update_result_reconciliation_required'
+                else:
+                    from .disk_cleanup import unresolved_job
+                    update_blocker = unresolved_job(endpoint, exclude_job_id=occurrence.job_id)
+                    blocker_reason = 'disk_cleanup_reconciliation_required'
             if update_blocker:
-                occurrence.status, occurrence.reason = 'blocked', 'windows_update_result_reconciliation_required'
+                occurrence.status, occurrence.reason = 'blocked', blocker_reason
             elif occurrence.job_id:
                 queued_job = AgentJob.objects.select_for_update().filter(
                     pk=occurrence.job_id, status=AgentJob.STATUS_QUEUED,
@@ -739,11 +755,11 @@ def validate_scheduled_dispatch(job):
     action_id = occurrence.snapshot.get('action_id', occurrence.snapshot.get('job_type'))
     action_version = occurrence.snapshot.get('action_version', 1)
     action = get_action(action_id, action_version)
-    expected_job_type = 'operational_action' if action_id == 'windows_update_install' else action_id
+    expected_job_type = 'operational_action' if action_id in {'windows_update_install', 'disk_cleanup'} else action_id
     if action is None or action.action_id != action_id or job.job_type != expected_job_type:
         raise ValueError('automation_action_version_unavailable')
     payload=validate_payload(action_id,occurrence.snapshot.get('payload',{}),version=action_version)
-    if job.job_type == 'operational_action' and action_id == 'windows_update_install':
+    if job.job_type == 'operational_action' and action_id in {'windows_update_install', 'disk_cleanup'}:
         from .models import IntelligentExecutionPolicyRevision
         from .execution_policies import policy_revision_for_definition
         revision = policy_revision_for_definition(occurrence.definition)

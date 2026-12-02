@@ -139,6 +139,21 @@ _actions = [
             capabilities=('windows_update_install:1',), permissions=('agents.change_agentmachine',),
             risk='high', confirmation=True, timeout=14400, idempotency='job_id_and_exact_update_revision',
             validator='windows_update_install', icon='download-cloud'),
+    _action('disk_cleanup', 1, 'Limpeza de disco',
+            'Pré-visualiza e remove arquivos antigos somente em categorias Windows autorizadas.',
+            'maintenance', ('manual', 'automation'), properties={
+                'mode': _field('enum', 'Modo', choices=['preview', 'execute', 'policy'], default='preview'),
+                'categories': _field('multiselect', 'Categorias', choices=[
+                    'windows_temp', 'user_temp', 'wer_reports', 'crash_dumps'], minItems=1, maxItems=4),
+                'min_age_days': _field('integer', 'Idade mínima (dias)', minimum=1, maximum=3650, default=15),
+                'max_bytes': _field('integer', 'Limite por execução (bytes)', minimum=1, maximum=10737418240,
+                                    default=1073741824),
+                'volume': _field('string', 'Volume', minLength=2, maxLength=2,
+                                 pattern=r'^[A-Za-z]:$', default='C:'),
+            }, required=('mode', 'categories', 'min_age_days', 'max_bytes', 'volume'),
+            capabilities=('disk_cleanup:1',), permissions=('agents.view_agentmachine',),
+            risk='high', confirmation=True, timeout=900, idempotency='request_id_and_preview_digest',
+            validator='disk_cleanup', icon='hard-drive-download'),
     _action('collect_services', 1, 'Consultar serviços', 'Consulta serviços pela coleta paginada autorizada.',
             'inventory', ('manual',), capabilities=(),
             capability_any_of=(('collect_services_paged:2', 'collect_services_paged:3'),), timeout=120),
@@ -218,7 +233,7 @@ CURRENT_ACTIONS = MappingProxyType({item.action_id: item for item in _actions if
 AUTOMATION_ACTIONS = tuple(item for item in _actions if item.available and 'automation' in item.execution_modes)
 OPERATIONAL_ACTIONS = MappingProxyType({item.action_id: item for item in _actions
     if (item.category in ('operations', 'accounts') and item.validator in ('schema', 'approved_script', 'administrative'))
-    or item.action_id == 'windows_update_install'})
+    or item.action_id in ('windows_update_install', 'disk_cleanup')})
 
 
 def get_action(action_id, version=None):
@@ -248,11 +263,15 @@ def materialized_action_timeout(job):
 
 def serialize_action(action, mode=None):
     mode_caps = action.mode_capabilities.get(mode, action.required_capabilities) if mode else action.required_capabilities
+    schema = to_plain(action.parameter_schema)
+    if action.action_id == 'disk_cleanup' and mode == 'automation':
+        schema['properties']['mode']['choices'] = ['policy']
+        schema['properties']['mode']['default'] = 'policy'
     return {
         'id': action.action_id, 'version': action.version, 'name': action.name,
         'description': action.description, 'category': action.category,
         'execution_modes': list(action.execution_modes),
-        'parameter_schema': to_plain(action.parameter_schema),
+        'parameter_schema': schema,
         'required_capabilities': list(mode_caps),
         'capability_any_of': [list(group) for group in action.capability_any_of],
         'dynamic_capability': action.dynamic_capability,
@@ -397,6 +416,31 @@ class NativeActionCatalogView(APIView):
                 return {'enabled': False, 'reason': str(error)}
             if not known_v2(endpoint):
                 return {'enabled': False, 'reason': 'jobs_v2_capability_unconfirmed'}
+            if action.action_id == 'disk_cleanup':
+                from django.conf import settings
+                from .internal_jobs import internal_capability
+                if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
+                        or not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False)):
+                    return {'enabled': False, 'reason': 'disk_cleanup_disabled'}
+                allowed = {str(value) for value in getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS', ())}
+                if str(endpoint.pk) not in allowed:
+                    return {'enabled': False, 'reason': 'endpoint_not_allowed'}
+                if not internal_capability(endpoint, 'disk_cleanup:1'):
+                    return {'enabled': False, 'reason': 'action_capability_unconfirmed'}
+        elif action.action_id == 'disk_cleanup':
+            from django.conf import settings
+            from .internal_jobs import internal_capability
+            if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
+                return {'enabled': False, 'reason': 'operational_actions_disabled'}
+            if not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False):
+                return {'enabled': False, 'reason': 'disk_cleanup_disabled'}
+            allowed = {str(value) for value in getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS', ())}
+            if str(endpoint.pk) not in allowed:
+                return {'enabled': False, 'reason': 'endpoint_not_allowed'}
+            if not internal_capability(endpoint, 'disk_cleanup:1'):
+                return {'enabled': False, 'reason': 'action_capability_unconfirmed'}
+            return {'enabled': True, 'reason': '',
+                    'can_execute': user.has_perm('agents.change_agentmachine')}
         elif action.action_id in OPERATIONAL_ACTIONS:
             from dashboard.views import operational_action_availability
             current = operational_action_availability(endpoint, user).get(action.action_id, {})

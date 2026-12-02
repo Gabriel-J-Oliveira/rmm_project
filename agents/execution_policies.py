@@ -7,6 +7,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from uuid import UUID
 
+from django.conf import settings
 from django.db import connection, transaction
 from django.utils import timezone
 
@@ -207,6 +208,15 @@ def _policy_action_reason(user, endpoint, action):
         allowed = {str(item) for item in getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS', ())}
         if str(endpoint.pk) not in allowed:
             return 'endpoint_not_allowed'
+    elif action.action_id == 'disk_cleanup':
+        if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
+                or not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False)):
+            return 'disk_cleanup_disabled'
+        allowed = {str(item) for item in getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS', ())}
+        if str(endpoint.pk) not in allowed:
+            return 'endpoint_not_allowed'
+        if not user.has_perm('agents.change_agentmachine'):
+            return 'action_permission_required'
     for permission in action.required_permissions:
         if not user.has_perm(permission):
             return 'action_permission_required'
@@ -644,7 +654,7 @@ def revalidate_policy_dispatch(job, occurrence):
     authorize(user, 'execute_policy')
     from .native_actions import get_action, validate_schema
     action = get_action(revision.action_id, revision.action_version)
-    expected_job_type = ('operational_action' if revision.action_id == 'windows_update_install'
+    expected_job_type = ('operational_action' if revision.action_id in {'windows_update_install', 'disk_cleanup'}
                          else revision.action_id)
     if not action or action.action_id != revision.action_id or job.job_type != expected_job_type or action.version != revision.action_version:
         raise ValueError('automation_action_version_unavailable')
@@ -660,7 +670,7 @@ def revalidate_policy_dispatch(job, occurrence):
         expected_payload['target'] = endpoint.hostname.rstrip('.') + (
             '.' + endpoint.domain.rstrip('.') if endpoint.domain and
             not endpoint.hostname.lower().endswith('.' + endpoint.domain.lower()) else '')
-    if revision.action_id == 'windows_update_install':
+    if revision.action_id in {'windows_update_install', 'disk_cleanup'}:
         expected_payload = {
             'action_id': revision.action_id, 'action_version': revision.action_version,
             'parameters': expected_payload,
@@ -701,6 +711,9 @@ def record_local_condition_result(job, result):
     """Reconcile policy WU result into condition wait, success, or a non-success terminal state."""
     payload = job.payload if isinstance(job.payload, dict) else {}
     context = payload.get('policy_context')
+    action_id = payload.get('action_id')
+    if action_id not in {'windows_update_install', 'disk_cleanup'}:
+        return False
     output = result.get('output') if isinstance(result, dict) else None
     evaluation = output.get('policy_condition') if isinstance(output, dict) else None
     if not isinstance(context, dict) or not isinstance(evaluation, dict):
@@ -726,26 +739,45 @@ def record_local_condition_result(job, result):
                     'rules': evaluation.get('rules', [])})
     snapshot['local_condition_history'] = history[-50:]
     occurrence.snapshot = snapshot
-    if evaluation['state'] == 'met':
-        rows = output.get('updates') if isinstance(output.get('updates'), list) else []
-        statuses = [row.get('status') for row in rows if isinstance(row, dict)]
-        summary = {state: statuses.count(state) for state in sorted(set(statuses))}
-        snapshot['windows_update_result'] = {'job_id': str(job.pk), 'states': summary,
-            'reboot_pending': bool(output.get('reboot_pending')),
-            'coverage_state': 'already_current' if output.get('selection_state') == 'no_updates_available'
-                              else 'installation_result'}
-        occurrence.snapshot = snapshot
-        if 'result_unknown' in statuses:
-            occurrence.status, occurrence.reason = 'blocked', 'windows_update_result_unknown'
-        elif any(state in statuses for state in ('recoverable_failure', 'permanent_failure')):
-            occurrence.status, occurrence.reason = 'failed', 'windows_update_item_failed'
+    cleanup_items = output.get('items') if isinstance(output.get('items'), list) else []
+    cleanup_has_effect = (action_id == 'disk_cleanup' and
+                          (any(isinstance(item, dict) and item.get('status') == 'removed'
+                               for item in cleanup_items)
+                           or (type(output.get('bytes_removed')) is int and output['bytes_removed'] > 0)))
+    cleanup_unknown = action_id == 'disk_cleanup' and output.get('status') == 'result_unknown'
+    if evaluation['state'] == 'met' or cleanup_has_effect or cleanup_unknown:
+        if action_id == 'windows_update_install':
+            rows = output.get('updates') if isinstance(output.get('updates'), list) else []
+            statuses = [row.get('status') for row in rows if isinstance(row, dict)]
+            summary = {state: statuses.count(state) for state in sorted(set(statuses))}
+            snapshot['windows_update_result'] = {'job_id': str(job.pk), 'states': summary,
+                'reboot_pending': bool(output.get('reboot_pending')),
+                'coverage_state': 'already_current' if output.get('selection_state') == 'no_updates_available'
+                                  else 'installation_result'}
+            if 'result_unknown' in statuses:
+                occurrence.status, occurrence.reason = 'blocked', 'windows_update_result_unknown'
+            elif any(state in statuses for state in ('recoverable_failure', 'permanent_failure')):
+                occurrence.status, occurrence.reason = 'failed', 'windows_update_item_failed'
+            else:
+                occurrence.status, occurrence.reason = 'succeeded', (
+                    'already_current' if output.get('selection_state') == 'no_updates_available' else '')
+            audit_metadata = {'windows_update_states': summary}
         else:
-            occurrence.status, occurrence.reason = 'succeeded', (
-                'already_current' if output.get('selection_state') == 'no_updates_available' else '')
+            cleanup_status = output.get('status')
+            snapshot['disk_cleanup_result'] = {'job_id': str(job.pk), 'status': cleanup_status,
+                'bytes_removed': output.get('bytes_removed'), 'free_space_delta_bytes': output.get('free_space_delta_bytes')}
+            if cleanup_status == 'result_unknown':
+                occurrence.status, occurrence.reason = 'blocked', 'disk_cleanup_result_unknown'
+            elif cleanup_status in {'failed', 'partial'}:
+                occurrence.status, occurrence.reason = 'failed', 'disk_cleanup_' + cleanup_status
+            else:
+                occurrence.status, occurrence.reason = 'succeeded', ''
+            audit_metadata = {'disk_cleanup_status': cleanup_status}
+        occurrence.snapshot = snapshot
         occurrence.save(update_fields=['status', 'reason', 'snapshot'])
         _audit_policy(policy, 'occurrence', None, revision, occurrence_id=str(occurrence.pk),
                       endpoint_id=str(occurrence.endpoint_id), status=occurrence.status,
-                      reason=occurrence.reason, job_id=str(job.pk), windows_update_states=summary)
+                      reason=occurrence.reason, job_id=str(job.pk), **audit_metadata)
         return True
     occurrence.job = None
     reason = 'local_condition_' + evaluation['state']
@@ -766,7 +798,8 @@ def record_windows_update_policy_job_failure(job):
     """Close a policy occurrence when the agent cannot return a WUA result envelope."""
     payload = job.payload if isinstance(job.payload, dict) else {}
     context = payload.get('policy_context')
-    if (payload.get('action_id') != 'windows_update_install' or not isinstance(context, dict)
+    action_id = payload.get('action_id')
+    if (action_id not in {'windows_update_install', 'disk_cleanup'} or not isinstance(context, dict)
             or job.status not in {'failed', 'timed_out', 'interrupted', 'cancelled'}):
         return False
     from .models import AutomationOccurrence
@@ -777,17 +810,18 @@ def record_windows_update_policy_job_failure(job):
     policy = IntelligentExecutionPolicy.objects.filter(automation_definition=occurrence.definition).first()
     revision = IntelligentExecutionPolicyRevision.objects.filter(
         policy=policy, revision=occurrence.revision).first() if policy else None
-    if not revision or revision.action_id != 'windows_update_install':
+    if not revision or revision.action_id != action_id:
         raise ValueError('policy_occurrence_revision_invalid')
     error_code = str(job.error_code or '').upper()
     if not re.fullmatch(r'[A-Z0-9_]{1,64}', error_code):
         error_code = ''
     uncertain = job.status in {'timed_out', 'interrupted', 'cancelled'}
     occurrence.status = 'blocked' if uncertain else 'failed'
-    occurrence.reason = ('windows_update_result_unknown' if uncertain
-                         else 'windows_update_agent_failed')
+    prefix = 'disk_cleanup' if action_id == 'disk_cleanup' else 'windows_update'
+    occurrence.reason = (prefix + '_result_unknown' if uncertain
+                         else prefix + '_agent_failed')
     snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
-    snapshot['windows_update_result'] = {
+    snapshot['disk_cleanup_result' if action_id == 'disk_cleanup' else 'windows_update_result'] = {
         'job_id': str(job.pk), 'status': 'result_unknown' if uncertain else 'agent_failed',
         'error_code': error_code, 'recorded_at': timezone.now().isoformat(),
         'reconciliation_required': uncertain,

@@ -139,13 +139,15 @@ public sealed class JobExecutionPolicy
     {
         TimeSpan fallback = IsWindowsUpdateInstall(job)
             ? TimeSpan.FromSeconds(OperationalActions.MaxWindowsUpdateTimeoutSeconds)
+            : IsDiskCleanup(job) ? TimeSpan.FromSeconds(900)
             : job.Type.Equals("install_software", StringComparison.OrdinalIgnoreCase)
             && StrictInt(job.Payload, "schema_version", 1) == 2
                 ? TimeSpan.FromSeconds(1800) : GetDefaultTimeout(job.Type);
         int requested = job.TimeoutSeconds <= 0 ? (int)fallback.TotalSeconds : job.TimeoutSeconds;
         int min = 5;
         int max = job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase)
-            ? IsWindowsUpdateInstall(job) ? OperationalActions.MaxWindowsUpdateTimeoutSeconds : OperationalActions.MaxTimeoutSeconds :
+            ? IsWindowsUpdateInstall(job) ? OperationalActions.MaxWindowsUpdateTimeoutSeconds
+                : IsDiskCleanup(job) ? 900 : OperationalActions.MaxTimeoutSeconds :
             job.Type.Equals("install_software", StringComparison.OrdinalIgnoreCase) && StrictInt(job.Payload, "schema_version", 1) == 2 ? 1800 :
             job.Type.Equals("windows_update_scan", StringComparison.OrdinalIgnoreCase) ? 900 :
             job.Type.Equals("force_inventory", StringComparison.OrdinalIgnoreCase) || job.Type.Equals("collect_software", StringComparison.OrdinalIgnoreCase) ? 300 :
@@ -181,6 +183,15 @@ public sealed class JobExecutionPolicy
             && payload.TryGetProperty("action_id", out var actionId)
             && actionId.ValueKind == JsonValueKind.String
             && actionId.GetString() == "windows_update_install";
+    }
+
+    private static bool IsDiskCleanup(AgentJobRequest job)
+    {
+        JsonElement payload = JsonSerializer.SerializeToElement(job.Payload);
+        return payload.ValueKind == JsonValueKind.Object
+            && payload.TryGetProperty("action_id", out var actionId)
+            && actionId.ValueKind == JsonValueKind.String
+            && actionId.GetString() == "disk_cleanup";
     }
 
     private static void ValidateParameters(AgentJobRequest job)
