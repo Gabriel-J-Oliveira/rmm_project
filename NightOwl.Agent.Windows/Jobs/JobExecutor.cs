@@ -151,10 +151,12 @@ public sealed class JobExecutor
                 script = await ApprovedScripts.ExecuteAsync(config, job, jobToken);
             bool windowsUpdateInstall = job.Type == "operational_action"
                 && GetPayloadString(job, "action_id", "") == "windows_update_install";
+            bool printerProfileOperation = job.Type == "operational_action"
+                && GetPayloadString(job, "action_id", "") == "printer_profile_operation";
             object result = script?.Output ?? (job.Type switch
             {
                 "operational_action" => await RunCollectionAsync("operational_action", () => _operationalActions.Execute(config, job, jobToken),
-                    jobToken, preserveResultAfterCancellation: windowsUpdateInstall),
+                    jobToken, preserveResultAfterCancellation: windowsUpdateInstall || printerProfileOperation),
                 "force_inventory" => await RunCollectionAsync("inventory", () => _collector.BuildCollectPayload(config), jobToken),
                 "collect_disks" => new { disks = await RunCollectionAsync("disks", _collector.GetDisks, jobToken), collected_at = DateTimeOffset.UtcNow },
                 "collect_software" => new { installed_software = await RunCollectionAsync("software", _collector.GetSoftware, jobToken), collected_at = DateTimeOffset.UtcNow },
@@ -202,7 +204,7 @@ public sealed class JobExecutor
             completed = LimitResult(config, job, completed);
             _policy.MarkFinal(config, job, completed);
             await _logger.LogAsync("job.completed", "Job completed.", BuildJobLog(job, completed.Status, "", completed.DurationSeconds, decision.TimeoutSeconds),
-                windowsUpdateInstall && jobToken.IsCancellationRequested ? CancellationToken.None : ct);
+                (windowsUpdateInstall || printerProfileOperation) && jobToken.IsCancellationRequested ? CancellationToken.None : ct);
             return completed;
         }
         catch (Exception) when (job.Type == "configure_telemetry")
@@ -235,6 +237,17 @@ public sealed class JobExecutor
             _policy.MarkFinal(config, job, failed, ex.Message);
             await _logger.LogAsync("job.failed", "Approved script failed.",
                 BuildJobLog(job, failed.Status, ex.Message, failed.DurationSeconds, decision.TimeoutSeconds), CancellationToken.None, "error");
+            return failed;
+        }
+        catch (PrinterOperationFailure ex)
+        {
+            stopwatch.Stop();
+            JobExecutionResult failed = BuildFailure(config, job, started, stopwatch, JobFinalStatuses.Failed,
+                ex.ErrorCode, ex.ErrorCode, ex.ErrorCode);
+            _policy.MarkFinal(config, job, failed, ex.ErrorCode);
+            await _logger.LogAsync("printer.operation.failed", ex.ErrorCode,
+                BuildJobLog(job, failed.Status, ex.ErrorCode, failed.DurationSeconds, decision.TimeoutSeconds),
+                CancellationToken.None, "warning");
             return failed;
         }
         catch (Exception ex)

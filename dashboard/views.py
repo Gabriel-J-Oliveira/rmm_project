@@ -3874,6 +3874,11 @@ def endpoint_detail(request, pk):
     context['can_request_printer_inventory'] = bool(
         context['can_view_printer_inventory'] and printer_user.has_perm('agents.add_agentjob')
     )
+    context['can_manage_printer_operations'] = bool(
+        context['can_view_printer_inventory'] and printer_user.has_perm('agents.add_agentjob')
+        and printer_user.has_perm('agents.change_agentmachine')
+        and printer_user.has_perm('agents.view_printerprofile')
+    )
     context['printer_inventory'] = None
     context['printer_inventory_collected_at'] = None
     context['printer_inventory_received_at'] = None

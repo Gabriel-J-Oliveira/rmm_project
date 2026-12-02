@@ -156,6 +156,23 @@ _actions = [
             'operations', ('manual',), capabilities=('operational_action:gpupdate:1',),
             permissions=('agents.refresh_computer_policy',), risk='medium', confirmation=True, timeout=15,
             icon='refresh-cw', display_in_quick_actions=True),
+    _action('printer_profile_operation', 1, 'Gerenciar fila de impressão',
+            'Aplica ou verifica um perfil de impressão aprovado no endpoint selecionado.',
+            'printers', ('manual',), {
+                'operation': _field('enum', 'Operação', choices=['install', 'update', 'repair', 'remove', 'verify']),
+                'request_id': _field('string', 'Identificador idempotente', minLength=36, maxLength=36,
+                                     pattern=r'^[0-9a-f-]{36}$'),
+                'confirmed_endpoint_id': _field('string', 'UUID confirmado do endpoint', minLength=36, maxLength=36,
+                                                pattern=r'^[0-9a-f-]{36}$'),
+                'profile_snapshot_json': _field('string', 'Snapshot aprovado do perfil', minLength=2, maxLength=16384),
+                'endpoint_machine_id': _field('string', 'Machine ID congelado', minLength=1, maxLength=120),
+                'operator_snapshot': _field('string', 'Operador solicitante', minLength=1, maxLength=150),
+            }, required=('operation', 'request_id', 'confirmed_endpoint_id', 'profile_snapshot_json',
+                         'endpoint_machine_id', 'operator_snapshot'),
+            capabilities=('operational_action:printer_profile_operation:1',),
+            permissions=('agents.change_printerprofile',), risk='high', confirmation=True,
+            timeout=120, idempotency='request_id_and_approved_profile_revision',
+            validator='printer_profile_operation', icon='printer'),
 ]
 
 for action_id, permission, label, icon in (
@@ -218,7 +235,7 @@ CURRENT_ACTIONS = MappingProxyType({item.action_id: item for item in _actions if
 AUTOMATION_ACTIONS = tuple(item for item in _actions if item.available and 'automation' in item.execution_modes)
 OPERATIONAL_ACTIONS = MappingProxyType({item.action_id: item for item in _actions
     if (item.category in ('operations', 'accounts') and item.validator in ('schema', 'approved_script', 'administrative'))
-    or item.action_id == 'windows_update_install'})
+    or item.action_id in {'windows_update_install', 'printer_profile_operation'}})
 
 
 def get_action(action_id, version=None):
@@ -428,6 +445,16 @@ class NativeActionCatalogView(APIView):
                 return {'enabled': False, 'reason': 'endpoint_not_allowed'}
             if not internal_capability(endpoint, 'windows_update_install:1'):
                 return {'enabled': False, 'reason': 'action_capability_unconfirmed'}
+        elif action.action_id == 'printer_profile_operation':
+            from django.conf import settings
+            from .printer_operations import _endpoint_allowed, unreconciled_printer_operation
+            if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
+                return {'enabled': False, 'reason': 'operational_actions_disabled'}
+            allowed, reason = _endpoint_allowed(endpoint)
+            if not allowed:
+                return {'enabled': False, 'reason': reason}
+            if unreconciled_printer_operation(endpoint):
+                return {'enabled': False, 'reason': 'printer_operation_reconciliation_required'}
         elif action.dynamic_capability:
             return {'enabled': False, 'reason': 'action_parameters_required_for_capability'}
         elif action.required_capabilities or action.capability_any_of:

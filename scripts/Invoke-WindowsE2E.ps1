@@ -184,6 +184,28 @@ try {
         Remove-Item Env:NIGHTOWL_E2E_ARTIFACT_DIR -ErrorAction SilentlyContinue
         if ($printerInventoryProcess.ExitCode -ne 0) { throw "Printer inventory browser E2E failed with exit code $($printerInventoryProcess.ExitCode)" }
 
+        # Printer operations are exercised against a synthetic browser/API fixture.
+        # The API is intercepted and the test asserts that no AgentJob is created.
+        $printerOperationsWork = Join-Path $work 'printer-operations-artifacts'
+        $env:NIGHTOWL_E2E_ARTIFACT_DIR = $printerOperationsWork
+        $printerOperationsArguments = @('manage.py', 'test',
+            'agents.test_printer_operations.PrinterOperationBrowserTests.test_endpoint_printer_operation_confirmation_and_mobile_layout',
+            '--testrunner', 'agents.ci_runner.WindowsBrowserE2ERunner', '--noinput', '--verbosity', '2')
+        $printerOperationsProcess = Start-Process -FilePath $python -ArgumentList $printerOperationsArguments -Credential $credential -LoadUserProfile `
+            -WorkingDirectory $env:GITHUB_WORKSPACE -RedirectStandardOutput $out -RedirectStandardError $err -Wait -PassThru
+        Get-Content $out
+        Get-Content $err
+        $printerOperationsImages = Join-Path $printerOperationsWork 'nightowl-printer-operations'
+        $printerOperationsTarget = Join-Path $env:RUNNER_TEMP 'nightowl-printer-operations'
+        New-Item -ItemType Directory -Path $printerOperationsTarget -Force | Out-Null
+        if ($printerOperationsProcess.ExitCode -eq 0) {
+            $images = @(Get-ChildItem -LiteralPath $printerOperationsImages -Filter '*.png' -File -ErrorAction Stop)
+            if ($images.Count -ne 2) { throw 'Printer operations browser test did not produce both desktop/mobile screenshots' }
+            Copy-Item -LiteralPath $images.FullName -Destination $printerOperationsTarget -Force
+        }
+        Remove-Item Env:NIGHTOWL_E2E_ARTIFACT_DIR -ErrorAction SilentlyContinue
+        if ($printerOperationsProcess.ExitCode -ne 0) { throw "Printer operations browser E2E failed with exit code $($printerOperationsProcess.ExitCode)" }
+
         # Asset records are exercised against a real Django live server and
         # isolated synthetic database; no real endpoint or agent is contacted.
         $assetRecordsArguments = @('manage.py', 'test',

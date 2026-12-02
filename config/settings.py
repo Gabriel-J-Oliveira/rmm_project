@@ -478,6 +478,13 @@ NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED = env.bool('NIGHTOWL_OPERATIONAL_ACTIONS_EN
 # Internal Windows service enumeration remains explicitly opt-in on the backend.
 NIGHTOWL_SERVICE_COLLECTION_ENABLED = env.bool('NIGHTOWL_SERVICE_COLLECTION_ENABLED', default=False)
 NIGHTOWL_PRINTER_INVENTORY_ENABLED = env.bool('NIGHTOWL_PRINTER_INVENTORY_ENABLED', default=False)
+NIGHTOWL_PRINTER_OPERATIONS_ENABLED = env.bool('NIGHTOWL_PRINTER_OPERATIONS_ENABLED', default=False)
+try:
+    NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS = parse_endpoint_uuid_allowlist(
+        env.list('NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS', default=[]))
+except ValueError as exc:
+    raise ImproperlyConfigured(
+        'NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS must contain only valid UUIDs.') from exc
 try:
     NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS = parse_endpoint_uuid_allowlist(
         env.list('NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS', default=[]))

@@ -72,6 +72,8 @@ jobs:
           node tests/frontend/test_endpoint_update_channel.cjs
           node --check static/js/endpoint_terminal.js
           node tests/frontend/test_endpoint_terminal_clipboard.cjs
+          node --check static/js/endpoint_printer_operations.js
+          node --check tests/frontend/test_endpoint_printer_operations_e2e.cjs
       - name: Alert policy configuration
         run: |
           node --test tests/frontend/test_alert_policies.cjs
@@ -104,6 +106,7 @@ jobs:
           dashboard.test_software_package_api.SoftwarePackageConcurrencyTests
           agents.test_software_publisher_policy_postgresql.PublisherPolicyPostgreSQLConcurrencyTests
           agents.test_execution_policies.ExecutionPolicyPostgresConcurrencyTests
+          agents.test_printer_operations.PrinterOperationPostgreSQLConcurrencyTests
           --noinput --verbosity 2
 
   windows-e2e:
@@ -232,6 +235,13 @@ jobs:
         with:
           name: printer-inventory-browser-screenshots
           path: ${{ runner.temp }}/nightowl-printer-inventory/*.png
+          if-no-files-found: warn
+      - name: Upload printer operations desktop and mobile screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: printer-operations-desktop-mobile
+          path: ${{ runner.temp }}/nightowl-printer-operations/*.png
           if-no-files-found: warn
       - name: Upload terminal admin desktop and mobile screenshots
         if: always()

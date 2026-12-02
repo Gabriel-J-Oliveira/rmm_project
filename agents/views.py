@@ -2020,6 +2020,7 @@ class AgentJobsResultView(APIView):
         receipt = None
         late_rollback = _is_late_update_rollback_resolution(job, job_status, payload)
         windows_update_late_resolution = False
+        printer_operation_late_resolution = False
         if (job is not None and job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION
                 and isinstance(job.payload, dict)
                 and job.payload.get('action_id') == 'windows_update_install'
@@ -2034,6 +2035,18 @@ class AgentJobsResultView(APIView):
                 and job.status in {AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED,
                                    AgentJob.STATUS_EXPIRED, AgentJob.STATUS_FAILED,
                                    AgentJob.STATUS_CANCELLED})
+        if (job is not None and job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION
+                and isinstance(job.payload, dict)
+                and job.payload.get('action_id') == 'printer_profile_operation'
+                and job_status == AgentJob.STATUS_COMPLETED):
+            from .operational_actions import validate_completion
+            from .printer_operations import can_accept_late_result
+            try:
+                validate_completion(job, _payload_result(payload))
+            except ValueError:
+                return Response({'error': 'action_confirmation_invalid'}, status=400)
+            printer_operation_late_resolution = bool(
+                result_id and can_accept_late_result(job, _payload_result(payload)))
         if result_id:
             receipt = AgentJobResultReceipt.objects.filter(result_id=result_id).select_related('job', 'endpoint').first()
             if receipt:
@@ -2058,6 +2071,7 @@ class AgentJobsResultView(APIView):
                             or _is_update_interrupted_resolution(job, job_status)
                             or late_rollback
                             or windows_update_late_resolution
+                            or printer_operation_late_resolution
                         )
                         and job_status in RESULT_FINAL_STATUSES
                     )
@@ -2161,7 +2175,7 @@ class AgentJobsResultView(APIView):
                     return Response({'error': 'telemetry_confirmation_invalid'}, status=status.HTTP_400_BAD_REQUEST)
             if job.status in RESULT_FINAL_STATUSES and not (
                 _is_update_interrupted_resolution(job, incoming_status) or late_rollback
-                or windows_update_late_resolution
+                or windows_update_late_resolution or printer_operation_late_resolution
             ):
                 logger.info(
                     'job.result.ignored_final_job endpoint_id=%s job_id=%s current_status=%s incoming_status=%s',
