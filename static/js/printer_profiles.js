@@ -129,6 +129,7 @@
         form.elements.port.required = !isUnc;
         form.elements.driver_name.required = preinstalled;
         form.elements.package_id.required = approved;
+        form.elements.architecture.required = form.elements.driver_strategy.value !== 'server_managed';
         if (form.elements.driver_strategy.value === 'server_managed') form.elements.architecture.value = '';
     }
     function saveForm(event) {

@@ -219,9 +219,13 @@ const {chromium} = require('playwright');
         await printerForm.locator('input[name="port"]').fill('9100');
         await printerForm.locator('input[name="driver_name"]').fill('Test Universal Driver');
         await printerForm.locator('[name="driver_strategy"]').selectOption('preinstalled');
+        assert.equal(await printerForm.locator('[name="architecture"]').getAttribute('required'), '',
+            'A preinstalled driver profile requires its target architecture');
+        await printerForm.locator('[name="architecture"]').selectOption('x64');
         const profileCreateResponse = page.waitForResponse(response => response.url().endsWith('/software/printer-profiles/create/') && response.request().method() === 'POST');
         await printerForm.getByRole('button', {name: 'Salvar como nova revisão'}).click();
-        assert.equal((await profileCreateResponse).status(), 200);
+        const createdProfile = await profileCreateResponse;
+        assert.equal(createdProfile.status(), 200, 'Profile create response: ' + await createdProfile.text());
         await printerProfileGrid.getByRole('button', {name: 'Desktop Test Queue'}).waitFor();
         await page.screenshot({path: path.join(out, 'printer-profiles-desktop.png'), fullPage: true});
         assert.equal(await page.locator('[data-printer-profile-approve]').count(), 0,
