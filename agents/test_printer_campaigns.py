@@ -22,6 +22,7 @@ DEFAULT_SETTINGS = {
     'NIGHTOWL_PRINTER_CAMPAIGNS_DISPATCH_ENABLED': True,
     'NIGHTOWL_PRINTER_CAMPAIGNS_DRY_RUN': False,
     'NIGHTOWL_PRINTER_CAMPAIGNS_GLOBAL_CONCURRENCY': 25,
+    'NIGHTOWL_PRINTER_CAMPAIGNS_VERIFICATION_CONCURRENCY': 5,
     'NIGHTOWL_PRINTER_CAMPAIGNS_DEFAULT_CONCURRENCY': 5,
     'NIGHTOWL_PRINTER_CAMPAIGNS_ADMISSION_PER_ROUND': 25,
     'NIGHTOWL_PRINTER_CAMPAIGNS_OFFLINE_DAYS': 7,
@@ -43,6 +44,21 @@ def _approved_unc_profile(actor):
         })
     approve_printer_profile_revision(actor, profile.pk, revision.revision, 'Synthetic approval')
     return profile, revision
+
+
+def _valid_pending_install_result(job, endpoint):
+    params = job.payload['parameters']
+    snapshot = json.loads(params['profile_snapshot_json'])
+    queue_name = snapshot['configuration']['connection']['path']
+    observation = {'observation': 'absent', 'context': 'service', 'session_effectiveness': 'unavailable',
+        'queue': None, 'port': None}
+    return {'machine_id': endpoint.machine_id, 'output': {
+        'schema_version': 2, 'action_id': 'printer_profile_operation', 'action_version': 2,
+        'success': True, 'machine_id': endpoint.machine_id, 'profile_id': snapshot['profile_id'],
+        'revision': snapshot['revision'], 'configuration_sha256': snapshot['configuration_sha256'],
+        'operation': params['operation'], 'state': 'pending_install', 'queue_name': queue_name,
+        'changed': True, 'requires_logon': True, 'error_code': '',
+        'evidence': {'before': observation, 'after': observation}}}
 
 
 @override_settings(**DEFAULT_SETTINGS)
@@ -126,6 +142,24 @@ class PrinterCampaignServiceTests(TestCase):
         self.assertFalse(AgentJob.objects.exists())
         self.assertFalse(PrinterOperationCampaignAttempt.objects.exists())
 
+    def test_dispatch_disabled_still_reconciles_existing_terminal_job(self):
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
+            campaign, _ = self.create_campaign()
+            process_printer_campaigns(dry_run=False)
+            target = campaign.targets.get()
+            job = target.current_job
+            job.status = AgentJob.STATUS_COMPLETED
+            job.result = _valid_pending_install_result(job, self.machine)
+            job.save(update_fields=['status', 'result'])
+            with override_settings(NIGHTOWL_PRINTER_CAMPAIGNS_ENABLED=False,
+                    NIGHTOWL_PRINTER_CAMPAIGNS_DISPATCH_ENABLED=False):
+                result = process_printer_campaigns(dry_run=False)
+        target.refresh_from_db()
+        self.assertFalse(result['enabled'])
+        self.assertEqual(target.state, PrinterOperationCampaignTarget.STATE_PENDING_INSTALL)
+        self.assertIsNone(target.current_job_id)
+        self.assertEqual(AgentJob.objects.count(), 1)
+
     def test_pause_cancels_unsent_materialized_job_without_counting_dispatch(self):
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
             campaign, _ = self.create_campaign()
@@ -140,6 +174,31 @@ class PrinterCampaignServiceTests(TestCase):
         self.assertIsNone(target.current_job_id)
         self.assertEqual(target.state, PrinterOperationCampaignTarget.STATE_READY)
         self.assertEqual(target.dispatched_count, 0)
+
+    def test_resume_rematerializes_pre_dispatch_cancel_without_retry_budget(self):
+        from .printer_campaigns import printer_campaign_retry_dispatch_authorized
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
+            campaign, _ = self.create_campaign()
+            process_printer_campaigns(dry_run=False)
+            target = campaign.targets.get()
+            first_job = target.current_job
+            control_printer_campaign(self.operator, campaign.pk, 'pause', 'Pause before agent pull')
+            control_printer_campaign(self.operator, campaign.pk, 'resume', 'Resume without execution retry')
+            result = process_printer_campaigns(dry_run=False)
+            from .printer_campaigns import validate_printer_campaign_job_for_dispatch
+            target.refresh_from_db()
+            validate_printer_campaign_job_for_dispatch(target.current_job)
+        target.refresh_from_db()
+        attempts = list(target.attempts.order_by('ordinal'))
+        self.assertEqual(result['admitted'], 1)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0].reason_code, 'campaign_paused_before_dispatch')
+        self.assertTrue(attempts[1].result_snapshot['rematerialization'])
+        self.assertEqual(attempts[1].result_snapshot['previous_job_id'], str(first_job.pk))
+        self.assertEqual(target.retry_count, 0)
+        self.assertEqual(target.materialized_count, 2)
+        self.assertEqual(target.dispatched_count, 0)
+        self.assertTrue(printer_campaign_retry_dispatch_authorized(attempts[1]))
 
     def test_cancel_keeps_sent_job_under_observation(self):
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
@@ -207,6 +266,130 @@ class PrinterCampaignServiceTests(TestCase):
         self.assertEqual(verify.payload['parameters']['operation'], 'verify')
         self.assertEqual(verify.job_type, AgentJob.TYPE_OPERATIONAL_ACTION)
         self.assertEqual(target.state, PrinterOperationCampaignTarget.STATE_PENDING_INSTALL)
+
+    def test_terminal_verification_job_is_reconciled_even_after_campaign_completed(self):
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
+            campaign, _ = self.create_campaign()
+            target = campaign.targets.get()
+            target.state = PrinterOperationCampaignTarget.STATE_PENDING_INSTALL
+            target.save(update_fields=['state', 'updated_at'])
+            campaign.state = PrinterOperationCampaign.STATE_COMPLETED
+            campaign.save(update_fields=['state'])
+            verify = queue_campaign_verification(self.operator, campaign.pk, target.pk, str(uuid.uuid4()))
+            AgentJob.objects.filter(pk=verify.pk).update(status=AgentJob.STATUS_FAILED,
+                error_code='SYNTHETIC_VERIFICATION_FAILURE')
+            process_printer_campaigns(dry_run=False)
+        target.refresh_from_db()
+        attempt = target.attempts.get(job=verify)
+        self.assertIsNone(target.current_job_id)
+        self.assertEqual(target.state, PrinterOperationCampaignTarget.STATE_PENDING_INSTALL)
+        self.assertEqual(target.reason_code, 'SYNTHETIC_VERIFICATION_FAILURE')
+        self.assertEqual(attempt.reason_code, 'SYNTHETIC_VERIFICATION_FAILURE')
+
+    def test_conflicting_receipt_prevents_success_and_clean_late_ack_reconciles(self):
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
+            campaign, _ = self.create_campaign()
+            process_printer_campaigns(dry_run=False)
+            target = campaign.targets.get()
+            job = target.current_job
+            job.status = AgentJob.STATUS_COMPLETED
+            job.result = _valid_pending_install_result(job, self.machine)
+            job.save(update_fields=['status', 'result'])
+            receipt = AgentJobResultReceipt.objects.create(result_id='printer-campaign-conflict-ack',
+                job=job, endpoint=self.machine, payload_sha256='b' * 64,
+                first_payload={'status': AgentJob.STATUS_FAILED}, conflict_count=1,
+                last_conflict_at=timezone.now())
+            target.last_result_snapshot = {'preserved': 'earlier-evidence'}
+            target.save(update_fields=['last_result_snapshot'])
+            process_printer_campaigns(dry_run=False)
+        target.refresh_from_db()
+        attempt = target.attempts.get(job=job)
+        receipt.refresh_from_db()
+        self.assertEqual(target.state, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE)
+        self.assertEqual(target.last_result_snapshot, {'preserved': 'earlier-evidence'})
+        self.assertEqual(attempt.reason_code, 'conflicting_result_receipt')
+        self.assertEqual(receipt.first_payload, {'status': AgentJob.STATUS_FAILED})
+
+        clean_endpoint, _ = self.make_endpoint('CLEAN-LATE-ACK-PRINTER')
+        clean_allowlist = (str(clean_endpoint.pk),)
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=clean_allowlist):
+            clean_campaign, _ = self.create_campaign([clean_endpoint.pk])
+            process_printer_campaigns(dry_run=False)
+            clean_target = clean_campaign.targets.get()
+            late_job = clean_target.current_job
+            late_job.status = AgentJob.STATUS_TIMED_OUT
+            late_job.dispatched_at = timezone.now()
+            late_job.finished_at = timezone.now()
+            late_job.save(update_fields=['status', 'dispatched_at', 'finished_at'])
+            process_printer_campaigns(dry_run=False)
+            clean_target.refresh_from_db()
+            self.assertEqual(clean_target.state, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE)
+            self.assertIsNone(clean_target.current_job_id)
+            late_job.refresh_from_db()
+            late_job.status = AgentJob.STATUS_COMPLETED
+            late_job.result = _valid_pending_install_result(late_job, clean_endpoint)
+            late_job.save(update_fields=['status', 'result'])
+            process_printer_campaigns(dry_run=False)
+        clean_target.refresh_from_db()
+        self.assertEqual(clean_target.state, PrinterOperationCampaignTarget.STATE_PENDING_INSTALL)
+        self.assertIsNone(clean_target.current_job_id)
+
+    def test_verification_request_replay_is_idempotent_before_active_job_conflict(self):
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
+            campaign, _ = self.create_campaign()
+            target = campaign.targets.get()
+            target.state = PrinterOperationCampaignTarget.STATE_INCONCLUSIVE
+            target.save(update_fields=['state', 'updated_at'])
+            request_id = str(uuid.uuid4())
+            first = queue_campaign_verification(self.operator, campaign.pk, target.pk, request_id)
+            replay = queue_campaign_verification(self.operator, campaign.pk, target.pk, request_id)
+            self.assertEqual(first.pk, replay.pk)
+            with self.assertRaisesRegex(PrinterCampaignError, 'printer_campaign_request_id_conflict'):
+                queue_campaign_verification(self.operator, campaign.pk, uuid.uuid4(), request_id)
+
+    def test_campaign_frozen_admission_limit_is_honored_after_runtime_limit_changes(self):
+        endpoints = [self.machine]
+        for index in range(2):
+            endpoint, _ = self.make_endpoint(f'FROZEN-ADMISSION-{index}')
+            endpoints.append(endpoint)
+        allow = tuple(str(endpoint.pk) for endpoint in endpoints)
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=allow,
+                NIGHTOWL_PRINTER_CAMPAIGNS_ADMISSION_PER_ROUND=2):
+            campaign, _ = self.create_campaign([endpoint.pk for endpoint in endpoints], concurrency=5)
+        self.assertEqual(campaign.admission_limit, 2)
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=allow,
+                NIGHTOWL_PRINTER_CAMPAIGNS_ADMISSION_PER_ROUND=25):
+            result = process_printer_campaigns(dry_run=False)
+        self.assertEqual(result['admitted'], 2)
+        self.assertEqual(campaign.targets.filter(state=PrinterOperationCampaignTarget.STATE_QUEUED).count(), 2)
+
+    def test_read_only_verification_has_separate_bounded_slots_and_endpoint_exclusion(self):
+        second, _ = self.make_endpoint('VERIFY-SECOND-PRINTER')
+        third, _ = self.make_endpoint('VERIFY-THIRD-PRINTER')
+        allow = (str(self.machine.pk), str(second.pk), str(third.pk))
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=allow,
+                NIGHTOWL_PRINTER_CAMPAIGNS_VERIFICATION_CONCURRENCY=1):
+            campaign, _ = self.create_campaign([self.machine.pk, second.pk, third.pk], concurrency=1)
+            first_target = campaign.targets.get(endpoint_uuid_snapshot=self.machine.pk)
+            second_target = campaign.targets.get(endpoint_uuid_snapshot=second.pk)
+            third_target = campaign.targets.get(endpoint_uuid_snapshot=third.pk)
+            for target in (first_target, second_target):
+                target.state = PrinterOperationCampaignTarget.STATE_INCONCLUSIVE
+                target.save(update_fields=['state', 'updated_at'])
+            verify = queue_campaign_verification(self.operator, campaign.pk, first_target.pk, str(uuid.uuid4()))
+            with self.assertRaisesRegex(ValueError, 'printer_verification_concurrency_limit'):
+                queue_campaign_verification(self.operator, campaign.pk, second_target.pk, str(uuid.uuid4()))
+            with self.assertRaisesRegex(ValueError, 'printer_operation_reconciliation_required|job_conflict'):
+                create_printer_operation_job(self.operator, self.machine.pk, self.profile.pk, 1,
+                    'install', str(uuid.uuid4()), str(self.machine.pk))
+            result = process_printer_campaigns(dry_run=False)
+        first_target.refresh_from_db(); second_target.refresh_from_db()
+        third_target.refresh_from_db()
+        self.assertEqual(verify.payload['parameters']['operation'], 'verify')
+        self.assertEqual(first_target.state, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE)
+        self.assertEqual(second_target.state, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE)
+        self.assertEqual(third_target.state, PrinterOperationCampaignTarget.STATE_QUEUED)
+        self.assertEqual(result['admitted'], 1)
 
     def test_expired_unsent_job_is_only_retryable_with_no_receipt_and_backoff(self):
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
@@ -296,6 +479,42 @@ class PrinterCampaignPostgresConcurrencyTests(TransactionTestCase):
 
         self.assertEqual(job.payload['parameters']['operation'], 'verify')
         self.assertEqual(job.job_type, AgentJob.TYPE_OPERATIONAL_ACTION)
+
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_concurrent_verification_replays_materialize_one_job(self):
+        from concurrent.futures import ThreadPoolExecutor
+        operator = get_user_model().objects.create_superuser('printer-campaign-verify-replay-pg')
+        profile, revision = _approved_unc_profile(operator)
+        endpoint, _token = AgentMachine.create_with_token(hostname='VERIFY-REPLAY-PRINTER-PG',
+            machine_id=str(uuid.uuid4()), status=AgentMachine.STATUS_ONLINE)
+        endpoint.last_seen_at = timezone.now()
+        endpoint.save(update_fields=['last_seen_at', 'updated_at'])
+        InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname, collected_at=timezone.now(),
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                'agent_version': endpoint.agent_version,
+                'agent': {'capabilities': ['jobs_protocol_v2', 'operational_action:printer_profile_operation:2']}})
+        allowlist = (str(endpoint.pk),)
+        with override_settings(**DEFAULT_SETTINGS, NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=allowlist):
+            campaign, _ = create_printer_campaign(operator, request_id=str(uuid.uuid4()),
+                profile_id=profile.pk, revision=revision.revision, operation='install',
+                endpoint_ids=[str(endpoint.pk)], confirmation=True, reason='PostgreSQL idempotency regression')
+            target = campaign.targets.get()
+            target.state = PrinterOperationCampaignTarget.STATE_INCONCLUSIVE
+            target.save(update_fields=['state', 'updated_at'])
+            request_id = str(uuid.uuid4())
+            def request_verification():
+                close_old_connections()
+                try:
+                    return str(queue_campaign_verification(operator, campaign.pk, target.pk, request_id).pk)
+                finally:
+                    close_old_connections()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                job_ids = list(pool.map(lambda _item: request_verification(), range(2)))
+        self.assertEqual(job_ids[0], job_ids[1])
+        self.assertEqual(AgentJob.objects.filter(endpoint=endpoint,
+            correlation_id=request_id).count(), 1)
+        self.assertEqual(PrinterOperationCampaignAttempt.objects.filter(target=target,
+            request_id=request_id).count(), 1)
 
     @skipUnlessDBFeature('has_select_for_update')
     def test_concurrent_campaign_rounds_admit_each_target_once_under_shared_lock(self):

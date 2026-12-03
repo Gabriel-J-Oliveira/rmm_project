@@ -207,12 +207,18 @@ def create_printer_operation_job(operator, endpoint_id, profile_id, revision, op
                 or existing.payload.get('parameters') != params):
             raise ValueError('request_id_conflict')
         return existing
-    limit = printer_campaign_limits()['global_concurrency']
-    active_printer_jobs = AgentJob.objects.filter(job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
-        payload__action_id=ACTION_ID, payload__parameters__operation__in=['install', 'update', 'repair', 'remove'],
-        status__in=ACTIVE).count()
-    if active_printer_jobs >= limit:
-        raise ValueError('printer_global_concurrency_limit')
+    campaign_limits = printer_campaign_limits()
+    if operation == 'verify':
+        active_verifications = AgentJob.objects.filter(job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+            payload__action_id=ACTION_ID, payload__parameters__operation='verify', status__in=ACTIVE).count()
+        if active_verifications >= campaign_limits['verification_concurrency']:
+            raise ValueError('printer_verification_concurrency_limit')
+    else:
+        active_printer_jobs = AgentJob.objects.filter(job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+            payload__action_id=ACTION_ID, payload__parameters__operation__in=['install', 'update', 'repair', 'remove'],
+            status__in=ACTIVE).count()
+        if active_printer_jobs >= campaign_limits['global_concurrency']:
+            raise ValueError('printer_global_concurrency_limit')
     allowed, reason = _endpoint_allowed(endpoint)
     if not allowed:
         raise ValueError(reason)
@@ -221,7 +227,12 @@ def create_printer_operation_job(operator, endpoint_id, profile_id, revision, op
     # A read-only verification is the only safe way to reconcile an uncertain
     # mutation. It may run while a conflict receipt exists, but never authorizes
     # a second state-changing operation.
-    if operation != 'verify':
+    if operation == 'verify':
+        # Verification has its own bounded read-only pool, but remains mutually
+        # exclusive with every other active job for the same endpoint.
+        if endpoint.jobs.filter(status__in=ACTIVE).exists():
+            raise ValueError('job_conflict')
+    else:
         assert_no_unreconciled_printer_operation(endpoint)
         if endpoint.jobs.filter(status__in=ACTIVE).exists():
             raise ValueError('job_conflict')

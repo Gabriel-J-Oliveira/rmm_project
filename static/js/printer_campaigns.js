@@ -114,7 +114,19 @@
             loadEndpoints(); loadCampaigns(true);
         }).catch(function (error) { showMessage('Não foi possível criar a campanha: ' + error.message, 'error'); root.querySelector('[data-campaign-create]').disabled = false; });
     }
-    function statusLabel(value) { return String(value || '').replace(/_/g, ' '); }
+    var labels = {
+        scheduled: 'Agendada', running: 'Em execução', paused: 'Pausada', cancel_requested: 'Cancelamento pendente',
+        completed: 'Concluída', cancelled: 'Cancelada', expired: 'Expirada', excluded: 'Excluído', ready: 'Pronto',
+        waiting_online: 'Aguardando endpoint online', waiting_conflict: 'Aguardando resolução de conflito',
+        queued: 'Na fila', sent: 'Enviado', retry_wait: 'Aguardando nova tentativa', pending_install: 'Instalação pendente de logon',
+        pending_remove: 'Remoção pendente de logon', succeeded: 'Concluído', failed: 'Falhou', inconclusive: 'Inconclusivo',
+        blocked: 'Bloqueado', install: 'Instalar', update: 'Atualizar', repair: 'Reparar', remove: 'Remover',
+        verify: 'Verificar', materialized: 'Job preparado', retry_scheduled: 'Nova tentativa agendada'
+    };
+    function statusLabel(value) {
+        var key = String(value || '');
+        return labels[key] || key.replace(/_/g, ' ');
+    }
     function loadCampaigns(showLoading) {
         if (showLoading) setState('Carregando campanhas…');
         return request(page.dataset.printerCampaignListUrl).then(function (data) {
@@ -127,7 +139,7 @@
             setState('');
             list.innerHTML = data.items.map(function (item) {
                 var counts = Object.keys(item.summary || {}).map(function (key) { return '<span>' + esc(item.summary[key]) + ' ' + esc(statusLabel(key)) + '</span>'; }).join('');
-                return '<article class="printer-campaign-card"><button type="button" class="printer-campaign-open" data-printer-campaign-open="' + esc(item.id) + '"><strong>' + esc(item.profile.friendly_name) + '</strong><small>' + esc(item.operation) + ' · ' + esc(item.state) + ' · ' + esc(item.target_count) + ' endpoints</small><span>' + counts + '</span><time>' + esc(new Date(item.scheduled_at).toLocaleString()) + '</time></button></article>';
+                return '<article class="printer-campaign-card"><button type="button" class="printer-campaign-open" data-printer-campaign-open="' + esc(item.id) + '"><strong>' + esc(item.profile.friendly_name) + '</strong><small>' + esc(statusLabel(item.operation)) + ' · ' + esc(statusLabel(item.state)) + ' · ' + esc(item.target_count) + ' endpoints</small><span>' + counts + '</span><time>' + esc(new Date(item.scheduled_at).toLocaleString()) + '</time></button></article>';
             }).join('');
         }).catch(function (error) { list.innerHTML = ''; setState('Falha ao consultar campanhas: ' + error.message, 'error'); });
     }
@@ -153,13 +165,13 @@
                 if (['running', 'scheduled', 'paused'].indexOf(c.state) >= 0) actions += '<button class="refresh-button" data-campaign-action="cancel" data-campaign-id="' + esc(c.id) + '">Cancelar</button>';
             }
             var rows = data.items.map(function (target) {
-                var attempts = target.history.map(function (a) { return '<li>' + esc(a.ordinal) + ': ' + esc(statusLabel(a.outcome)) + ' · ' + esc(a.reason_code || 'sem motivo') + ' · ' + esc(a.created_at) + (a.result ? '<pre>' + esc(JSON.stringify(a.result, null, 2)) + '</pre>' : '') + '</li>'; }).join('');
+                var attempts = target.history.map(function (a) { return '<li>' + esc(a.ordinal) + ': ' + esc(statusLabel(a.outcome)) + ' · ' + esc(a.reason_code ? statusLabel(a.reason_code) : 'sem motivo') + ' · ' + esc(a.created_at) + (a.result ? '<pre>' + esc(JSON.stringify(a.result, null, 2)) + '</pre>' : '') + '</li>'; }).join('');
                 var verify = page.dataset.canRunPrinterCampaigns === 'true' && ['pending_install', 'pending_remove', 'inconclusive'].indexOf(target.state) >= 0
                     ? '<button class="refresh-button" data-campaign-verify="' + esc(target.id) + '" data-campaign-id="' + esc(c.id) + '">Verificar (somente leitura)</button>' : '';
-                return '<tr><td>' + esc(target.hostname) + '<small>' + esc(target.machine_id) + '</small></td><td>' + esc(statusLabel(target.state)) + '<small>' + esc(statusLabel(target.reason_code)) + '</small></td><td>' + esc(target.materialized_count || target.attempts) + ' jobs · ' + esc(target.dispatched_attempts) + ' despachados · ' + esc(target.retry_count) + ' retries</td><td><details><summary>Tentativas</summary><ol>' + (attempts || '<li>Sem tentativas.</li>') + '</ol>' + verify + '</details></td></tr>';
+                return '<tr><td data-label="Endpoint">' + esc(target.hostname) + '<small>' + esc(target.machine_id) + '</small></td><td data-label="Estado e motivo">' + esc(statusLabel(target.state)) + '<small>' + esc(statusLabel(target.reason_code)) + '</small></td><td data-label="Execução">' + esc(target.materialized_count || target.attempts) + ' jobs · ' + esc(target.dispatched_attempts) + ' despachados · ' + esc(target.retry_count) + ' novas tentativas</td><td data-label="Histórico"><details><summary>Tentativas</summary><ol>' + (attempts || '<li>Sem tentativas.</li>') + '</ol>' + verify + '</details></td></tr>';
             }).join('');
             var pageCount = Math.max(1, Math.ceil(data.total / data.page_size));
-            drawer('<div class="printer-campaign-drawer-actions">' + actions + '</div><p>Operação: <strong>' + esc(c.operation) + '</strong> · concorrência ' + esc(c.concurrency_limit) + '</p><div class="printer-campaign-summary">' + Object.keys(c.summary).map(function (k) { return '<span>' + esc(c.summary[k]) + ' ' + esc(statusLabel(k)) + '</span>'; }).join('') + '</div><div class="printer-campaign-table-wrap"><table><thead><tr><th>Endpoint</th><th>Estado e motivo</th><th>Execução</th><th>Histórico</th></tr></thead><tbody>' + rows + '</tbody></table></div><div class="printer-campaign-picker-actions"><button class="refresh-button" type="button" data-campaign-detail-page="' + Math.max(1, detailPage - 1) + '" data-campaign-id="' + esc(c.id) + '" ' + (detailPage <= 1 ? 'disabled' : '') + '>Anterior</button><span>Página ' + detailPage + ' de ' + pageCount + ' · ' + data.total + ' alvos</span><button class="refresh-button" type="button" data-campaign-detail-page="' + Math.min(pageCount, detailPage + 1) + '" data-campaign-id="' + esc(c.id) + '" ' + (detailPage >= pageCount ? 'disabled' : '') + '>Próxima</button></div><p class="printer-campaign-safety-note">Pendente de logon não é sucesso. A verificação executa somente consulta no contexto do serviço e não comprova efetividade na sessão interativa.</p>', c.profile.friendly_name, c.id);
+            drawer('<div class="printer-campaign-drawer-actions">' + actions + '</div><p>Operação: <strong>' + esc(statusLabel(c.operation)) + '</strong> · concorrência ' + esc(c.concurrency_limit) + '</p><div class="printer-campaign-summary">' + Object.keys(c.summary).map(function (k) { return '<span>' + esc(c.summary[k]) + ' ' + esc(statusLabel(k)) + '</span>'; }).join('') + '</div><div class="printer-campaign-table-wrap"><table><thead><tr><th>Endpoint</th><th>Estado e motivo</th><th>Execução</th><th>Histórico</th></tr></thead><tbody>' + rows + '</tbody></table></div><div class="printer-campaign-picker-actions"><button class="refresh-button" type="button" data-campaign-detail-page="' + Math.max(1, detailPage - 1) + '" data-campaign-id="' + esc(c.id) + '" ' + (detailPage <= 1 ? 'disabled' : '') + '>Anterior</button><span>Página ' + detailPage + ' de ' + pageCount + ' · ' + data.total + ' alvos</span><button class="refresh-button" type="button" data-campaign-detail-page="' + Math.min(pageCount, detailPage + 1) + '" data-campaign-id="' + esc(c.id) + '" ' + (detailPage >= pageCount ? 'disabled' : '') + '>Próxima</button></div><p class="printer-campaign-safety-note">Pendente de logon não é sucesso. A verificação executa somente consulta no contexto do serviço e não comprova efetividade na sessão interativa.</p>', c.profile.friendly_name, 'Campanha · ' + statusLabel(c.operation));
         }).catch(function (error) { drawer('<p role="alert">Falha ao carregar campanha: ' + esc(error.message) + '</p>', 'Detalhes indisponíveis', id); });
     }
     root.addEventListener('change', function (event) {

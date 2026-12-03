@@ -27,6 +27,7 @@ Configurações em `config/settings.py`:
 | `NIGHTOWL_PRINTER_CAMPAIGNS_DISPATCH_ENABLED` | `False` | Bloqueia despacho de jobs. |
 | `NIGHTOWL_PRINTER_CAMPAIGNS_DRY_RUN` | `True` | O scheduler relata candidatos sem escrever nem criar jobs. |
 | `NIGHTOWL_PRINTER_CAMPAIGNS_GLOBAL_CONCURRENCY` | `25` | Teto compartilhado para operações individuais e campanhas. |
+| `NIGHTOWL_PRINTER_CAMPAIGNS_VERIFICATION_CONCURRENCY` | `5` | Pool limitado e independente para verificações somente leitura; não ocupa slots de mutação. A exclusão mútua por endpoint permanece. |
 | `NIGHTOWL_PRINTER_CAMPAIGNS_DEFAULT_CONCURRENCY` | `5` | Concorrência padrão por campanha; o piloto pode usar `1`. |
 | `NIGHTOWL_PRINTER_CAMPAIGNS_ADMISSION_PER_ROUND` | `25` | Limite por execução do scheduler. |
 | `NIGHTOWL_PRINTER_CAMPAIGNS_OFFLINE_DAYS` | `7` | Prazo de espera por endpoints offline. |
@@ -48,10 +49,11 @@ Cobertura incluída para prévia de 1.000 endpoints sintéticos, allowlist revog
 
 Validação comparativa local:
 
-- Foco 08D após a correção PostgreSQL: `agents.test_printer_campaigns`: **16 passaram, 2 skips** em SQLite; os skips são testes que exigem `select_for_update` real.
+- Validação local após os ajustes de fechamento: `agents.test_printer_campaigns` + `agents.test_printer_operations`: **40 testes, 5 skips** em SQLite; os skips são testes que exigem `select_for_update` real. A suíte inclui regressões de retomada sem consumo de retry, reconciliação de verificações terminais e ACK tardio, idempotência de verificação, limites congelados e slots independentes de verificação.
 - Antes da correção do lock, `agents.test_printer_campaigns` + `dashboard.test_software_center`: **27 passaram, 2 skips**; `agents.test_printer_operations` + `agents.test_printer_campaigns`: **31 passaram, 3 skips**.
 - Chrome E2E desktop/mobile passou, confirmando prévia, confirmação, ausência de despacho sob configuração padrão e ausência de overflow móvel.
 - `manage.py check`, `makemigrations --check --dry-run`, `git diff --check`, `node --check` e contrato estático JS passaram.
+- O drawer identifica perfil pelo nome amigável, traduz operações/estados e adapta cada coluna da lista de alvos a cartões rotulados em mobile.
 - Main limpa `eb95892`: **1.697 testes, 4 failures, 4 errors, 73 skips**.
 - Branch 08D antes do ajuste PostgreSQL: **1.712 testes, 3 failures, 4 errors, 73 skips** (inclui 15 testes do incremento).
 

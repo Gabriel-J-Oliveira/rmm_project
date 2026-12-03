@@ -19,8 +19,13 @@ assert.match(js, /preflight_snapshot_sha256/);
 assert.match(js, /data-campaign-detail-page/);
 assert.match(js, /Pendente de logon não é sucesso/);
 assert.match(js, /A prévia não materializa jobs/);
+assert.match(js, /scheduled: 'Agendada'/);
+assert.match(js, /install: 'Instalar'/);
+assert.match(js, /Campanha · '\s*\+ statusLabel\(c\.operation\)/);
+assert.match(js, /data-label="Histórico"/);
 assert.doesNotMatch(js, /Math\.random|setInterval|setTimeout/);
 assert.match(css, /\.printer-campaign-list\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
 assert.match(css, /@media\(max-width:760px\).*?\.printer-campaign-list\{grid-template-columns:1fr\}/s);
+assert.match(css, /\.printer-campaign-table-wrap td::before\{content:attr\(data-label\)/);
 
 console.log('Printer campaign UI contract passed.');

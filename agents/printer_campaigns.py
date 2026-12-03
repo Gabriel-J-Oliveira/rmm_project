@@ -40,6 +40,7 @@ def printer_campaign_limits():
     try:
         values = {
             'global_concurrency': int(settings.NIGHTOWL_PRINTER_CAMPAIGNS_GLOBAL_CONCURRENCY),
+            'verification_concurrency': int(settings.NIGHTOWL_PRINTER_CAMPAIGNS_VERIFICATION_CONCURRENCY),
             'default_concurrency': int(settings.NIGHTOWL_PRINTER_CAMPAIGNS_DEFAULT_CONCURRENCY),
             'admission_per_round': int(settings.NIGHTOWL_PRINTER_CAMPAIGNS_ADMISSION_PER_ROUND),
             'offline_days': int(settings.NIGHTOWL_PRINTER_CAMPAIGNS_OFFLINE_DAYS),
@@ -51,6 +52,7 @@ def printer_campaign_limits():
     except (AttributeError, TypeError, ValueError, ZoneInfoNotFoundError):
         raise ImproperlyConfigured('Invalid printer campaign limits.') from None
     if (not 1 <= values['global_concurrency'] <= 25
+            or not 1 <= values['verification_concurrency'] <= 25
             or not 1 <= values['default_concurrency'] <= values['global_concurrency']
             or not 1 <= values['admission_per_round'] <= 25
             or not 1 <= values['offline_days'] <= 30
@@ -487,8 +489,18 @@ def printer_campaign_retry_dispatch_authorized(attempt, now=None):
         return True
     target = attempt.target
     previous = target.attempts.filter(ordinal=attempt.ordinal - 1).first()
-    return bool(previous and previous.outcome == 'retry_scheduled' and previous.retry_after
-        and previous.retry_after <= now and _retry_proof_valid(attempt))
+    if previous and previous.outcome == 'retry_scheduled' and previous.retry_after:
+        return previous.retry_after <= now and _retry_proof_valid(attempt)
+    if (previous and previous.outcome == 'cancelled'
+            and previous.reason_code == 'campaign_paused_before_dispatch'
+            and (attempt.result_snapshot or {}).get('rematerialization') is True):
+        job = previous.job
+        return bool(job and str(job.pk) == str(previous.job_uuid_snapshot)
+            and job.status == AgentJob.STATUS_CANCELLED and not job.dispatched_at and not job.started_at
+            and not previous.dispatched_at
+            and not AgentJobResultReceipt.objects.filter(job=job).exists()
+            and (attempt.result_snapshot or {}).get('previous_job_id') == str(job.pk))
+    return False
 
 
 def validate_printer_campaign_job_for_dispatch(job, now=None):
@@ -567,6 +579,9 @@ def _reconcile_target(target, now):
         _set_target(target, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE, 'campaign_attempt_missing', finish=True, now=now)
         return
     job.refresh_from_db()
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    parameters = payload.get('parameters') if isinstance(payload.get('parameters'), dict) else {}
+    read_only_verify = parameters.get('operation') == 'verify'
     if job.status == AgentJob.STATUS_QUEUED and job.expires_at and job.expires_at <= now:
         job.status = AgentJob.STATUS_EXPIRED
         job.finished_at = now
@@ -578,11 +593,34 @@ def _reconcile_target(target, now):
         if job.status == AgentJob.STATUS_RUNNING and attempt.outcome != 'running':
             attempt.outcome = 'running'
             attempt.save(update_fields=['outcome'])
-        _set_target(target, PrinterOperationCampaignTarget.STATE_RUNNING if job.status == AgentJob.STATUS_RUNNING
-                    else PrinterOperationCampaignTarget.STATE_SENT, now=now)
+        if not read_only_verify:
+            _set_target(target, PrinterOperationCampaignTarget.STATE_RUNNING if job.status == AgentJob.STATUS_RUNNING
+                        else PrinterOperationCampaignTarget.STATE_SENT, now=now)
         return
     if job.status == AgentJob.STATUS_QUEUED:
-        _set_target(target, PrinterOperationCampaignTarget.STATE_QUEUED, now=now)
+        if not read_only_verify:
+            _set_target(target, PrinterOperationCampaignTarget.STATE_QUEUED, now=now)
+        return
+    receipts = list(AgentJobResultReceipt.objects.select_for_update().filter(job=job))
+    conflict = any(row.conflict_count or row.last_conflict_at for row in receipts)
+    if job.status == AgentJob.STATUS_COMPLETED and conflict:
+        # Preserve the receipt's first payload and conflict record. Do not let a
+        # later ACK replace conflicting evidence or turn it into campaign success.
+        conflict_snapshot = {'job_id': str(job.pk), 'job_status': job.status,
+            'receipt_ids': [str(row.pk) for row in receipts], 'receipt_conflict': True,
+            'reconciliation_required': True}
+        attempt.outcome = 'inconclusive'
+        attempt.reason_code = 'conflicting_result_receipt'
+        attempt.reconciled_at = now
+        attempt.result_snapshot = conflict_snapshot
+        attempt.save(update_fields=['outcome', 'reason_code', 'reconciled_at', 'result_snapshot'])
+        if not target.last_result_snapshot:
+            target.last_result_snapshot = conflict_snapshot
+            target.save(update_fields=['last_result_snapshot', 'updated_at'])
+        target.current_job = None
+        target.save(update_fields=['current_job', 'updated_at'])
+        _set_target(target, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE,
+            'conflicting_result_receipt', finish=True, now=now)
         return
     if job.status == AgentJob.STATUS_COMPLETED and _valid_result(job, job.result):
         output = (job.result.get('output') if isinstance(job.result, dict) else {}) or {}
@@ -619,8 +657,6 @@ def _reconcile_target(target, now):
         reason = output.get('error_code') or ('awaiting_interactive_logon' if state in {'pending_install', 'pending_remove'} else '')
         _set_target(target, result_state, reason, finish=result_state == PrinterOperationCampaignTarget.STATE_SUCCEEDED, now=now)
         return
-    receipts = list(AgentJobResultReceipt.objects.select_for_update().filter(job=job))
-    conflict = any(row.conflict_count or row.last_conflict_at for row in receipts)
     if job.status == AgentJob.STATUS_EXPIRED and _schedule_safe_retry(target, attempt, job, now):
         return
     if job.dispatched_at or job.started_at or receipts or conflict:
@@ -642,8 +678,11 @@ def _reconcile_target(target, now):
         attempt.save(update_fields=['outcome', 'reason_code', 'reconciled_at'])
         target.current_job = None
         target.save(update_fields=['current_job', 'updated_at'])
-        _set_target(target, PrinterOperationCampaignTarget.STATE_BLOCKED,
-                    job.error_code or 'dispatch_not_authorized', finish=True, now=now)
+        if read_only_verify:
+            _set_target(target, target.state, job.error_code or 'verification_not_completed', now=now)
+        else:
+            _set_target(target, PrinterOperationCampaignTarget.STATE_BLOCKED,
+                        job.error_code or 'dispatch_not_authorized', finish=True, now=now)
 
 
 def _campaign_done(campaign, now):
@@ -692,29 +731,33 @@ def _cancel_unsent(target, now, *, reason):
 def process_printer_campaigns(*, limit=None, now=None, dry_run=None):
     now = now or timezone.now()
     limits = printer_campaign_limits()
-    if not printer_campaigns_enabled():
-        return {'enabled': False, 'dry_run': True, 'admitted': 0, 'reason': 'campaigns_disabled'}
+    campaigns_enabled = printer_campaigns_enabled()
     if dry_run is None:
         dry_run = bool(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_DRY_RUN', True))
-    cap = min(int(limit or limits['admission_per_round']), limits['admission_per_round'], 25)
+    requested_cap = limits['admission_per_round'] if limit is None else int(limit)
+    cap = min(requested_cap, limits['admission_per_round'], 25)
     if cap < 1:
         raise PrinterCampaignError('printer_campaign_admission_limit_invalid')
     if dry_run:
         candidates = list(PrinterOperationCampaign.objects.filter(state__in=[
             PrinterOperationCampaign.STATE_SCHEDULED, PrinterOperationCampaign.STATE_RUNNING])
             .order_by(F('last_processed_at').asc(nulls_first=True), 'scheduled_at', 'created_at')[:100])
-        return {'enabled': True, 'dry_run': True, 'admitted': 0,
+        return {'enabled': campaigns_enabled, 'dry_run': True, 'admitted': 0,
             'planned': [{'campaign_id': str(c.pk), 'candidate_targets': min(c.targets.filter(
                 state__in=[PrinterOperationCampaignTarget.STATE_READY, PrinterOperationCampaignTarget.STATE_WAITING_ONLINE,
                     PrinterOperationCampaignTarget.STATE_WAITING_CONFLICT, PrinterOperationCampaignTarget.STATE_RETRY_WAIT]).count(), cap)}
                 for c in candidates if c.scheduled_at <= now]}
-    if not printer_campaign_dispatch_enabled():
-        return {'enabled': True, 'dry_run': True, 'admitted': 0, 'reason': 'dispatch_disabled'}
+    dispatch_enabled = printer_campaign_dispatch_enabled()
     lock_printer_scheduler_state()
-    candidates = list(PrinterOperationCampaign.objects.filter(Q(state__in=[
-        PrinterOperationCampaign.STATE_SCHEDULED, PrinterOperationCampaign.STATE_RUNNING,
-        PrinterOperationCampaign.STATE_PAUSED, PrinterOperationCampaign.STATE_CANCEL_REQUESTED])
-        | Q(targets__current_job__status__in=ACTIVE_JOB_STATES)).distinct()
+    pending_reconciliation = (Q(targets__current_job__isnull=False)
+        | Q(targets__state=PrinterOperationCampaignTarget.STATE_INCONCLUSIVE,
+            targets__reason_code='result_reconciliation_required',
+            targets__attempts__job__status=AgentJob.STATUS_COMPLETED))
+    candidate_filter = pending_reconciliation | Q(state=PrinterOperationCampaign.STATE_CANCEL_REQUESTED)
+    if dispatch_enabled:
+        candidate_filter |= Q(state__in=[PrinterOperationCampaign.STATE_SCHEDULED,
+            PrinterOperationCampaign.STATE_RUNNING, PrinterOperationCampaign.STATE_PAUSED])
+    candidates = list(PrinterOperationCampaign.objects.filter(candidate_filter).distinct()
         .order_by(F('last_processed_at').asc(nulls_first=True), 'scheduled_at', 'created_at')
         .values_list('pk', flat=True)[:100])
     active_global = AgentJob.objects.filter(job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
@@ -724,17 +767,34 @@ def process_printer_campaigns(*, limit=None, now=None, dry_run=None):
     admitted = processed = 0
     for campaign in PrinterOperationCampaign.objects.select_for_update().filter(pk__in=candidates).order_by(
             F('last_processed_at').asc(nulls_first=True), 'scheduled_at', 'created_at'):
+        target_query = campaign.targets.select_for_update(of=('self',)).select_related('endpoint', 'current_job')
+        targets = list(target_query.filter(Q(current_job__isnull=False) | Q(state__in=[
+            PrinterOperationCampaignTarget.STATE_QUEUED, PrinterOperationCampaignTarget.STATE_SENT,
+            PrinterOperationCampaignTarget.STATE_RUNNING])).order_by('created_at', 'pk'))
+        late_target_ids = list(campaign.targets.filter(state=PrinterOperationCampaignTarget.STATE_INCONCLUSIVE,
+            reason_code='result_reconciliation_required', attempts__job__status=AgentJob.STATUS_COMPLETED)
+            .values_list('pk', flat=True).distinct())
+        if late_target_ids:
+            present_ids = [target.pk for target in targets]
+            targets.extend(target_query.filter(pk__in=late_target_ids).exclude(pk__in=present_ids)
+                .order_by('created_at', 'pk'))
+            targets.sort(key=lambda target: (target.created_at, str(target.pk)))
+        for target in targets:
+            if (target.current_job is None
+                    and target.state == PrinterOperationCampaignTarget.STATE_INCONCLUSIVE
+                    and target.reason_code == 'result_reconciliation_required'):
+                late_attempt = (target.attempts.filter(outcome='inconclusive',
+                    reason_code='result_reconciliation_required', job__status=AgentJob.STATUS_COMPLETED)
+                    .select_related('job').order_by('-ordinal').first())
+                if late_attempt:
+                    target.current_job = late_attempt.job
+                    target.save(update_fields=['current_job', 'updated_at'])
+            _reconcile_target(target, now)
         if campaign.scheduled_at > now:
             continue
-        if campaign.state == PrinterOperationCampaign.STATE_SCHEDULED:
+        if dispatch_enabled and campaign.state == PrinterOperationCampaign.STATE_SCHEDULED:
             campaign.state, campaign.started_at = PrinterOperationCampaign.STATE_RUNNING, campaign.started_at or now
             campaign.save(update_fields=['state', 'started_at'])
-        targets = list(campaign.targets.select_for_update(of=('self',)).select_related('endpoint', 'current_job')
-            .filter(Q(state__in=[PrinterOperationCampaignTarget.STATE_QUEUED, PrinterOperationCampaignTarget.STATE_SENT,
-                PrinterOperationCampaignTarget.STATE_RUNNING]) | Q(current_job__status__in=ACTIVE_JOB_STATES))
-            .order_by('created_at', 'pk'))
-        for target in targets:
-            _reconcile_target(target, now)
         if campaign.state == PrinterOperationCampaign.STATE_CANCEL_REQUESTED:
             for target in campaign.targets.select_for_update(of=('self',)).select_related('current_job').filter(
                     state=PrinterOperationCampaignTarget.STATE_QUEUED):
@@ -749,6 +809,9 @@ def process_printer_campaigns(*, limit=None, now=None, dry_run=None):
             _campaign_done(campaign, now)
             continue
         if campaign.state != PrinterOperationCampaign.STATE_RUNNING:
+            continue
+        if not dispatch_enabled:
+            _campaign_done(campaign, now)
             continue
         for target in campaign.targets.select_for_update(of=('self',)).select_related('endpoint').filter(
                 state__in=[PrinterOperationCampaignTarget.STATE_WAITING_ONLINE,
@@ -785,8 +848,10 @@ def process_printer_campaigns(*, limit=None, now=None, dry_run=None):
             PrinterOperationCampaignTarget.STATE_SENT, PrinterOperationCampaignTarget.STATE_RUNNING]).count()
         campaign_slots = max(0, campaign.concurrency_limit - active_campaign)
         if campaign_slots and global_slots and admitted < cap:
+            campaign_round_capacity = min(cap - admitted, campaign.admission_limit)
             batch = campaign.targets.select_for_update(of=('self',)).select_related('endpoint').filter(
-                state=PrinterOperationCampaignTarget.STATE_READY).order_by('created_at', 'pk')[:min(campaign_slots, global_slots, cap-admitted)]
+                state=PrinterOperationCampaignTarget.STATE_READY).order_by('created_at', 'pk')[:min(
+                    campaign_slots, global_slots, campaign_round_capacity)]
             for target in batch:
                 endpoint = target.endpoint
                 if not _campaign_authorized(campaign, target, endpoint):
@@ -816,9 +881,17 @@ def process_printer_campaigns(*, limit=None, now=None, dry_run=None):
                     continue
                 ordinal = (target.attempts.order_by('-ordinal').values_list('ordinal', flat=True).first() or 0) + 1
                 prior = target.attempts.filter(outcome='retry_scheduled').order_by('-ordinal').first() if ordinal > 1 else None
+                previous_attempt = target.attempts.order_by('-ordinal').first() if ordinal > 1 else None
+                rematerializing = bool(previous_attempt and previous_attempt.outcome == 'cancelled'
+                    and previous_attempt.reason_code == 'campaign_paused_before_dispatch'
+                    and previous_attempt.job and previous_attempt.job.status == AgentJob.STATUS_CANCELLED
+                    and not previous_attempt.job.dispatched_at and not previous_attempt.job.started_at
+                    and not AgentJobResultReceipt.objects.filter(job=previous_attempt.job).exists())
                 attempt = PrinterOperationCampaignAttempt.objects.create(target=target, ordinal=ordinal,
                     request_id=request_uuid, job=job, job_uuid_snapshot=job.pk, outcome='materialized',
-                    retry_proof=(prior.retry_proof if prior else {}))
+                    retry_proof=(prior.retry_proof if prior else {}),
+                    result_snapshot=({'rematerialization': True,
+                        'previous_job_id': str(previous_attempt.job_uuid_snapshot)} if rematerializing else {}))
                 target.current_job = job
                 target.materialized_count += 1
                 target.save(update_fields=['current_job', 'materialized_count', 'updated_at'])
@@ -832,7 +905,7 @@ def process_printer_campaigns(*, limit=None, now=None, dry_run=None):
         campaign.last_processed_at = now
         campaign.save(update_fields=['last_processed_at'])
         _campaign_done(campaign, now)
-    return {'enabled': True, 'dry_run': False, 'admitted': admitted, 'processed': processed}
+    return {'enabled': campaigns_enabled, 'dry_run': False, 'admitted': admitted, 'processed': processed}
 
 
 @transaction.atomic
@@ -915,6 +988,30 @@ def queue_campaign_verification(actor, campaign_id, target_id, request_id):
     # only the target row here and lock the endpoint explicitly below.
     target = PrinterOperationCampaignTarget.objects.select_for_update(of=('self',)).select_related('endpoint').filter(
         pk=target_id, campaign=campaign).first() if campaign else None
+    existing = AgentJob.objects.filter(job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+        correlation_id=str(request_uuid), created_by=actor.get_username()).first()
+    if existing:
+        attempt = PrinterOperationCampaignAttempt.objects.select_related('target', 'target__campaign').filter(
+            job=existing).first()
+        payload = existing.payload if isinstance(existing.payload, dict) else {}
+        params = payload.get('parameters') if isinstance(payload.get('parameters'), dict) else {}
+        try:
+            job_profile_snapshot = json.loads(params.get('profile_snapshot_json', '{}'))
+        except (TypeError, ValueError):
+            job_profile_snapshot = None
+        if (not campaign or not target or not attempt or attempt.target_id != target.pk
+                or attempt.target.campaign_id != campaign.pk or attempt.request_id != request_uuid
+                or attempt.job_uuid_snapshot != existing.pk or existing.endpoint_id != target.endpoint_uuid_snapshot
+                or payload.get('action_id') != 'printer_profile_operation'
+                or params.get('operation') != 'verify' or params.get('request_id') != str(request_uuid)
+                or params.get('confirmed_endpoint_id') != str(target.endpoint_uuid_snapshot)
+                or params.get('endpoint_machine_id') != target.machine_id_snapshot
+                or params.get('operator_snapshot') != actor.get_username()
+                or job_profile_snapshot != campaign.profile_snapshot
+                or (attempt.result_snapshot or {}).get('verification_only') is not True
+                or (attempt.result_snapshot or {}).get('campaign_operation') != campaign.operation):
+            raise PrinterCampaignError('printer_campaign_request_id_conflict', 409)
+        return existing
     if not target or target.state not in {PrinterOperationCampaignTarget.STATE_PENDING_INSTALL,
             PrinterOperationCampaignTarget.STATE_PENDING_REMOVE, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE}:
         raise PrinterCampaignError('printer_campaign_verification_not_available', 409)
@@ -923,10 +1020,6 @@ def queue_campaign_verification(actor, campaign_id, target_id, request_id):
         raise PrinterCampaignError('printer_campaign_authorization_revoked', 409)
     if endpoint.jobs.filter(status__in=ACTIVE_JOB_STATES).exists():
         raise PrinterCampaignError('endpoint_job_conflict', 409)
-    existing = AgentJob.objects.filter(endpoint=endpoint, job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
-        correlation_id=str(request_uuid), created_by=actor.get_username()).first()
-    if existing:
-        return existing
     job = create_printer_operation_job(actor, endpoint.pk, campaign.profile_id,
         campaign.profile_revision.revision, 'verify', str(request_uuid), str(endpoint.pk))
     ordinal = (target.attempts.order_by('-ordinal').values_list('ordinal', flat=True).first() or 0) + 1
