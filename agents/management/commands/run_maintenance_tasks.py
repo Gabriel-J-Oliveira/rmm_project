@@ -45,6 +45,11 @@ TASKS = [
         'dry_run': True,
         'options': {'limit': 25},
     },
+    {
+        'name': 'process_printer_operation_campaigns',
+        'dry_run': True,
+        'options': {'limit': 25},
+    },
 ]
 
 

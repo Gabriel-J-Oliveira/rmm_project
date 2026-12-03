@@ -258,6 +258,39 @@ const {chromium} = require('playwright');
         await page.screenshot({path: path.join(out, 'printer-profiles-desktop.png'), fullPage: true});
         assert.equal(await page.locator('[data-printer-profile-approve]').count(), 0,
             'Profile list does not present operational or hidden approval actions without opening the draft');
+
+        const printerCampaignRoot = page.locator('[data-printer-campaign-root]');
+        await printerCampaignRoot.scrollIntoViewIfNeeded();
+        await printerCampaignRoot.locator('[data-campaign-profile]').selectOption({label: 'Finance Queue · revisão 1'});
+        await printerCampaignRoot.locator('[data-campaign-endpoint-query]').fill('LAB-PRINTER-CAMPAIGN');
+        await printerCampaignRoot.locator('[data-campaign-endpoint-search]').click();
+        const campaignEndpoint = printerCampaignRoot.locator('[data-campaign-endpoint="' + process.env.NIGHTOWL_E2E_PRINTER_ENDPOINT + '"]');
+        await campaignEndpoint.waitFor();
+        await campaignEndpoint.check();
+        const previewResponse = page.waitForResponse(response => response.url().endsWith('/software/printer-campaigns/preview/') && response.request().method() === 'POST');
+        await printerCampaignRoot.locator('[data-printer-campaign-preview]').click();
+        assert.equal((await previewResponse).status(), 200);
+        assert.match(await printerCampaignRoot.locator('[data-printer-campaign-preview-result]').innerText(), /A prévia não materializa jobs/);
+        assert.match(await printerCampaignRoot.locator('[data-printer-campaign-preview-result]').innerText(), /ready/);
+        await printerCampaignRoot.locator('[data-campaign-confirm-check]').check();
+        await printerCampaignRoot.locator('[data-campaign-reason]').fill('Campanha sintética de validação visual');
+        const campaignCreate = page.waitForResponse(response => response.url().endsWith('/software/printer-campaigns/create/') && response.request().method() === 'POST');
+        await printerCampaignRoot.locator('[data-campaign-create]').click();
+        assert.equal((await campaignCreate).status(), 201);
+        const printerCampaignCard = printerCampaignRoot.locator('[data-printer-campaign-list] [data-printer-campaign-open]');
+        await printerCampaignCard.waitFor();
+        assert.match(await printerCampaignCard.innerText(), /running/);
+        await printerCampaignCard.click();
+        await page.locator('[data-software-drawer]').getByText(/Página 1 de 1 · 1 alvos/).waitFor();
+        await page.screenshot({path: path.join(out, 'printer-campaigns-desktop.png'), fullPage: true});
+        await page.locator('[data-software-drawer-close]').click();
+        await page.setViewportSize({width: 390, height: 844});
+        const campaignColumns = await printerCampaignRoot.locator('[data-printer-campaign-list]').evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
+        assert.equal(campaignColumns, 1, 'Printer campaign cards collapse to one mobile column');
+        const printerCampaignBounds = await page.locator('[data-software-root]').evaluate(node => ({width: node.clientWidth, scroll: node.scrollWidth}));
+        assert.ok(printerCampaignBounds.scroll <= printerCampaignBounds.width + 1,
+            'Printer campaign UI must not overflow horizontally on mobile: ' + JSON.stringify(printerCampaignBounds));
+        await page.screenshot({path: path.join(out, 'printer-campaigns-mobile.png'), fullPage: true});
         await campaignsTab.click();
         await page.keyboard.press('Escape');
 
@@ -316,8 +349,14 @@ const {chromium} = require('playwright');
             'Existing package operations must continue using the authenticated package APIs');
         assert.equal(writes.filter(item => item.path === '/software/printer-profiles/create/').length, 2,
             'RAW and LPR profiles must persist through the authenticated typed profile API');
-        assert.ok(writes.every(item => item.path.startsWith('/software/packages/') || item.path.startsWith('/software/printer-profiles/')),
-            'Central Software mutations must use existing package or typed profile APIs: ' + JSON.stringify(writes));
+        assert.equal(writes.filter(item => item.path === '/software/printer-campaigns/preview/').length, 1,
+            'Printer campaign creation must obtain a fresh server-side eligibility preview');
+        assert.equal(writes.filter(item => item.path === '/software/printer-campaigns/create/').length, 1,
+            'Printer campaigns must use the authenticated explicit-confirmation API');
+        assert.ok(writes.every(item => item.path.startsWith('/software/packages/')
+                || item.path.startsWith('/software/printer-profiles/')
+                || item.path.startsWith('/software/printer-campaigns/')),
+            'Central Software mutations must use existing package, typed profile, or typed campaign APIs: ' + JSON.stringify(writes));
     } finally {
         await browser.close();
     }

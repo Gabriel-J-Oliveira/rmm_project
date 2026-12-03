@@ -52,6 +52,15 @@ def software_center(request):
         'can_edit_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.change_printerprofile'),
         'can_approve_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.approve_printerprofile'),
         'can_revoke_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.revoke_printerprofile'),
+        'can_run_printer_campaigns': request.user.is_superuser or request.user.has_perm('agents.execute_printeroperationcampaign'),
+        'printer_campaigns_enabled': bool(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_ENABLED', False)),
+        'printer_campaign_dispatch_enabled': bool(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_DISPATCH_ENABLED', False)
+            and getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ENABLED', False)
+            and getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)),
+        'printer_campaign_dry_run': bool(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_DRY_RUN', True)),
+        'printer_campaign_default_concurrency': int(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_DEFAULT_CONCURRENCY', 5)),
+        'printer_campaign_global_concurrency': int(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_GLOBAL_CONCURRENCY', 25)),
+        'printer_campaign_timezone': str(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_TIMEZONE', 'America/Sao_Paulo')),
     })
 
 

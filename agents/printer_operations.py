@@ -169,6 +169,10 @@ def validate_printer_dispatch(job, *, creating=False):
     if not allowed:
         raise ValueError(reason)
     _validate_profile_binding(job)
+    # Campaign control and pull share the printer scheduler row lock. This
+    # serializes pause/cancel against the exact instant a campaign job is sent.
+    from .printer_campaigns import validate_printer_campaign_job_for_dispatch
+    validate_printer_campaign_job_for_dispatch(job)
     if endpoint.jobs.filter(status__in=ACTIVE).exclude(pk=job.pk).exists():
         raise ValueError('job_conflict')
 
@@ -185,6 +189,8 @@ def create_printer_operation_job(operator, endpoint_id, profile_id, revision, op
         raise ValueError('printer_request_invalid') from None
     if str(request_uuid) != request_id or operation not in OPERATIONS or confirmed_endpoint_id != str(endpoint_uuid):
         raise ValueError('printer_confirmation_invalid')
+    from .printer_campaigns import lock_printer_scheduler_state, printer_campaign_limits
+    lock_printer_scheduler_state()
     endpoint = AgentMachine.objects.select_for_update().filter(pk=endpoint_uuid).first()
     if endpoint is None:
         raise AgentMachine.DoesNotExist
@@ -201,6 +207,12 @@ def create_printer_operation_job(operator, endpoint_id, profile_id, revision, op
                 or existing.payload.get('parameters') != params):
             raise ValueError('request_id_conflict')
         return existing
+    limit = printer_campaign_limits()['global_concurrency']
+    active_printer_jobs = AgentJob.objects.filter(job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+        payload__action_id=ACTION_ID, payload__parameters__operation__in=['install', 'update', 'repair', 'remove'],
+        status__in=ACTIVE).count()
+    if active_printer_jobs >= limit:
+        raise ValueError('printer_global_concurrency_limit')
     allowed, reason = _endpoint_allowed(endpoint)
     if not allowed:
         raise ValueError(reason)
