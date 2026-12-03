@@ -32,6 +32,7 @@ from dashboard import software_package_views
 from dashboard import software_publisher_views
 from dashboard import software_campaign_views
 from dashboard import printer_profile_views
+from dashboard import printer_campaign_views
 from agents import software_operation_views
 from dashboard import fleet_views
 from dashboard import stable_coverage_views
@@ -174,6 +175,13 @@ urlpatterns = [
     path('software/printer-profiles/<uuid:pk>/revise/', printer_profile_views.printer_profile_revise, name='printer-profile-revise'),
     path('software/printer-profiles/<uuid:pk>/revisions/<int:revision>/approve/', printer_profile_views.printer_profile_approve, name='printer-profile-approve'),
     path('software/printer-profiles/<uuid:pk>/revisions/<int:revision>/revoke/', printer_profile_views.printer_profile_revoke, name='printer-profile-revoke'),
+    path('software/printer-campaigns/endpoints/', printer_campaign_views.printer_campaign_endpoints, name='printer-campaign-endpoints'),
+    path('software/printer-campaigns/preview/', printer_campaign_views.printer_campaign_preview_view, name='printer-campaign-preview'),
+    path('software/printer-campaigns/create/', printer_campaign_views.printer_campaign_create_view, name='printer-campaign-create'),
+    path('software/printer-campaigns/', printer_campaign_views.printer_campaign_list_view, name='printer-campaign-list'),
+    path('software/printer-campaigns/<uuid:campaign_id>/', printer_campaign_views.printer_campaign_detail_view, name='printer-campaign-detail'),
+    path('software/printer-campaigns/<uuid:campaign_id>/<slug:action>/', printer_campaign_views.printer_campaign_action_view, name='printer-campaign-action'),
+    path('software/printer-campaigns/<uuid:campaign_id>/targets/<uuid:target_id>/verify/', printer_campaign_views.printer_campaign_target_verify_view, name='printer-campaign-target-verify'),
     path('policies/alerts/', alert_policy_views.alert_policies, name='alert-policies'),
     path('policies/alerts/<slug:key>/', alert_policy_views.edit_alert_policy, name='alert-policy-edit'),
     path('software-policies/', dashboard_views.software_policies, name='software-policies'),

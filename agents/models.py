@@ -2820,3 +2820,5 @@ from .software_publisher_models import (SoftwarePublisherGrant, SoftwarePublishe
 from .software_campaign_models import (SoftwareDeploymentAttempt, SoftwareDeploymentCampaign,
                                         SoftwareDeploymentSchedulerState, SoftwareDeploymentTarget)
 from .printer_profile_models import PrinterProfile, PrinterProfileRevision
+from .printer_campaign_models import (PrinterOperationCampaign, PrinterOperationCampaignAttempt,
+                                      PrinterOperationCampaignSchedulerState, PrinterOperationCampaignTarget)

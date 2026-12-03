@@ -169,6 +169,10 @@ def validate_printer_dispatch(job, *, creating=False):
     if not allowed:
         raise ValueError(reason)
     _validate_profile_binding(job)
+    # Campaign control and pull share the printer scheduler row lock. This
+    # serializes pause/cancel against the exact instant a campaign job is sent.
+    from .printer_campaigns import validate_printer_campaign_job_for_dispatch
+    validate_printer_campaign_job_for_dispatch(job)
     if endpoint.jobs.filter(status__in=ACTIVE).exclude(pk=job.pk).exists():
         raise ValueError('job_conflict')
 
@@ -185,6 +189,8 @@ def create_printer_operation_job(operator, endpoint_id, profile_id, revision, op
         raise ValueError('printer_request_invalid') from None
     if str(request_uuid) != request_id or operation not in OPERATIONS or confirmed_endpoint_id != str(endpoint_uuid):
         raise ValueError('printer_confirmation_invalid')
+    from .printer_campaigns import lock_printer_scheduler_state, printer_campaign_limits
+    lock_printer_scheduler_state()
     endpoint = AgentMachine.objects.select_for_update().filter(pk=endpoint_uuid).first()
     if endpoint is None:
         raise AgentMachine.DoesNotExist
@@ -201,6 +207,18 @@ def create_printer_operation_job(operator, endpoint_id, profile_id, revision, op
                 or existing.payload.get('parameters') != params):
             raise ValueError('request_id_conflict')
         return existing
+    campaign_limits = printer_campaign_limits()
+    if operation == 'verify':
+        active_verifications = AgentJob.objects.filter(job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+            payload__action_id=ACTION_ID, payload__parameters__operation='verify', status__in=ACTIVE).count()
+        if active_verifications >= campaign_limits['verification_concurrency']:
+            raise ValueError('printer_verification_concurrency_limit')
+    else:
+        active_printer_jobs = AgentJob.objects.filter(job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+            payload__action_id=ACTION_ID, payload__parameters__operation__in=['install', 'update', 'repair', 'remove'],
+            status__in=ACTIVE).count()
+        if active_printer_jobs >= campaign_limits['global_concurrency']:
+            raise ValueError('printer_global_concurrency_limit')
     allowed, reason = _endpoint_allowed(endpoint)
     if not allowed:
         raise ValueError(reason)
@@ -209,7 +227,12 @@ def create_printer_operation_job(operator, endpoint_id, profile_id, revision, op
     # A read-only verification is the only safe way to reconcile an uncertain
     # mutation. It may run while a conflict receipt exists, but never authorizes
     # a second state-changing operation.
-    if operation != 'verify':
+    if operation == 'verify':
+        # Verification has its own bounded read-only pool, but remains mutually
+        # exclusive with every other active job for the same endpoint.
+        if endpoint.jobs.filter(status__in=ACTIVE).exists():
+            raise ValueError('job_conflict')
+    else:
         assert_no_unreconciled_printer_operation(endpoint)
         if endpoint.jobs.filter(status__in=ACTIVE).exists():
             raise ValueError('job_conflict')
