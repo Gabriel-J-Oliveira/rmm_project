@@ -286,6 +286,49 @@ class PrinterCampaignServiceTests(TestCase):
         self.assertEqual(target.reason_code, 'SYNTHETIC_VERIFICATION_FAILURE')
         self.assertEqual(attempt.reason_code, 'SYNTHETIC_VERIFICATION_FAILURE')
 
+    def test_completed_verification_replay_preserves_idempotency_snapshot(self):
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
+            campaign, _ = self.create_campaign()
+            target = campaign.targets.get()
+            target.state = PrinterOperationCampaignTarget.STATE_INCONCLUSIVE
+            target.save(update_fields=['state', 'updated_at'])
+            request_id = str(uuid.uuid4())
+            verify = queue_campaign_verification(self.operator, campaign.pk, target.pk, request_id)
+            verify.status = AgentJob.STATUS_COMPLETED
+            verify.result = _valid_pending_install_result(verify, self.machine)
+            verify.save(update_fields=['status', 'result'])
+            process_printer_campaigns(dry_run=False)
+            attempt = target.attempts.get(job=verify)
+            self.assertTrue(attempt.result_snapshot['verification_only'])
+            self.assertEqual(attempt.result_snapshot['campaign_operation'], campaign.operation)
+            replay = queue_campaign_verification(self.operator, campaign.pk, target.pk, request_id)
+        self.assertEqual(replay.pk, verify.pk)
+        self.assertEqual(AgentJob.objects.filter(correlation_id=request_id).count(), 1)
+
+    def test_expired_read_only_verification_does_not_consume_mutation_retry_budget(self):
+        from agents.printer_campaigns import _reconcile_target
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
+            campaign, _ = self.create_campaign()
+            target = campaign.targets.get()
+            target.state = PrinterOperationCampaignTarget.STATE_PENDING_INSTALL
+            target.save(update_fields=['state', 'updated_at'])
+            verify = queue_campaign_verification(self.operator, campaign.pk, target.pk, str(uuid.uuid4()))
+            verify.expires_at = timezone.now() - timedelta(seconds=1)
+            verify.save(update_fields=['expires_at'])
+            attempt = target.attempts.get(job=verify)
+            target.refresh_from_db()
+            _reconcile_target(target, timezone.now())
+        target.refresh_from_db()
+        attempt.refresh_from_db()
+        campaign.refresh_from_db()
+        self.assertEqual(target.state, PrinterOperationCampaignTarget.STATE_PENDING_INSTALL)
+        self.assertEqual(target.reason_code, 'verification_expired_before_dispatch')
+        self.assertIsNone(target.current_job_id)
+        self.assertEqual(target.retry_count, 0)
+        self.assertEqual(campaign.max_additional_retries, 3)
+        self.assertEqual(attempt.outcome, 'expired')
+        self.assertFalse(attempt.result_snapshot.get('retry_scheduled', True))
+
     def test_conflicting_receipt_prevents_success_and_clean_late_ack_reconciles(self):
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
             campaign, _ = self.create_campaign()

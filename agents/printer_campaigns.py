@@ -570,6 +570,16 @@ def _schedule_safe_retry(target, attempt, job, now):
     return True
 
 
+def _attempt_result_snapshot(attempt, snapshot, *, read_only_verify=False):
+    result = dict(snapshot) if isinstance(snapshot, dict) else {}
+    previous = attempt.result_snapshot if isinstance(attempt.result_snapshot, dict) else {}
+    if read_only_verify:
+        for key in ('verification_only', 'campaign_operation'):
+            if key in previous:
+                result[key] = previous[key]
+    return result
+
+
 def _reconcile_target(target, now):
     job = target.current_job
     if not job:
@@ -612,7 +622,8 @@ def _reconcile_target(target, now):
         attempt.outcome = 'inconclusive'
         attempt.reason_code = 'conflicting_result_receipt'
         attempt.reconciled_at = now
-        attempt.result_snapshot = conflict_snapshot
+        attempt.result_snapshot = _attempt_result_snapshot(attempt, conflict_snapshot,
+            read_only_verify=read_only_verify)
         attempt.save(update_fields=['outcome', 'reason_code', 'reconciled_at', 'result_snapshot'])
         if not target.last_result_snapshot:
             target.last_result_snapshot = conflict_snapshot
@@ -630,7 +641,8 @@ def _reconcile_target(target, now):
         target.last_result_snapshot = {'job_id': str(job.pk), 'status': job.status,
             'operation': job_operation,
             'result': job.result, 'observed_at': now.isoformat()}
-        attempt.result_snapshot = target.last_result_snapshot
+        attempt.result_snapshot = _attempt_result_snapshot(attempt, target.last_result_snapshot,
+            read_only_verify=read_only_verify)
         attempt.reconciled_at = now
         desired_confirmed = ((target.campaign.operation in {'install', 'update', 'repair'} and state == 'verified')
                              or (target.campaign.operation == 'remove' and state in {'removed', 'not_present'}))
@@ -657,7 +669,20 @@ def _reconcile_target(target, now):
         reason = output.get('error_code') or ('awaiting_interactive_logon' if state in {'pending_install', 'pending_remove'} else '')
         _set_target(target, result_state, reason, finish=result_state == PrinterOperationCampaignTarget.STATE_SUCCEEDED, now=now)
         return
-    if job.status == AgentJob.STATUS_EXPIRED and _schedule_safe_retry(target, attempt, job, now):
+    if job.status == AgentJob.STATUS_EXPIRED and read_only_verify and not job.dispatched_at and not job.started_at:
+        attempt.outcome = 'expired'
+        attempt.reason_code = 'verification_expired_before_dispatch'
+        attempt.reconciled_at = now
+        attempt.result_snapshot = _attempt_result_snapshot(attempt, {
+            'job_id': str(job.pk), 'job_status': job.status, 'retry_scheduled': False,
+        }, read_only_verify=True)
+        attempt.save(update_fields=['outcome', 'reason_code', 'reconciled_at', 'result_snapshot'])
+        target.current_job = None
+        target.save(update_fields=['current_job', 'updated_at'])
+        _set_target(target, target.state, 'verification_expired_before_dispatch', now=now)
+        return
+    if (job.status == AgentJob.STATUS_EXPIRED and not read_only_verify
+            and _schedule_safe_retry(target, attempt, job, now)):
         return
     if job.dispatched_at or job.started_at or receipts or conflict:
         target.last_result_snapshot = {'job_id': str(job.pk), 'job_status': job.status,
@@ -666,7 +691,8 @@ def _reconcile_target(target, now):
         attempt.outcome = 'inconclusive'
         attempt.reason_code = 'result_reconciliation_required'
         attempt.reconciled_at = now
-        attempt.result_snapshot = target.last_result_snapshot
+        attempt.result_snapshot = _attempt_result_snapshot(attempt, target.last_result_snapshot,
+            read_only_verify=read_only_verify)
         attempt.save(update_fields=['outcome', 'reason_code', 'reconciled_at', 'result_snapshot'])
         target.current_job = None
         target.save(update_fields=['current_job', 'updated_at'])
