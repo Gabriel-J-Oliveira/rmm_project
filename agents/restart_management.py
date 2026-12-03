@@ -52,13 +52,15 @@ def normalize_parameters(value, *, policy=False):
         ZoneInfo(params['timezone'])
     except (ZoneInfoNotFoundError, TypeError):
         raise ValueError('restart_timezone_invalid') from None
-    if policy and params['mode'] == EndpointRestartIntent.MODE_APPROVAL:
+    if policy and params['mode'] in {EndpointRestartIntent.MODE_APPROVAL, EndpointRestartIntent.MODE_NOTIFY_DEFER}:
         raise ValueError('restart_policy_requires_noninteractive_mode')
     if params['mode'] != EndpointRestartIntent.MODE_INFORM and not policy and not params['confirm_restart']:
         raise ValueError('restart_confirmation_required')
     if params['mode'] == EndpointRestartIntent.MODE_INFORM:
         params['confirm_restart'] = False
         params['maintenance_authorized'] = False
+    elif policy:
+        params['confirm_restart'] = True
     return params
 
 
@@ -126,11 +128,17 @@ def _window_bounds(intent, at):
     end = datetime.combine(local.date(), intent.window_end, tzinfo=zone)
     if end <= start:
         end += timedelta(days=1)
-    if local < start:
-        return start, end
-    if local >= end:
+        if local < datetime.combine(local.date(), intent.window_end, tzinfo=zone):
+            start -= timedelta(days=1)
+            end -= timedelta(days=1)
+        elif local >= end:
+            start += timedelta(days=1)
+            end += timedelta(days=1)
+    elif local >= end:
         start += timedelta(days=1)
         end += timedelta(days=1)
+    elif local < start:
+        return start, end
     return start, end
 
 
@@ -146,6 +154,19 @@ def _within_window(intent, at):
     return start <= local < end
 
 
+def _notice_fits_window(intent, at):
+    start, end = _window_bounds(intent, at)
+    return start <= at < end and at + timedelta(minutes=intent.notice_minutes) <= end \
+        and at + timedelta(minutes=intent.notice_minutes) <= intent.expires_at
+
+
+def _next_window_start(intent, at):
+    start, end = _window_bounds(intent, at)
+    if start <= at < end:
+        start, _ = _window_bounds(intent, end + timedelta(seconds=1))
+    return start.astimezone(datetime_timezone.utc)
+
+
 def _actor_for(intent):
     actor = get_user_model().objects.filter(pk=intent.actor_id).first()
     if (not actor or not actor.is_active or actor.get_username() != intent.actor_snapshot
@@ -153,6 +174,18 @@ def _actor_for(intent):
             or not actor.has_perm('agents.request_endpoint_restart')):
         return None
     return actor
+
+
+def _approver_for(intent):
+    if not intent.approved_by_id:
+        return None
+    user = get_user_model().objects.filter(pk=intent.approved_by_id).first()
+    if (not user or not user.is_active or user.get_username() != intent.approved_by_snapshot
+            or not user.has_perm('agents.add_agentjob')
+            or not user.has_perm('agents.approve_endpoint_restart')
+            or (intent.maintenance_authorized and not user.has_perm('agents.control_endpoint_restart'))):
+        return None
+    return user
 
 
 def _make_job(intent, phase, actor, *, now=None):
@@ -169,9 +202,20 @@ def _make_job(intent, phase, actor, *, now=None):
     action = get_action('windows_restart', 1)
     _assert_no_mutating_conflicts(intent.endpoint)
     sequence = intent.attempts.count() + 1
+    session_snapshot = []
+    if phase == 'execute':
+        data = intent.evidence if isinstance(intent.evidence, dict) else {}
+        session_snapshot = data.get('latest_sessions')
+        if not isinstance(session_snapshot, list) or any(
+                not isinstance(row, dict) or type(row.get('session_id')) is not int
+                or not isinstance(row.get('user_sid'), str) or not row['user_sid']
+                or row.get('state') not in {'active', 'locked', 'connected', 'disconnected'}
+                for row in session_snapshot):
+            raise ValueError('restart_session_identity_unconfirmed')
     context = {'intent_id': str(intent.pk), 'phase': phase, 'sequence': sequence,
                'machine_id': intent.machine_id_snapshot, 'mode': intent.mode,
-               'actor': intent.actor_snapshot}
+               'actor': intent.actor_snapshot, 'session_snapshot': session_snapshot,
+               'expires_at': intent.expires_at.isoformat()}
     payload = {'action_id': 'windows_restart', 'action_version': 1,
                'parameters': _parameters_from_intent(intent), 'restart_context': context}
     if intent.policy_context:
@@ -213,6 +257,46 @@ def _assert_no_mutating_conflicts(endpoint, *, exclude_job_id=None):
     from .disk_cleanup import unresolved_job
     if unresolved_job(endpoint):
         raise ValueError('disk_cleanup_reconciliation_required')
+    from .printer_operations import unreconciled_printer_operation
+    if unreconciled_printer_operation(endpoint, exclude_job_id=exclude_job_id):
+        raise ValueError('printer_operation_reconciliation_required')
+    from .software_campaign_models import SoftwareDeploymentTarget
+    if SoftwareDeploymentTarget.objects.filter(endpoint=endpoint, state__in=[
+            SoftwareDeploymentTarget.STATE_INCONCLUSIVE,
+            SoftwareDeploymentTarget.STATE_REBOOT_PENDING]).exists():
+        raise ValueError('software_operation_reconciliation_required')
+    update_jobs = endpoint.jobs.filter(job_type=AgentJob.TYPE_UPDATE_AGENT)
+    if exclude_job_id:
+        update_jobs = update_jobs.exclude(pk=exclude_job_id)
+    if update_jobs.filter(status__in=(AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT,
+            AgentJob.STATUS_RUNNING, AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED,
+            AgentJob.STATUS_EXPIRED)).exists():
+        raise ValueError('agent_update_reconciliation_required')
+
+
+def has_active_restart(endpoint):
+    return EndpointRestartIntent.objects.filter(endpoint=endpoint, status__in=ACTIVE_INTENTS).exists()
+
+
+def job_mutates_endpoint(job):
+    if job.job_type in {AgentJob.TYPE_INSTALL_SOFTWARE, AgentJob.TYPE_UPDATE_AGENT,
+            AgentJob.TYPE_REPAIR_AGENT, AgentJob.TYPE_UNINSTALL_AGENT, AgentJob.TYPE_RESTART_AGENT,
+            AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY}:
+        return True
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    action = payload.get('action_id')
+    if job.job_type != AgentJob.TYPE_OPERATIONAL_ACTION or action == 'windows_restart':
+        return False
+    if action == 'printer_profile_operation' and (payload.get('parameters') or {}).get('operation') == 'verify':
+        return False
+    if action == 'disk_cleanup' and (payload.get('parameters') or {}).get('mode') == 'preview':
+        return False
+    if action in {'windows_update_install', 'disk_cleanup', 'printer_profile_operation',
+            'start_service', 'stop_service', 'restart_service', 'flush_dns', 'gpupdate',
+            'run_approved_script'}:
+        return True
+    from .administrative_actions import PERMISSIONS
+    return action in PERMISSIONS
 
 
 def _bind_policy_occurrence(intent, job):
@@ -222,7 +306,8 @@ def _bind_policy_occurrence(intent, job):
     context = intent.policy_context
     occurrence = AutomationOccurrence.objects.select_for_update().filter(
         pk=context.get('occurrence_id'), endpoint=intent.endpoint,
-        revision=context.get('revision'), expires_at__gt=timezone.now()).first()
+        revision=context.get('revision'), expires_at=intent.expires_at,
+        expires_at__gt=timezone.now()).first()
     if not occurrence:
         raise ValueError('restart_policy_occurrence_invalid')
     from .execution_policies import IntelligentExecutionPolicyRevision, _policy_action_reason
@@ -269,6 +354,22 @@ def create_restart_intent(user, endpoint_id, value, request_id, *, policy_contex
     endpoint = AgentMachine.objects.select_for_update().filter(pk=endpoint_id).first()
     if not endpoint:
         raise AgentMachine.DoesNotExist
+    policy_occurrence = None
+    if policy_context:
+        from .models import AutomationOccurrence
+        if (not isinstance(policy_context, dict) or set(policy_context) != {
+                'occurrence_id', 'revision', 'expires_at', 'conditions', 'condition_handling'}):
+            raise ValueError('restart_policy_context_invalid')
+        policy_occurrence = AutomationOccurrence.objects.select_for_update().filter(
+            pk=policy_context['occurrence_id'], endpoint=endpoint,
+            revision=policy_context['revision']).first()
+        if (not policy_occurrence or policy_occurrence.expires_at <= timezone.now()
+                or policy_context['expires_at'] != policy_occurrence.expires_at.isoformat()
+                or str(policy_occurrence.pk) != str(request_uuid)):
+            raise ValueError('restart_policy_occurrence_invalid')
+        if (not user.has_perm('agents.add_automationdefinition')
+                or not user.has_perm('agents.execute_policy')):
+            raise PermissionError('restart_policy_authorization_changed')
     allowed, reason = endpoint_allowed(endpoint)
     if not allowed:
         raise ValueError(reason)
@@ -295,7 +396,8 @@ def create_restart_intent(user, endpoint_id, value, request_id, *, policy_contex
         window_timezone=params['timezone'], window_start=time.fromisoformat(params['window_start']),
         window_end=time.fromisoformat(params['window_end']), notice_minutes=params['notice_minutes'],
         defer_minutes=params['defer_minutes'], max_deferrals=params['max_deferrals'],
-        status=status, expires_at=now + timedelta(days=7),
+        status=status, expires_at=(policy_occurrence.expires_at if policy_occurrence
+                                   else now + timedelta(days=7)),
         next_action_at=None)
     _append_evidence(intent, {'at': now.isoformat(), 'event': 'intent_created',
                               'request_id': str(request_uuid), 'policy': bool(policy_context)})
@@ -313,12 +415,14 @@ def create_restart_intent(user, endpoint_id, value, request_id, *, policy_contex
 def validate_job_dispatch(job, *, creating=False):
     payload = job.payload if isinstance(job.payload, dict) else {}
     context = payload.get('restart_context')
-    if not isinstance(context, dict) or set(context) != {'intent_id', 'phase', 'sequence', 'machine_id', 'mode', 'actor'}:
+    if not isinstance(context, dict) or set(context) != {
+            'intent_id', 'phase', 'sequence', 'machine_id', 'mode', 'actor', 'session_snapshot', 'expires_at'}:
         raise ValueError('restart_context_invalid')
     intent = EndpointRestartIntent.objects.select_for_update().filter(pk=context['intent_id']).first()
     if (not intent or intent.endpoint_id != job.endpoint_id or intent.machine_id_snapshot != job.endpoint.machine_id
             or context['machine_id'] != job.endpoint.machine_id or context['mode'] != intent.mode
             or context['actor'] != intent.actor_snapshot or context['phase'] not in {'inspect', 'notify', 'execute'}
+            or context['expires_at'] != intent.expires_at.isoformat()
             or type(context['sequence']) is not int or context['sequence'] < 1):
         raise ValueError('restart_identity_binding_invalid')
     if not creating and job.status not in {AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT}:
@@ -338,9 +442,20 @@ def validate_job_dispatch(job, *, creating=False):
         if intent.status not in {EndpointRestartIntent.STATUS_APPROVED, EndpointRestartIntent.STATUS_NOTIFIED,
                                   EndpointRestartIntent.STATUS_QUEUED}:
             raise ValueError('restart_execution_not_authorized')
-        if intent.mode == EndpointRestartIntent.MODE_WINDOW and not _within_window(intent, timezone.now()):
-            raise ValueError('restart_outside_maintenance_window')
+        if intent.approved_at and not _approver_for(intent):
+            raise ValueError('restart_approver_authorization_changed')
+        if intent.mode == EndpointRestartIntent.MODE_WINDOW and not _notice_fits_window(intent, timezone.now()):
+            raise ValueError('restart_notice_exceeds_authorized_window')
         _assert_no_mutating_conflicts(job.endpoint, exclude_job_id=job.pk)
+    if intent.policy_context:
+        from .models import AutomationOccurrence
+        occurrence = AutomationOccurrence.objects.select_for_update().filter(
+            pk=intent.policy_context.get('occurrence_id'), endpoint=job.endpoint,
+            revision=intent.policy_context.get('revision'), expires_at=intent.expires_at).first()
+        if not occurrence:
+            raise ValueError('restart_policy_occurrence_invalid')
+        from .execution_policies import revalidate_policy_dispatch
+        revalidate_policy_dispatch(job, occurrence)
 
 
 @transaction.atomic
@@ -366,6 +481,24 @@ def process_pending_restart_intents(now=None, limit=20):
         intent.save(update_fields=['status', 'status_reason', 'next_action_at', 'updated_at'])
         _finish_policy_occurrence(intent, 'expired', intent.status_reason)
         _audit(intent, 'endpoint.restart.expired', None, metadata={'job_id': str(job.pk)})
+    awaiting = EndpointRestartIntent.objects.filter(
+        status=EndpointRestartIntent.STATUS_AWAITING_RETURN,
+        reconciliation_expires_at__isnull=False, reconciliation_expires_at__lte=now)
+    for intent in awaiting.select_for_update()[:limit]:
+        intent.status = EndpointRestartIntent.STATUS_INCONCLUSIVE
+        intent.status_reason = 'restart_return_reconciliation_expired'
+        intent.next_action_at = None
+        _append_evidence(intent, {'at': now.isoformat(), 'event': 'return_reconciliation_expired',
+                                  'reconciliation_required': True})
+        intent.save(update_fields=['status', 'status_reason', 'next_action_at', 'evidence', 'updated_at'])
+        attempt = intent.attempts.select_for_update().filter(phase='execute').order_by('-sequence').first()
+        if attempt and attempt.outcome == 'inconclusive':
+            attempt.evidence = {**(attempt.evidence if isinstance(attempt.evidence, dict) else {}),
+                                'return_deadline_elapsed': True}
+            attempt.save(update_fields=['evidence'])
+        _finish_policy_occurrence(intent, 'blocked', intent.status_reason)
+        _audit(intent, 'endpoint.restart.reconciliation_expired', None,
+               metadata={'job_id': str(attempt.job_id) if attempt else ''})
     query = EndpointRestartIntent.objects.filter(
         status__in=(EndpointRestartIntent.STATUS_DEFERRED, EndpointRestartIntent.STATUS_WAITING_WINDOW),
         next_action_at__lte=now, expires_at__gt=now).order_by('next_action_at', 'created_at')
@@ -375,9 +508,8 @@ def process_pending_restart_intents(now=None, limit=20):
         query = query.select_for_update()
     processed = failed = 0
     for intent in query[:limit]:
-        if intent.mode == EndpointRestartIntent.MODE_WINDOW and not _within_window(intent, now):
-            start, _ = _window_bounds(intent, now)
-            intent.next_action_at = start.astimezone(datetime_timezone.utc)
+        if intent.mode == EndpointRestartIntent.MODE_WINDOW and not _notice_fits_window(intent, now):
+            intent.next_action_at = _next_window_start(intent, now)
             intent.status_reason = 'outside_authorized_window'
             intent.save(update_fields=['next_action_at', 'status_reason', 'updated_at'])
             continue
@@ -454,6 +586,8 @@ def reconcile_restart_boot(endpoint, machine_id, last_boot_time, uptime_seconds,
                                   'uptime_seconds': uptime_seconds, 'observed_at': observed_at.isoformat()}}
         attempt.completed_at = observed_at
         attempt.save(update_fields=['outcome', 'evidence', 'completed_at'])
+    intent.reconciliation_expires_at = None
+    intent.save(update_fields=['reconciliation_expires_at', 'updated_at'])
     _finish_policy_occurrence(intent, 'succeeded', 'reboot_confirmed')
     _audit(intent, 'endpoint.restart.confirmed', None,
            metadata={'last_boot_time': boot_at.isoformat(), 'uptime_seconds': uptime_seconds})
@@ -487,6 +621,10 @@ def reconcile_restart_job_failure(job):
         'error_code': str(job.error_code or '')[:64]})
     intent.save(update_fields=['status', 'status_reason', 'next_action_at', 'evidence', 'updated_at'])
     if ambiguous_execute:
+        reconciliation_hours = max(1, min(168, int(getattr(
+            settings, 'NIGHTOWL_WINDOWS_RESTART_RECONCILIATION_HOURS', 24))))
+        intent.reconciliation_expires_at = timezone.now() + timedelta(hours=reconciliation_hours)
+        intent.save(update_fields=['reconciliation_expires_at', 'updated_at'])
         _mark_policy_occurrence_waiting(intent)
     else:
         _finish_policy_occurrence(intent, 'blocked', intent.status_reason)
@@ -566,12 +704,39 @@ def _validate_agent_output(job, output):
                 or not isinstance(evidence.get('sources'), list)
                 or not isinstance(evidence.get('collected_at'), str)):
             raise ValueError('restart_evidence_invalid')
+        if not isinstance(evidence.get('sessions'), list) or any(
+                not isinstance(row, dict) or type(row.get('session_id')) is not int
+                or row.get('state') not in {'active', 'locked', 'connected', 'disconnected', 'no_user'}
+                or (row.get('state') != 'no_user' and not isinstance(row.get('user_sid'), str))
+                for row in evidence.get('sessions', [])):
+            raise ValueError('restart_session_evidence_invalid')
     if context.get('phase') == 'notify':
         if (evidence.get('delivery') not in {'delivered', 'partial', 'failed', 'unknown'}
                 or evidence.get('decision') not in {'restart', 'defer', 'no_response', 'not_applicable'}
-                or not isinstance(evidence.get('sessions'), list)):
+                or not isinstance(evidence.get('sessions'), list)
+                or not isinstance(evidence.get('session_snapshot'), list)
+                or any(not isinstance(row, dict) or type(row.get('session_id')) is not int
+                       or not isinstance(row.get('user_sid'), str) or not row['user_sid']
+                       or row.get('state') != 'active' for row in evidence['session_snapshot'])):
             raise ValueError('restart_notification_evidence_invalid')
+        response_sessions = evidence['sessions']
+        snapshot_ids = {row['session_id'] for row in evidence['session_snapshot']}
+        if (len(snapshot_ids) != len(evidence['session_snapshot'])
+                or {row.get('session_id') for row in response_sessions if isinstance(row, dict)} != snapshot_ids
+                or any(not isinstance(row, dict) or row.get('delivery') not in {'delivered', 'failed', 'unknown'}
+                       for row in response_sessions)
+                or (output['state'] in {'approved', 'deferred'}
+                    and any(row.get('delivery') != 'delivered' for row in response_sessions))):
+            raise ValueError('restart_notification_session_binding_invalid')
     if context.get('phase') == 'execute':
+        if output['state'] == 'reboot_requested':
+            expected_sessions = context.get('session_snapshot')
+            actual_sessions = evidence.get('sessions')
+            if (not isinstance(expected_sessions, list) or not isinstance(actual_sessions, list)
+                    or _session_identity_set(expected_sessions) != _session_identity_set(actual_sessions)
+                    or any(row.get('state') not in {'active', 'locked', 'connected', 'disconnected'}
+                           for row in actual_sessions if isinstance(row, dict))):
+                raise ValueError('restart_session_set_changed')
         if output['state'] == 'reboot_requested' and (
                 evidence.get('force_apps_closed') is not False
                 or evidence.get('machine_id') != job.endpoint.machine_id
@@ -580,6 +745,11 @@ def _validate_agent_output(job, output):
                 or type(evidence.get('uptime_seconds_before')) is not int):
             raise ValueError('restart_execution_evidence_invalid')
     return output
+
+
+def _session_identity_set(rows):
+    return {(row.get('session_id'), row.get('user_sid'), row.get('state'))
+            for row in rows if isinstance(row, dict)}
 
 
 @transaction.atomic
@@ -624,7 +794,8 @@ def reconcile_restart_job(job, result):
         intent.baseline_last_boot_at = _parse_datetime(evidence.get('last_boot_time'))
         intent.baseline_uptime_seconds = evidence.get('uptime_seconds') if type(evidence.get('uptime_seconds')) is int else None
         intent.evidence = {**(intent.evidence or {}), 'latest_reboot_state': evidence['reboot_state'],
-                           'latest_session_state': evidence['session_state']}
+                           'latest_session_state': evidence['session_state'],
+                           'latest_sessions': evidence.get('sessions', [])}
         if intent.mode == EndpointRestartIntent.MODE_INFORM:
             intent.status = EndpointRestartIntent.STATUS_REPORTED
             intent.status_reason = 'information_only'
@@ -648,10 +819,10 @@ def reconcile_restart_job(job, result):
             intent.status = EndpointRestartIntent.STATUS_INCONCLUSIVE
             intent.status_reason = 'interactive_session_state_indeterminate'
             _finish_policy_occurrence(intent, 'blocked', intent.status_reason)
-        elif intent.mode == EndpointRestartIntent.MODE_WINDOW and not _within_window(intent, timezone.now()):
+        elif intent.mode == EndpointRestartIntent.MODE_WINDOW and not _notice_fits_window(intent, timezone.now()):
             intent.status = EndpointRestartIntent.STATUS_WAITING_WINDOW
-            intent.status_reason = 'outside_authorized_window'
-            intent.next_action_at, _ = _window_bounds(intent, timezone.now())
+            intent.status_reason = 'notice_exceeds_authorized_window'
+            intent.next_action_at = _next_window_start(intent, timezone.now())
             _mark_policy_occurrence_waiting(intent)
         elif intent.mode == EndpointRestartIntent.MODE_WINDOW:
             _make_job(intent, 'execute', None)
@@ -661,6 +832,8 @@ def reconcile_restart_job(job, result):
             intent.status = EndpointRestartIntent.STATUS_INCONCLUSIVE
             intent.status_reason = 'restart_mode_unhandled'
     elif phase == 'notify':
+        intent.evidence = {**(intent.evidence if isinstance(intent.evidence, dict) else {}),
+                           'latest_sessions': evidence.get('session_snapshot', [])}
         decision = evidence['decision']
         if output['state'] == 'deferred' or decision == 'defer':
             intent.deferral_count += 1
@@ -691,6 +864,9 @@ def reconcile_restart_job(job, result):
             if type(execution_uptime) is int:
                 intent.baseline_uptime_seconds = execution_uptime
             intent.next_action_at = None
+            reconciliation_hours = max(1, min(168, int(getattr(
+                settings, 'NIGHTOWL_WINDOWS_RESTART_RECONCILIATION_HOURS', 24))))
+            intent.reconciliation_expires_at = timezone.now() + timedelta(hours=reconciliation_hours)
         else:
             intent.status = EndpointRestartIntent.STATUS_INCONCLUSIVE
             intent.status_reason = str(evidence.get('reason') or 'restart_result_unknown')[:80]
@@ -804,13 +980,30 @@ class RestartManagementView(APIView):
         endpoint = AgentMachine.objects.filter(pk=endpoint_id).first()
         if not endpoint:
             return Response({'error': 'endpoint_not_found'}, status=404)
-        rows = EndpointRestartIntent.objects.filter(endpoint=endpoint).order_by('-created_at')[:50]
+        rows = EndpointRestartIntent.objects.filter(endpoint=endpoint).select_related(
+            'approved_by').prefetch_related('attempts__job').order_by('-created_at')[:50]
+        def safe_evidence(value):
+            if not isinstance(value, dict):
+                return {}
+            allowed = {'event', 'at', 'phase', 'state', 'job_id', 'reason', 'decision',
+                       'delivery', 'error_code', 'reconciliation_required', 'return_deadline_elapsed',
+                       'source', 'last_boot_time', 'uptime_seconds', 'observed_at'}
+            return {key: item for key, item in value.items() if key in allowed
+                    and isinstance(item, (str, int, bool, type(None)))}
         return Response({'endpoint_id': str(endpoint.pk), 'machine_id': endpoint.machine_id,
+            'can_approve': request.user.is_active and request.user.has_perm('agents.approve_endpoint_restart'),
+            'can_cancel': request.user.is_active and request.user.has_perm('agents.control_endpoint_restart'),
             'intents': [{'intent_id': str(item.pk), 'request_id': str(item.request_id), 'mode': item.mode,
                          'status': item.status, 'reason': item.reason, 'status_reason': item.status_reason,
                          'deferral_count': item.deferral_count, 'max_deferrals': item.max_deferrals,
                          'next_action_at': item.next_action_at.isoformat() if item.next_action_at else None,
-                         'expires_at': item.expires_at.isoformat(), 'evidence': item.evidence}
+                         'expires_at': item.expires_at.isoformat(),
+                         'approved_by': item.approved_by_snapshot,
+                         'attempts': [{'sequence': attempt.sequence, 'phase': attempt.phase,
+                             'outcome': attempt.outcome, 'created_at': attempt.created_at.isoformat(),
+                             'completed_at': attempt.completed_at.isoformat() if attempt.completed_at else None,
+                             'job_id': str(attempt.job_id), 'evidence': safe_evidence(attempt.evidence)}
+                             for attempt in item.attempts.all()]}
                         for item in rows]})
 
 

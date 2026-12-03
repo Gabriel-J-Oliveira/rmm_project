@@ -2258,6 +2258,7 @@ class EndpointRestartIntent(models.Model):
     status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_QUEUED)
     status_reason = models.CharField(max_length=80, blank=True)
     expires_at = models.DateTimeField()
+    reconciliation_expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
     next_action_at = models.DateTimeField(null=True, blank=True, db_index=True)
     baseline_last_boot_at = models.DateTimeField(null=True, blank=True)
     baseline_uptime_seconds = models.BigIntegerField(null=True, blank=True)

@@ -10,6 +10,8 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
+        # Temporary CI-safe parent until Codex 2's 08D migration 0074 is
+        # integrated; then this dependency must be updated to that migration.
         ('agents', '0073_rc49_printer_profiles'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
@@ -37,6 +39,7 @@ class Migration(migrations.Migration):
                 ('status', models.CharField(choices=[('pending_approval', 'pending_approval'), ('queued', 'queued'), ('notified', 'notified'), ('deferred', 'deferred'), ('waiting_window', 'waiting_window'), ('approved', 'approved'), ('reboot_requested', 'reboot_requested'), ('awaiting_return', 'awaiting_return'), ('reboot_confirmed', 'reboot_confirmed'), ('failed', 'failed'), ('inconclusive', 'inconclusive'), ('cancelled', 'cancelled'), ('expired', 'expired'), ('reported', 'reported')], default='queued', max_length=24)),
                 ('status_reason', models.CharField(blank=True, max_length=80)),
                 ('expires_at', models.DateTimeField()),
+                ('reconciliation_expires_at', models.DateTimeField(blank=True, db_index=True, null=True)),
                 ('next_action_at', models.DateTimeField(blank=True, db_index=True, null=True)),
                 ('baseline_last_boot_at', models.DateTimeField(blank=True, null=True)),
                 ('baseline_uptime_seconds', models.BigIntegerField(blank=True, null=True)),

@@ -1531,6 +1531,9 @@ class AgentJobsPullView(APIView):
         for job in jobs:
             if job.pk in deferred_automation_job_ids:
                 continue
+            from .restart_management import has_active_restart, job_mutates_endpoint
+            if job_mutates_endpoint(job) and has_active_restart(machine):
+                continue
             removal = None
             if job.job_type == AgentJob.TYPE_UNINSTALL_AGENT and job.payload.get('verified_removal') is True:
                 from .agent_removal import removal_block_reason, removal_identity_matches

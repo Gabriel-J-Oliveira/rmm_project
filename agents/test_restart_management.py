@@ -1,5 +1,6 @@
 import uuid
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone as dt_timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -11,7 +12,9 @@ from .models import (AgentJob, AgentMachine, AuditEvent, EndpointRestartAttempt,
 from .native_actions import CURRENT_ACTIONS, OPERATIONAL_ACTIONS, NativeActionCatalogView
 from .restart_management import (approve_restart_intent, cancel_restart_intent,
                                  create_restart_intent, reconcile_restart_boot,
-                                 reconcile_restart_job, reconcile_restart_job_failure)
+                                 reconcile_restart_job, reconcile_restart_job_failure,
+                                 process_pending_restart_intents, _notice_fits_window,
+                                 _assert_no_mutating_conflicts, _validate_agent_output, endpoint_allowed)
 
 
 class RestartManagementTests(TestCase):
@@ -92,7 +95,7 @@ class RestartManagementTests(TestCase):
             'intent_id': str(intent.pk), 'machine_id': self.endpoint.machine_id, 'phase': 'inspect',
             'state': 'observed', 'evidence': {'machine_id': self.endpoint.machine_id,
                 'reboot_state': 'not_pending', 'session_state': 'indeterminate', 'sources': [],
-                'collected_at': timezone.now().isoformat(), 'last_boot_time': timezone.now().isoformat(),
+                'sessions': [], 'collected_at': timezone.now().isoformat(), 'last_boot_time': timezone.now().isoformat(),
                 'uptime_seconds': 50}}
         self.assertTrue(reconcile_restart_job(job, {'output': output}))
         intent.refresh_from_db()
@@ -109,6 +112,7 @@ class RestartManagementTests(TestCase):
             'intent_id': str(intent.pk), 'machine_id': self.endpoint.machine_id, 'phase': 'inspect',
             'state': 'observed', 'evidence': {'machine_id': self.endpoint.machine_id,
                 'reboot_state': 'pending', 'session_state': 'users_present', 'sources': [],
+                'sessions': [{'session_id': 4, 'user_sid': 'S-1-5-21-100', 'state': 'active'}],
                 'collected_at': timezone.now().isoformat(), 'last_boot_time': timezone.now().isoformat(),
                 'uptime_seconds': 900}}
         reconcile_restart_job(inspect_job, {'output': output})
@@ -119,6 +123,46 @@ class RestartManagementTests(TestCase):
         self.assertEqual(execute_job.payload['restart_context']['phase'], 'execute')
         self.assertEqual(execute_job.timeout_seconds, 120)
         self.assertEqual(EndpointRestartAttempt.objects.filter(intent=intent).count(), 2)
+        invalid_result = {'output': {'schema_version': 1, 'action_id': 'windows_restart', 'action_version': 1,
+            'intent_id': str(intent.pk), 'machine_id': self.endpoint.machine_id, 'phase': 'execute',
+            'state': 'reboot_requested', 'evidence': {'machine_id': self.endpoint.machine_id,
+                'requested_at': timezone.now().isoformat(), 'last_boot_time_before': timezone.now().isoformat(),
+                'uptime_seconds_before': 500, 'force_apps_closed': False,
+                'sessions': [{'session_id': 5, 'user_sid': 'S-1-5-21-new', 'state': 'active'}]}}}
+        with self.assertRaisesRegex(ValueError, 'restart_session_set_changed'):
+            _validate_agent_output(execute_job, invalid_result['output'])
+
+    @patch('agents.restart_management.internal_capability', return_value=True)
+    @patch('agents.restart_management.endpoint_allowed', return_value=(True, ''))
+    def test_notify_defer_requires_delivered_response_and_preserves_session_snapshot(self, _capability, _endpoint_allowed):
+        test_settings = SimpleNamespace(NIGHTOOWL_OPERATIONAL_ACTIONS_ENABLED=True,
+            NIGHTOWL_WINDOWS_RESTART_ENABLED=True,
+            NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)],
+            NIGHTOWL_WINDOWS_RESTART_CONCURRENCY=5, NIGHTOWL_JOB_AUTOMATIONS_ENABLED=True)
+        with patch.dict(endpoint_allowed.__globals__, {'settings': test_settings}):
+            intent, inspect_job = self.create('notify_defer')
+            inspect_job.status = AgentJob.STATUS_COMPLETED
+            inspect_job.save(update_fields=['status'])
+            session = {'session_id': 4, 'user_sid': 'S-1-5-21-100', 'state': 'active'}
+            inspect = {'output': {'schema_version': 1, 'action_id': 'windows_restart', 'action_version': 1,
+                'intent_id': str(intent.pk), 'machine_id': self.endpoint.machine_id, 'phase': 'inspect',
+                'state': 'observed', 'evidence': {'machine_id': self.endpoint.machine_id,
+                    'reboot_state': 'pending', 'session_state': 'users_present', 'sessions': [session],
+                    'sources': [], 'collected_at': timezone.now().isoformat(),
+                    'last_boot_time': timezone.now().isoformat(), 'uptime_seconds': 100}}}
+            reconcile_restart_job(inspect_job, inspect)
+            notify_job = intent.attempts.select_related('job').order_by('-sequence').first().job
+            notify_job.status = AgentJob.STATUS_COMPLETED
+            notify_job.save(update_fields=['status'])
+            deferred = {'output': {'schema_version': 1, 'action_id': 'windows_restart', 'action_version': 1,
+                'intent_id': str(intent.pk), 'machine_id': self.endpoint.machine_id, 'phase': 'notify',
+                'state': 'deferred', 'evidence': {'delivery': 'delivered', 'decision': 'defer',
+                    'sessions': [{'session_id': 4, 'delivery': 'delivered'}], 'session_snapshot': [session]}}}
+            reconcile_restart_job(notify_job, deferred)
+            intent.refresh_from_db()
+            self.assertEqual(intent.status, EndpointRestartIntent.STATUS_DEFERRED)
+            self.assertEqual(intent.deferral_count, 1)
+            self.assertEqual(intent.evidence['latest_sessions'], [session])
 
     @patch('agents.restart_management.internal_capability', return_value=True)
     def test_cancel_is_audited_and_cannot_undo_a_requested_restart(self, _capability):
@@ -151,6 +195,37 @@ class RestartManagementTests(TestCase):
         intent.refresh_from_db()
         self.assertEqual(intent.status, EndpointRestartIntent.STATUS_CONFIRMED)
         self.assertEqual(intent.evidence['history'][-1]['source'], 'authenticated_inventory_collection')
+        self.assertIsNone(intent.reconciliation_expires_at)
+
+    def test_notice_grace_must_fit_window_and_frozen_deadline(self):
+        from types import SimpleNamespace
+        intent = SimpleNamespace(window_timezone='UTC', window_start=time(19, 0),
+            window_end=time(23, 0), notice_minutes=15,
+            expires_at=datetime(2026, 12, 4, 0, 0, tzinfo=dt_timezone.utc))
+        self.assertFalse(_notice_fits_window(intent,
+            datetime(2026, 12, 3, 22, 50, tzinfo=dt_timezone.utc)))
+        self.assertTrue(_notice_fits_window(intent,
+            datetime(2026, 12, 3, 20, 0, tzinfo=dt_timezone.utc)))
+        intent.expires_at = datetime(2026, 12, 3, 20, 10, tzinfo=dt_timezone.utc)
+        self.assertFalse(_notice_fits_window(intent,
+            datetime(2026, 12, 3, 20, 0, tzinfo=dt_timezone.utc)))
+
+    def test_awaiting_return_expires_to_inconclusive_without_reboot_retry(self):
+        now = timezone.now()
+        intent = EndpointRestartIntent.objects.create(endpoint=self.endpoint,
+            machine_id_snapshot=self.endpoint.machine_id, request_id=uuid.uuid4(),
+            actor=self.user, actor_snapshot=self.user.get_username(), mode='authorized_window',
+            reason='Synthetic reconciliation expiry', maintenance_authorized=True,
+            status=EndpointRestartIntent.STATUS_AWAITING_RETURN,
+            expires_at=now - timedelta(days=1), reconciliation_expires_at=now - timedelta(seconds=1),
+            reboot_requested_at=now - timedelta(days=1))
+        result = process_pending_restart_intents(now=now)
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, EndpointRestartIntent.STATUS_INCONCLUSIVE)
+        self.assertEqual(intent.status_reason, 'restart_return_reconciliation_expired')
+        self.assertEqual(result['processed'], 0)
+        self.assertFalse(EndpointRestartIntent.objects.filter(status__in={
+            EndpointRestartIntent.STATUS_AWAITING_RETURN}).exclude(pk=intent.pk).exists())
 
     def test_execute_timeout_waits_for_authenticated_boot_reconciliation(self):
         requested = timezone.now()
@@ -168,10 +243,13 @@ class RestartManagementTests(TestCase):
             created_by=intent.actor_snapshot, correlation_id='synthetic-restart-timeout', timeout_seconds=120,
             status=AgentJob.STATUS_TIMED_OUT, error_code='JOB_TIMEOUT')
         attempt = EndpointRestartAttempt.objects.create(intent=intent, job=job, sequence=1, phase='execute')
+        frozen_deadline = intent.expires_at
         self.assertTrue(reconcile_restart_job_failure(job))
         intent.refresh_from_db()
         attempt.refresh_from_db()
         self.assertEqual(intent.status, EndpointRestartIntent.STATUS_AWAITING_RETURN)
+        self.assertEqual(intent.expires_at, frozen_deadline)
+        self.assertGreater(intent.reconciliation_expires_at, timezone.now())
         self.assertEqual(attempt.outcome, 'inconclusive')
         self.assertFalse(reconcile_restart_boot(self.endpoint, self.endpoint.machine_id,
             (requested - timedelta(minutes=2)).isoformat(), 15))

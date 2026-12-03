@@ -767,6 +767,9 @@ def validate_scheduled_dispatch(job):
     if action is None or action.action_id != action_id or job.job_type != expected_job_type:
         raise ValueError('automation_action_version_unavailable')
     payload=validate_payload(action_id,occurrence.snapshot.get('payload',{}),version=action_version)
+    if action_id == 'windows_restart' and occurrence.snapshot.get('policy_id'):
+        from .restart_management import normalize_parameters
+        payload = normalize_parameters(payload, policy=True)
     if job.job_type == 'operational_action' and action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart'}:
         from .models import IntelligentExecutionPolicyRevision
         from .execution_policies import policy_revision_for_definition

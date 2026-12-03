@@ -25,15 +25,20 @@ internal static class OperationalActionTests
             "An unreadable reboot source must not be interpreted as no reboot pending.");
         Check(WindowsRestartNative.ResolveRebootState(Array.Empty<string?>()) == "indeterminate",
             "No reboot evidence must remain indeterminate.");
+        Check(WindowsRestartNative.MessageByteLength("AΩ") == 4
+            && WindowsRestartNative.MessageByteLength("🚀") == 4,
+            "WTS Unicode string lengths must be measured in UTF-16 bytes.");
+        Check(WindowsRestartNative.SessionInfoNativeSize == (IntPtr.Size == 8 ? 24 : 12),
+            "WTS session rows must respect native pointer alignment on the current architecture.");
         var blockedRestartNative = new RestartNativeFake(sessionState: "users_present", rebootState: "pending");
-        var blockedRestart = (Dictionary<string, object?>)new WindowsRestartAgent(blockedRestartNative).Execute(
-            RestartConfig(), RestartJob("when_no_users", "execute", maintenanceAuthorized: true), CancellationToken.None);
+        var blockedRestart = (Dictionary<string, object?>)RunRestart(blockedRestartNative,
+            RestartJob("when_no_users", "execute", maintenanceAuthorized: true));
         Check((blockedRestart["output"] as Dictionary<string, object?>)?["state"]?.ToString() == "blocked"
             && blockedRestartNative.RestartCalls == 0,
             "A connected or unknown interactive user must prevent unattended restart.");
         var allowedRestartNative = new RestartNativeFake(sessionState: "none", rebootState: "indeterminate");
-        var requestedRestart = (Dictionary<string, object?>)new WindowsRestartAgent(allowedRestartNative).Execute(
-            RestartConfig(), RestartJob("when_no_users", "execute", maintenanceAuthorized: true), CancellationToken.None);
+        var requestedRestart = (Dictionary<string, object?>)RunRestart(allowedRestartNative,
+            RestartJob("when_no_users", "execute", maintenanceAuthorized: true));
         var restartOutput = requestedRestart["output"] as Dictionary<string, object?>;
         var restartEvidence = restartOutput?.GetValueOrDefault("evidence") as Dictionary<string, object?>;
         Check(restartOutput?.GetValueOrDefault("state")?.ToString() == "reboot_requested"
@@ -42,11 +47,50 @@ internal static class OperationalActionTests
             "Authorized maintenance did not request a non-forced reboot under the fake native executor.");
         var failedNotificationNative = new RestartNativeFake(sessionState: "users_present", rebootState: "pending")
             { NotificationDelivery = "failed", NotificationDecision = "restart" };
-        var notification = (Dictionary<string, object?>)new WindowsRestartAgent(failedNotificationNative).Execute(
-            RestartConfig(), RestartJob("notify_defer", "notify"), CancellationToken.None);
+        var notification = (Dictionary<string, object?>)RunRestart(failedNotificationNative,
+            RestartJob("notify_defer", "notify"));
         Check((notification["output"] as Dictionary<string, object?>)?["state"]?.ToString() == "no_response"
             && failedNotificationNative.RestartCalls == 0,
             "Undelivered notification must never authorize restart.");
+        string restartRoot = Path.Combine(Path.GetTempPath(), "nightowl-restart-journal-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(restartRoot);
+        try
+        {
+            string journal = Path.Combine(restartRoot, "restart.json");
+            var onceOnlyNative = new RestartNativeFake("none", "pending");
+            var onceOnlyAgent = new WindowsRestartAgent(onceOnlyNative, journal);
+            AgentJobRequest onceOnlyJob = RestartJob("when_no_users", "execute", maintenanceAuthorized: true);
+            _ = onceOnlyAgent.Execute(RestartConfig(), onceOnlyJob, CancellationToken.None);
+            bool duplicateBlocked = false;
+            try { _ = onceOnlyAgent.Execute(RestartConfig(), onceOnlyJob, CancellationToken.None); }
+            catch (InvalidOperationException ex) when (ex.Message == "restart_result_reconciliation_required") { duplicateBlocked = true; }
+            Check(onceOnlyNative.RestartCalls == 1 && duplicateBlocked,
+                "A persisted restart intent must block repeating the OS reboot after service/job ambiguity.");
+            RestartOperationGuard.MarkIntent(journal, "confirmed");
+            bool confirmedJobReplayBlocked = false;
+            try { RestartOperationGuard.EnsureNewIntent(journal, RestartConfig().MachineId, 10, onceOnlyJob.Id); }
+            catch (InvalidOperationException ex) when (ex.Message == "restart_result_reconciliation_required")
+            { confirmedJobReplayBlocked = true; }
+            Check(confirmedJobReplayBlocked,
+                "A reboot confirmed after the service returns must not let the same job request another reboot.");
+
+            RestartOperationGuard.WriteIntent(journal, new RestartIntentRecord(1, Guid.NewGuid().ToString(),
+                Guid.NewGuid().ToString(), RestartConfig().MachineId, "scheduled", DateTimeOffset.UtcNow,
+                DateTimeOffset.UtcNow.AddMinutes(-5)));
+            bool mutationBlocked = false;
+            try
+            {
+                using IDisposable? lease = await RestartOperationGuard.EnterJobAsync(RestartConfig(),
+                    new AgentJobRequest { Id = Guid.NewGuid().ToString(), Type = "install_software" },
+                    CancellationToken.None, journal);
+            }
+            catch (InvalidOperationException ex) when (ex.Message == "restart_result_reconciliation_required") { mutationBlocked = true; }
+            Check(mutationBlocked, "A scheduled reboot countdown must exclude other mutating agent operations.");
+            RestartOperationGuard.EnsureNoUnresolvedIntent(journal, RestartConfig().MachineId, 10);
+            Check(!File.ReadAllText(journal).Contains("scheduled", StringComparison.Ordinal),
+                "A boot newer than the persisted baseline must reconcile the local restart intent.");
+        }
+        finally { Directory.Delete(restartRoot, recursive: true); }
         string root = Path.Combine(Path.GetTempPath(), "nightowl-actions-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
@@ -347,10 +391,19 @@ internal static class OperationalActionTests
 
     private static AgentConfig RestartConfig() => new() { MachineId = "synthetic-restart-machine" };
 
+    private static object RunRestart(IWindowsRestartNative native, AgentJobRequest job)
+    {
+        string root = Path.Combine(Path.GetTempPath(), "nightowl-restart-agent-" + Guid.NewGuid().ToString("N"));
+        string journal = Path.Combine(root, "restart.json");
+        try { return new WindowsRestartAgent(native, journal).Execute(RestartConfig(), job, CancellationToken.None); }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
+    }
+
     private static AgentJobRequest RestartJob(string mode, string phase, bool maintenanceAuthorized = false)
     {
         string intent = Guid.NewGuid().ToString("D");
         int sequence = phase == "execute" ? 2 : 1;
+        string expiresAt = DateTimeOffset.UtcNow.AddDays(1).ToString("O");
         return new AgentJobRequest
         {
             Id = Guid.NewGuid().ToString("D"), Type = "operational_action", TimeoutSeconds = 120,
@@ -362,7 +415,8 @@ internal static class OperationalActionTests
                     notice_minutes = 15, defer_minutes = 30, max_deferrals = 3, window_start = "19:00",
                     window_end = "23:00", timezone = "America/Sao_Paulo", confirm_restart = true },
                 ["restart_context"] = new { intent_id = intent, phase, sequence,
-                    machine_id = "synthetic-restart-machine", mode, actor = "synthetic-operator" }
+                    machine_id = "synthetic-restart-machine", mode, actor = "synthetic-operator",
+                    session_snapshot = Array.Empty<object>(), expires_at = expiresAt }
             }
         };
     }
@@ -381,13 +435,16 @@ internal static class OperationalActionTests
         public Dictionary<string, object?> ReadSessions() => new()
         {
             ["state"] = "known", ["logged_on_count"] = sessionState == "none" ? 0 : 1,
-            ["sessions"] = sessionState == "none" ? Array.Empty<object>() : new object[] { new { session_id = 4, state = sessionState } }
+            ["sessions"] = sessionState == "none" ? new List<Dictionary<string, object?>>() : new List<Dictionary<string, object?>>
+                { new() { ["session_id"] = 4, ["state"] = "active", ["user_sid"] = "S-1-5-21-100" } }
         };
         public Dictionary<string, object?> Notify(string mode, int timeoutSeconds, string message) => new()
         {
             ["delivery"] = NotificationDelivery, ["decision"] = NotificationDecision,
-            ["sessions"] = new[] { new { session_id = 4, state = "active", delivery = NotificationDelivery,
-                decision = NotificationDecision } }
+            ["sessions"] = new[] { new Dictionary<string, object?> { ["session_id"] = 4, ["state"] = "active",
+                ["delivery"] = NotificationDelivery, ["decision"] = NotificationDecision } },
+            ["session_snapshot"] = new[] { new Dictionary<string, object?> { ["session_id"] = 4,
+                ["state"] = "active", ["user_sid"] = "S-1-5-21-100" } }
         };
         public (bool Success, int ErrorCode) RequestRestart(string message, int graceMinutes)
         { RestartCalls++; return (true, 0); }

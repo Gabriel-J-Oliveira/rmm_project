@@ -397,6 +397,12 @@
     {% endif %}
 
     <section class="endpoint-tab-panel endpoint-actions-tab" data-endpoint-tab-panel="tasks" hidden>
+        <section class="panel endpoint-restart-history" data-restart-history aria-labelledby="endpoint-restart-history-title">
+            <header><div><h2 id="endpoint-restart-history-title">Reinicializa&ccedil;&otilde;es</h2>
+                <p>Hist&oacute;rico, aprova&ccedil;&otilde;es e reconcilia&ccedil;&atilde;o deste endpoint.</p></div>
+                <button type="button" data-restart-history-refresh>Atualizar hist&oacute;rico</button></header>
+            <ol data-restart-history-list aria-live="polite"><li>Selecione a aba para consultar o hist&oacute;rico.</li></ol>
+        </section>
         <div class="endpoint-actions-jobs-layout">
             <div class="endpoint-actions-column">
                 <section class="panel endpoint-dense-card endpoint-quick-actions-card" aria-labelledby="endpoint-quick-actions-title">

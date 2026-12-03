@@ -62,7 +62,8 @@ def validate_payload(payload, *, allow_expired_policy_context=False):
                 policy_context, allow_expired=allow_expired_policy_context)
         if 'restart_context' in payload:
             context = payload['restart_context']
-            if not isinstance(context, dict) or set(context) != {'intent_id', 'phase', 'sequence', 'machine_id', 'mode', 'actor'}:
+            if not isinstance(context, dict) or set(context) != {
+                    'intent_id', 'phase', 'sequence', 'machine_id', 'mode', 'actor', 'session_snapshot', 'expires_at'}:
                 raise ValueError('restart_context_invalid')
             normalized['restart_context'] = context
         return normalized
@@ -137,6 +138,10 @@ def validate_dispatch(job, *, creating=False):
     if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
         raise ValueError('operational_actions_disabled')
     authorize_scope(operator, job.endpoint, payload['action_id'], payload['parameters'])
+    if payload['action_id'] != 'windows_restart':
+        from .restart_management import has_active_restart, job_mutates_endpoint
+        if job_mutates_endpoint(job) and has_active_restart(job.endpoint):
+            raise ValueError('restart_operation_conflict')
     if payload['action_id'] in admin.PERMISSIONS:
         admin.validate_dispatch(job, operator, creating)
     if payload['action_id'] == 'disk_cleanup':

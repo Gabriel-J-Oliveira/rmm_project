@@ -664,7 +664,11 @@ def revalidate_policy_dispatch(job, occurrence):
     endpoint_identity(job.endpoint, snapshot.get('target'))
     if not known_v2(job.endpoint):
         raise ValueError('jobs_v2_capability_unconfirmed')
-    expected_payload = validate_schema(action.parameter_schema, revision.parameters)
+    if revision.action_id == 'windows_restart':
+        from .restart_management import normalize_parameters
+        expected_payload = normalize_parameters(revision.parameters, policy=True)
+    else:
+        expected_payload = validate_schema(action.parameter_schema, revision.parameters)
     if job.job_type == 'ping':
         endpoint = job.endpoint
         expected_payload['target'] = endpoint.hostname.rstrip('.') + (

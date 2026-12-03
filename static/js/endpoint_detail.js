@@ -1547,8 +1547,111 @@
         if (window.lucide && typeof window.lucide.createIcons === "function") {
             window.lucide.createIcons();
         }
-        if (activeTab === 'tasks') loadEndpointAutomationPolicies(true);
+        if (activeTab === 'tasks') {
+            loadEndpointAutomationPolicies(true);
+            loadRestartHistory();
+        }
     }
+
+    function loadRestartHistory() {
+        const list = root.querySelector('[data-restart-history-list]');
+        if (!list) return Promise.resolve();
+        const endpointId = root.dataset.endpointId || '';
+        if (!endpointId) return Promise.resolve();
+        list.replaceChildren(Object.assign(document.createElement('li'), {textContent:'Carregando histórico…'}));
+        return fetch('/api/agent/restart-management/' + encodeURIComponent(endpointId) + '/', {
+            credentials:'same-origin', headers:{'Accept':'application/json','Cache-Control':'no-cache'}, cache:'no-store'
+        }).then(async response => {
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || 'restart_history_unavailable');
+            list.replaceChildren();
+            const intents = Array.isArray(data.intents) ? data.intents : [];
+            if (!intents.length) {
+                list.append(Object.assign(document.createElement('li'), {textContent:'Nenhuma solicitação de reinicialização registrada.'}));
+                return;
+            }
+            intents.forEach(intent => {
+                const item = document.createElement('li');
+                item.className = 'endpoint-restart-history__item';
+                const heading = document.createElement('h3');
+                heading.textContent = (intent.status || 'estado desconhecido') + ' · ' + (intent.mode || 'modalidade não informada');
+                const reason = document.createElement('p');
+                reason.textContent = intent.status_reason || intent.reason || '';
+                const expiry = document.createElement('small');
+                expiry.textContent = intent.expires_at ? 'Prazo: ' + new Date(intent.expires_at).toLocaleString() : '';
+                item.append(heading, reason, expiry);
+                const attempts = Array.isArray(intent.attempts) ? intent.attempts : [];
+                if (attempts.length) {
+                    const details = document.createElement('details');
+                    const summary = document.createElement('summary');
+                    summary.textContent = 'Tentativas (' + attempts.length + ')';
+                    const rows = document.createElement('ol');
+                    attempts.forEach(attempt => {
+                        const row = document.createElement('li');
+                        const when = attempt.completed_at || attempt.created_at;
+                        row.textContent = '#' + attempt.sequence + ' · ' + attempt.phase + ' · ' + attempt.outcome
+                            + (when ? ' · ' + new Date(when).toLocaleString() : '')
+                            + ' · job ' + String(attempt.job_id || '').slice(0, 8);
+                        rows.append(row);
+                    });
+                    details.append(summary, rows);
+                    item.append(details);
+                }
+                if ((intent.status === 'pending_approval' && data.can_approve) ||
+                    (['pending_approval','queued','notified','deferred','waiting_window','approved'].includes(intent.status) && data.can_cancel)) {
+                    const form = document.createElement('form');
+                    form.className = 'endpoint-restart-history__controls';
+                    const input = document.createElement('textarea');
+                    input.required = true;
+                    input.minLength = 5;
+                    input.maxLength = 500;
+                    input.rows = 2;
+                    input.placeholder = 'Motivo obrigatório';
+                    input.setAttribute('aria-label','Motivo da decisão');
+                    form.append(input);
+                    if (intent.status === 'pending_approval' && data.can_approve) {
+                        const approve = document.createElement('button');
+                        approve.type = 'button'; approve.textContent = 'Aprovar';
+                        approve.addEventListener('click', () => submitRestartDecision(form, intent.intent_id, 'approve'));
+                        form.append(approve);
+                    }
+                    if (data.can_cancel && ['pending_approval','queued','notified','deferred','waiting_window','approved'].includes(intent.status)) {
+                        const cancel = document.createElement('button');
+                        cancel.type = 'button'; cancel.textContent = 'Cancelar solicitação';
+                        cancel.addEventListener('click', () => submitRestartDecision(form, intent.intent_id, 'cancel'));
+                        form.append(cancel);
+                    }
+                    item.append(form);
+                }
+                list.append(item);
+            });
+        }).catch(error => {
+            list.replaceChildren(Object.assign(document.createElement('li'), {
+                textContent: error.message === 'restart_forbidden' ? 'Histórico indisponível para este operador.' : 'Não foi possível carregar o histórico.'
+            }));
+        });
+    }
+
+    function submitRestartDecision(form, intentId, action) {
+        if (!form.reportValidity()) return;
+        const reason = form.querySelector('textarea').value.trim();
+        const label = action === 'approve' ? 'aprovar esta solicitação' : 'cancelar esta solicitação';
+        if (!window.confirm('Confirma ' + label + ' de reinicialização?')) return;
+        const endpoint = action === 'approve' ? '/approve/' : '/cancel/';
+        fetch('/api/agent/restart-management/intents/' + encodeURIComponent(intentId) + endpoint, {
+            method:'POST', credentials:'same-origin',
+            headers:{'Content-Type':'application/json','X-CSRFToken':getCookie('csrftoken'),'Accept':'application/json'},
+            body:JSON.stringify({reason})
+        }).then(async response => {
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || 'restart_decision_failed');
+            showToast(action === 'approve' ? 'Aprovação registrada e auditada.' : 'Solicitação cancelada e auditada.');
+            return loadRestartHistory();
+        }).catch(error => showToast('Não foi possível concluir: ' + error.message));
+    }
+
+    const restartHistoryRefresh = root.querySelector('[data-restart-history-refresh]');
+    if (restartHistoryRefresh) restartHistoryRefresh.addEventListener('click', loadRestartHistory);
 
     function fetchRealEndpointPayload() {
         const id = root.dataset.endpointId || "";

@@ -521,6 +521,10 @@ except ValueError as exc:
 NIGHTOWL_WINDOWS_RESTART_CONCURRENCY = env.int('NIGHTOWL_WINDOWS_RESTART_CONCURRENCY', default=5)
 if not 1 <= NIGHTOWL_WINDOWS_RESTART_CONCURRENCY <= 5:
     raise ImproperlyConfigured('NIGHTOWL_WINDOWS_RESTART_CONCURRENCY must be between 1 and 5.')
+NIGHTOWL_WINDOWS_RESTART_RECONCILIATION_HOURS = env.int(
+    'NIGHTOWL_WINDOWS_RESTART_RECONCILIATION_HOURS', default=24)
+if not 1 <= NIGHTOWL_WINDOWS_RESTART_RECONCILIATION_HOURS <= 168:
+    raise ImproperlyConfigured('NIGHTOWL_WINDOWS_RESTART_RECONCILIATION_HOURS must be between 1 and 168.')
 
 # D.1 relay is process-local; deployment must explicitly assert one ASGI process.
 NIGHTOWL_TERMINAL_ENABLED = env.bool('NIGHTOWL_TERMINAL_ENABLED', default=False)
