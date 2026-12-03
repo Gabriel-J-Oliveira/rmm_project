@@ -139,6 +139,7 @@ public sealed class JobExecutionPolicy
     {
         TimeSpan fallback = IsWindowsUpdateInstall(job)
             ? TimeSpan.FromSeconds(OperationalActions.MaxWindowsUpdateTimeoutSeconds)
+            : IsWindowsRestart(job) ? TimeSpan.FromSeconds(OperationalActions.MaxWindowsRestartTimeoutSeconds)
             : IsPrinterProfileOperation(job)
                 ? TimeSpan.FromSeconds(OperationalActions.MaxPrinterOperationTimeoutSeconds)
             : IsDiskCleanup(job) ? TimeSpan.FromSeconds(900)
@@ -149,6 +150,7 @@ public sealed class JobExecutionPolicy
         int min = 5;
         int max = job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase)
             ? IsWindowsUpdateInstall(job) ? OperationalActions.MaxWindowsUpdateTimeoutSeconds
+                : IsWindowsRestart(job) ? OperationalActions.MaxWindowsRestartTimeoutSeconds
                 : IsPrinterProfileOperation(job) ? OperationalActions.MaxPrinterOperationTimeoutSeconds
                 : IsDiskCleanup(job) ? 900 : OperationalActions.MaxTimeoutSeconds :
             job.Type.Equals("install_software", StringComparison.OrdinalIgnoreCase) && StrictInt(job.Payload, "schema_version", 1) == 2 ? 1800 :
@@ -178,6 +180,19 @@ public sealed class JobExecutionPolicy
         "repair_agent" => TimeSpan.FromSeconds(60),
         _ => TimeSpan.FromSeconds(120)
     };
+
+    private static bool IsWindowsRestart(AgentJobRequest job)
+    {
+        if (!job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase)) return false;
+        try
+        {
+            JsonElement payload = JsonSerializer.SerializeToElement(job.Payload);
+            return payload.TryGetProperty("action_id", out JsonElement action)
+                && action.ValueKind == JsonValueKind.String
+                && action.GetString() == "windows_restart";
+        }
+        catch { return false; }
+    }
 
     private static bool IsWindowsUpdateInstall(AgentJobRequest job)
     {

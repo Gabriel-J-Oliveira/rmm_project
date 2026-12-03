@@ -17,6 +17,36 @@ internal static class OperationalActionTests
 
     internal static async Task RunAsync()
     {
+        Check(WindowsRestartNative.ResolveRebootState(new string?[] { "pending", "not_pending" }) == "pending",
+            "A positive reboot-pending source must take precedence over a negative source.");
+        Check(WindowsRestartNative.ResolveRebootState(new string?[] { "not_pending", "not_pending" }) == "not_pending",
+            "Reboot absence requires every source to have been read successfully.");
+        Check(WindowsRestartNative.ResolveRebootState(new string?[] { "not_pending", "indeterminate" }) == "indeterminate",
+            "An unreadable reboot source must not be interpreted as no reboot pending.");
+        Check(WindowsRestartNative.ResolveRebootState(Array.Empty<string?>()) == "indeterminate",
+            "No reboot evidence must remain indeterminate.");
+        var blockedRestartNative = new RestartNativeFake(sessionState: "users_present", rebootState: "pending");
+        var blockedRestart = (Dictionary<string, object?>)new WindowsRestartAgent(blockedRestartNative).Execute(
+            RestartConfig(), RestartJob("when_no_users", "execute", maintenanceAuthorized: true), CancellationToken.None);
+        Check((blockedRestart["output"] as Dictionary<string, object?>)?["state"]?.ToString() == "blocked"
+            && blockedRestartNative.RestartCalls == 0,
+            "A connected or unknown interactive user must prevent unattended restart.");
+        var allowedRestartNative = new RestartNativeFake(sessionState: "none", rebootState: "indeterminate");
+        var requestedRestart = (Dictionary<string, object?>)new WindowsRestartAgent(allowedRestartNative).Execute(
+            RestartConfig(), RestartJob("when_no_users", "execute", maintenanceAuthorized: true), CancellationToken.None);
+        var restartOutput = requestedRestart["output"] as Dictionary<string, object?>;
+        var restartEvidence = restartOutput?.GetValueOrDefault("evidence") as Dictionary<string, object?>;
+        Check(restartOutput?.GetValueOrDefault("state")?.ToString() == "reboot_requested"
+            && allowedRestartNative.RestartCalls == 1
+            && Equals(restartEvidence?.GetValueOrDefault("force_apps_closed"), false),
+            "Authorized maintenance did not request a non-forced reboot under the fake native executor.");
+        var failedNotificationNative = new RestartNativeFake(sessionState: "users_present", rebootState: "pending")
+            { NotificationDelivery = "failed", NotificationDecision = "restart" };
+        var notification = (Dictionary<string, object?>)new WindowsRestartAgent(failedNotificationNative).Execute(
+            RestartConfig(), RestartJob("notify_defer", "notify"), CancellationToken.None);
+        Check((notification["output"] as Dictionary<string, object?>)?["state"]?.ToString() == "no_response"
+            && failedNotificationNative.RestartCalls == 0,
+            "Undelivered notification must never authorize restart.");
         string root = Path.Combine(Path.GetTempPath(), "nightowl-actions-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
@@ -315,6 +345,54 @@ internal static class OperationalActionTests
         }
     }
 
+    private static AgentConfig RestartConfig() => new() { MachineId = "synthetic-restart-machine" };
+
+    private static AgentJobRequest RestartJob(string mode, string phase, bool maintenanceAuthorized = false)
+    {
+        string intent = Guid.NewGuid().ToString("D");
+        int sequence = phase == "execute" ? 2 : 1;
+        return new AgentJobRequest
+        {
+            Id = Guid.NewGuid().ToString("D"), Type = "operational_action", TimeoutSeconds = 120,
+            CorrelationId = $"restart:{intent}:{sequence}",
+            Payload = new()
+            {
+                ["action_id"] = "windows_restart", ["action_version"] = 1,
+                ["parameters"] = new { mode, reason = "Synthetic restart contract", maintenance_authorized = maintenanceAuthorized,
+                    notice_minutes = 15, defer_minutes = 30, max_deferrals = 3, window_start = "19:00",
+                    window_end = "23:00", timezone = "America/Sao_Paulo", confirm_restart = true },
+                ["restart_context"] = new { intent_id = intent, phase, sequence,
+                    machine_id = "synthetic-restart-machine", mode, actor = "synthetic-operator" }
+            }
+        };
+    }
+
+    private sealed class RestartNativeFake(string sessionState, string rebootState) : IWindowsRestartNative
+    {
+        public int RestartCalls { get; private set; }
+        public string NotificationDelivery { get; init; } = "delivered";
+        public string NotificationDecision { get; init; } = "no_response";
+        public Dictionary<string, object?> ReadRebootEvidence(string machineId) => new()
+        {
+            ["state"] = rebootState, ["machine_id"] = machineId,
+            ["sources"] = Array.Empty<object>(), ["last_boot_time"] = DateTimeOffset.UtcNow.AddHours(-1),
+            ["uptime_seconds"] = 3600
+        };
+        public Dictionary<string, object?> ReadSessions() => new()
+        {
+            ["state"] = "known", ["logged_on_count"] = sessionState == "none" ? 0 : 1,
+            ["sessions"] = sessionState == "none" ? Array.Empty<object>() : new object[] { new { session_id = 4, state = sessionState } }
+        };
+        public Dictionary<string, object?> Notify(string mode, int timeoutSeconds, string message) => new()
+        {
+            ["delivery"] = NotificationDelivery, ["decision"] = NotificationDecision,
+            ["sessions"] = new[] { new { session_id = 4, state = "active", delivery = NotificationDelivery,
+                decision = NotificationDecision } }
+        };
+        public (bool Success, int ErrorCode) RequestRestart(string message, int graceMinutes)
+        { RestartCalls++; return (true, 0); }
+    }
+
     private sealed class WindowsUpdateFake : IWindowsUpdateAction
     {
         public ManualResetEventSlim? Blocked { get; set; }
@@ -377,7 +455,7 @@ internal static class OperationalActionTests
         {
             operation, request_id = requestId, confirmed_endpoint_id = Guid.NewGuid().ToString("D"),
             endpoint_machine_id = machineId, operator_snapshot = "synthetic-operator", profile_snapshot_json = snapshot
-        });
+        }, version: 2);
         job.CorrelationId = requestId;
         job.TimeoutSeconds = 120;
         return (config, job);

@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import secrets
 import uuid
+from datetime import time
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -2201,6 +2202,116 @@ class AgentJob(models.Model):
         if self.status != self.STATUS_QUEUED:
             return False
         return not self.expires_at or self.expires_at > timezone.now()
+
+
+class EndpointRestartIntent(models.Model):
+    """Durable, identity-bound restart request and reconciliation state."""
+
+    MODE_INFORM = 'inform'
+    MODE_NO_USERS = 'when_no_users'
+    MODE_NOTIFY_DEFER = 'notify_defer'
+    MODE_WINDOW = 'authorized_window'
+    MODE_APPROVAL = 'technician_approval'
+    MODE_CHOICES = [(value, value) for value in (
+        MODE_INFORM, MODE_NO_USERS, MODE_NOTIFY_DEFER, MODE_WINDOW, MODE_APPROVAL)]
+
+    STATUS_PENDING_APPROVAL = 'pending_approval'
+    STATUS_QUEUED = 'queued'
+    STATUS_NOTIFIED = 'notified'
+    STATUS_DEFERRED = 'deferred'
+    STATUS_WAITING_WINDOW = 'waiting_window'
+    STATUS_APPROVED = 'approved'
+    STATUS_REBOOT_REQUESTED = 'reboot_requested'
+    STATUS_AWAITING_RETURN = 'awaiting_return'
+    STATUS_CONFIRMED = 'reboot_confirmed'
+    STATUS_REPORTED = 'reported'
+    STATUS_FAILED = 'failed'
+    STATUS_INCONCLUSIVE = 'inconclusive'
+    STATUS_CANCELLED = 'cancelled'
+    STATUS_EXPIRED = 'expired'
+    STATUS_CHOICES = [(value, value) for value in (
+        STATUS_PENDING_APPROVAL, STATUS_QUEUED, STATUS_NOTIFIED, STATUS_DEFERRED,
+        STATUS_WAITING_WINDOW, STATUS_APPROVED, STATUS_REBOOT_REQUESTED,
+        STATUS_AWAITING_RETURN, STATUS_CONFIRMED, STATUS_FAILED,
+        STATUS_INCONCLUSIVE, STATUS_CANCELLED, STATUS_EXPIRED, STATUS_REPORTED)]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    endpoint = models.ForeignKey('AgentMachine', on_delete=models.PROTECT,
+                                 related_name='restart_intents')
+    machine_id_snapshot = models.CharField(max_length=255)
+    request_id = models.UUIDField()
+    policy_context = models.JSONField(default=dict, blank=True)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL,
+                              related_name='endpoint_restart_intents')
+    actor_snapshot = models.CharField(max_length=150)
+    mode = models.CharField(max_length=24, choices=MODE_CHOICES)
+    reason = models.CharField(max_length=500)
+    maintenance_authorized = models.BooleanField(default=False)
+    window_timezone = models.CharField(max_length=80, default='America/Sao_Paulo')
+    window_start = models.TimeField(default=time(19, 0))
+    window_end = models.TimeField(default=time(23, 0))
+    notice_minutes = models.PositiveSmallIntegerField(default=15)
+    defer_minutes = models.PositiveSmallIntegerField(default=30)
+    max_deferrals = models.PositiveSmallIntegerField(default=3)
+    deferral_count = models.PositiveSmallIntegerField(default=0)
+    force = models.BooleanField(default=False)
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_QUEUED)
+    status_reason = models.CharField(max_length=80, blank=True)
+    expires_at = models.DateTimeField()
+    next_action_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    baseline_last_boot_at = models.DateTimeField(null=True, blank=True)
+    baseline_uptime_seconds = models.BigIntegerField(null=True, blank=True)
+    reboot_requested_at = models.DateTimeField(null=True, blank=True)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                    on_delete=models.SET_NULL, related_name='endpoint_restart_intents_approved')
+    approved_by_snapshot = models.CharField(max_length=150, blank=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    evidence = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        permissions = [
+            ('request_endpoint_restart', 'Request an authorized endpoint restart'),
+            ('approve_endpoint_restart', 'Approve a pending endpoint restart'),
+            ('control_endpoint_restart', 'Cancel or defer an endpoint restart'),
+        ]
+        constraints = [
+            models.UniqueConstraint(fields=['endpoint', 'actor_snapshot', 'request_id'],
+                                    name='restart_intent_actor_request_uniq'),
+            models.UniqueConstraint(fields=['endpoint'], condition=models.Q(status__in=[
+                'pending_approval', 'queued', 'notified', 'deferred', 'waiting_window',
+                'approved', 'reboot_requested', 'awaiting_return']),
+                name='restart_one_active_per_endpoint'),
+            models.CheckConstraint(condition=models.Q(force=False), name='restart_intent_never_force'),
+            models.CheckConstraint(condition=models.Q(notice_minutes__gte=5), name='restart_notice_min_5'),
+            models.CheckConstraint(condition=models.Q(max_deferrals__lte=3), name='restart_deferrals_max_3'),
+        ]
+        indexes = [models.Index(fields=['endpoint', 'status', '-created_at']),
+                   models.Index(fields=['status', 'next_action_at'])]
+
+
+class EndpointRestartAttempt(models.Model):
+    PHASES = [(value, value) for value in ('inspect', 'notify', 'execute', 'reconcile')]
+    OUTCOMES = [(value, value) for value in (
+        'queued', 'observed', 'notified', 'deferred', 'approved', 'no_response',
+        'blocked', 'reboot_requested', 'reboot_confirmed', 'failed', 'inconclusive', 'cancelled')]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    intent = models.ForeignKey(EndpointRestartIntent, on_delete=models.PROTECT,
+                               related_name='attempts')
+    job = models.OneToOneField(AgentJob, on_delete=models.PROTECT,
+                               related_name='restart_attempt')
+    sequence = models.PositiveSmallIntegerField()
+    phase = models.CharField(max_length=16, choices=PHASES)
+    outcome = models.CharField(max_length=24, choices=OUTCOMES, default='queued')
+    evidence = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['intent', 'sequence'], name='restart_attempt_sequence_uniq')]
+        ordering = ['sequence']
 
 
 class AutomationDefinition(models.Model):

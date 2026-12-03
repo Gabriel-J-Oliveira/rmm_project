@@ -1611,6 +1611,9 @@ class AgentJobsPullView(APIView):
                     job.error_code = 'ACTION_AUTHORIZATION_REVOKED'
                     job.finished_at = now
                     job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
+                    if isinstance(job.payload, dict) and job.payload.get('action_id') == 'windows_restart':
+                        from .restart_management import block_restart_job
+                        block_restart_job(job, 'restart_authorization_or_capability_revoked')
                     create_audit_event(event_type='job.cancelled', title='Acao operacional bloqueada',
                         description='Autorizacao, capacidade ou contrato invalido.', endpoint=machine,
                         actor_type=AuditEvent.ACTOR_SYSTEM, actor_name='Sistema', metadata={'job_id': str(job.pk)})
@@ -1630,6 +1633,9 @@ class AgentJobsPullView(APIView):
                 job.error_code='AUTOMATION_AUTHORIZATION_REVOKED'
                 job.finished_at=now
                 job.save(update_fields=['status','error_code','finished_at','updated_at'])
+                if isinstance(job.payload, dict) and job.payload.get('action_id') == 'windows_restart':
+                    from .restart_management import block_restart_job
+                    block_restart_job(job, 'restart_policy_authorization_revoked')
                 create_audit_event(event_type='job.cancelled',title='Autorizacao de automacao revogada',
                     description='Identidade, permissao ou capacidade deixou de ser valida.',endpoint=machine,
                     actor_type=AuditEvent.ACTOR_SYSTEM,actor_name='Sistema',metadata={'job_id':str(job.pk)})
@@ -2301,6 +2307,15 @@ class AgentJobsResultView(APIView):
                 'result_received_at',
                 'updated_at',
             ])
+            if (job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION and isinstance(job.payload, dict)
+                    and job.payload.get('action_id') == 'windows_restart'
+                    and isinstance(job.payload.get('restart_context'), dict)):
+                from .restart_management import reconcile_restart_job, reconcile_restart_job_failure
+                if job.status == AgentJob.STATUS_COMPLETED:
+                    reconcile_restart_job(job, job.result)
+                elif job.status in {AgentJob.STATUS_FAILED, AgentJob.STATUS_TIMED_OUT,
+                                    AgentJob.STATUS_INTERRUPTED, AgentJob.STATUS_CANCELLED}:
+                    reconcile_restart_job_failure(job)
             if (job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION and job.status == AgentJob.STATUS_COMPLETED
                     and isinstance(job.payload, dict) and job.payload.get('action_id') in {'windows_update_install', 'disk_cleanup'}
                     and isinstance(job.payload.get('policy_context'), dict)):

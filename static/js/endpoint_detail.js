@@ -1711,16 +1711,20 @@
             if (!form.reportValidity()) return;
             const parameters = window.NightOwlNativeActionForm.read(fields,schema);
             submit.disabled = true;
-            if (action.category === 'operations') {
+            if (action.category === 'operations' || action.id === 'windows_restart') {
+                const requestBody = {action_id:action.id,action_version:action.version,parameters:parameters};
+                if (action.id === 'windows_restart') requestBody.request_id = window.crypto.randomUUID();
                 fetch('/api/agent/operational-actions/' + encodeURIComponent(root.dataset.endpointId) + '/', {
                     method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',
                         'X-CSRFToken':getCookie('csrftoken'),'Accept':'application/json'},
-                    body:JSON.stringify({action_id:action.id,action_version:action.version,parameters:parameters})
+                    body:JSON.stringify(requestBody)
                 }).then(async response=>{
                     const data=await response.json();
                     if(!response.ok)throw new Error(data.error||'action_failed');
                     close();
-                    showToast(action.id==='gpupdate' ? 'Solicitação enfileirada; aplicação da política ainda não confirmada.' : 'Ação enfileirada para o agente.');
+                    showToast(action.id==='gpupdate' ? 'Solicitação enfileirada; aplicação da política ainda não confirmada.'
+                        : action.id==='windows_restart' ? 'Solicitação registrada ('+data.status+'). O reboot só será confirmado após novo boot autenticado.'
+                        : 'Ação enfileirada para o agente.');
                     schedulePolling();
                     return reloadEndpoint(false);
                 }).catch(error=>{submit.disabled=false;showToast('Não foi possível enfileirar a ação: '+error.message);});

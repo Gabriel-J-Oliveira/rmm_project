@@ -1,0 +1,212 @@
+import uuid
+from datetime import timedelta
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase, override_settings
+from django.utils import timezone
+
+from .models import (AgentJob, AgentMachine, AuditEvent, EndpointRestartAttempt,
+                     EndpointRestartIntent, InventorySnapshot)
+from .native_actions import CURRENT_ACTIONS, OPERATIONAL_ACTIONS, NativeActionCatalogView
+from .restart_management import (approve_restart_intent, cancel_restart_intent,
+                                 create_restart_intent, reconcile_restart_boot,
+                                 reconcile_restart_job, reconcile_restart_job_failure)
+
+
+class RestartManagementTests(TestCase):
+    def setUp(self):
+        self.base_settings = override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
+            NIGHTOWL_WINDOWS_RESTART_ENABLED=True, NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[],
+            NIGHTOWL_WINDOWS_RESTART_CONCURRENCY=5, NIGHTOWL_JOB_AUTOMATIONS_ENABLED=True)
+        self.base_settings.enable()
+        self.addCleanup(self.base_settings.disable)
+        self.endpoint, _ = AgentMachine.create_with_token(
+            hostname='SYNTHETIC-RESTART', machine_id=str(uuid.uuid4()),
+            os_name='Microsoft Windows 11 Pro', manufacturer='Synthetic', model='Desktop',
+            last_seen_at=timezone.now())
+        self.endpoint.os_name = 'Windows 11 Pro'
+        self.endpoint.save(update_fields=['os_name'])
+        self.user = get_user_model().objects.create_superuser('synthetic-restart', password='synthetic-only')
+        InventorySnapshot.objects.create(machine=self.endpoint, collected_at=timezone.now(),
+            received_at=timezone.now(), raw_payload={'snapshot_source': 'heartbeat',
+                'machine_id': self.endpoint.machine_id, 'agent_version': 'synthetic-1',
+                'collections': {'system': {'machine_type': 'workstation'}},
+                'agent': {'capabilities': ['jobs_protocol_v2', 'windows_restart:1']}})
+        self.endpoint.agent_version = 'synthetic-1'
+        self.endpoint.save(update_fields=['agent_version'])
+
+    def parameters(self, **changes):
+        return {'mode': 'inform', 'reason': 'Synthetic restart evidence check',
+            'maintenance_authorized': False, 'notice_minutes': 15, 'defer_minutes': 30,
+            'max_deferrals': 3, 'window_start': '19:00', 'window_end': '23:00',
+            'timezone': 'America/Sao_Paulo', 'confirm_restart': False, **changes}
+
+    def create(self, mode='inform', *, request_id=None, **changes):
+        return create_restart_intent(self.user, self.endpoint.pk,
+            self.parameters(mode=mode, confirm_restart=mode != 'inform', **changes),
+            request_id or str(uuid.uuid4()))
+
+    @patch('agents.restart_management.internal_capability', return_value=True)
+    def test_disabled_and_empty_allowlist_fail_closed(self, _capability):
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ENABLED=False):
+            with self.assertRaisesRegex(ValueError, 'restart_disabled'):
+                self.create()
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            intent, _ = self.create()
+            self.assertEqual(intent.status, EndpointRestartIntent.STATUS_QUEUED)
+
+    @patch('agents.restart_management.internal_capability', return_value=True)
+    def test_request_is_idempotent_and_binds_full_parameters(self, _capability):
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            request_id = str(uuid.uuid4())
+            intent, job = self.create(request_id=request_id)
+            duplicate, same_job = self.create(request_id=request_id)
+        self.assertEqual(intent.pk, duplicate.pk)
+        self.assertEqual(job.pk, same_job.pk)
+        self.assertEqual(EndpointRestartIntent.objects.count(), 1)
+        self.assertEqual(AgentJob.objects.filter(job_type=AgentJob.TYPE_OPERATIONAL_ACTION).count(), 1)
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            with self.assertRaisesRegex(ValueError, 'request_id_conflict'):
+                self.create(request_id=request_id, notice_minutes=20)
+
+    @patch('agents.restart_management.internal_capability', return_value=True)
+    def test_maintenance_authorization_requires_separate_permission(self, _capability):
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            operator = get_user_model().objects.create_user('restart-requester', password='synthetic-only', is_staff=True)
+            for permission in ('add_agentjob', 'request_endpoint_restart'):
+                operator.user_permissions.add(__import__('django.contrib.auth.models', fromlist=['Permission']).Permission.objects.get(
+                    content_type__app_label='agents', codename=permission))
+            parameters = self.parameters(mode='authorized_window', maintenance_authorized=True,
+                                         confirm_restart=True)
+            with self.assertRaisesRegex(PermissionError, 'maintenance_authorization'):
+                create_restart_intent(operator, self.endpoint.pk, parameters, str(uuid.uuid4()))
+
+    @patch('agents.restart_management.internal_capability', return_value=True)
+    def test_inform_result_is_terminal_and_never_requests_reboot(self, _capability):
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            intent, job = self.create()
+        job.status = AgentJob.STATUS_COMPLETED
+        job.save(update_fields=['status'])
+        output = {'schema_version': 1, 'action_id': 'windows_restart', 'action_version': 1,
+            'intent_id': str(intent.pk), 'machine_id': self.endpoint.machine_id, 'phase': 'inspect',
+            'state': 'observed', 'evidence': {'machine_id': self.endpoint.machine_id,
+                'reboot_state': 'not_pending', 'session_state': 'indeterminate', 'sources': [],
+                'collected_at': timezone.now().isoformat(), 'last_boot_time': timezone.now().isoformat(),
+                'uptime_seconds': 50}}
+        self.assertTrue(reconcile_restart_job(job, {'output': output}))
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, EndpointRestartIntent.STATUS_REPORTED)
+        self.assertFalse(AgentJob.objects.filter(payload__restart_context__phase='execute').exists())
+
+    @patch('agents.restart_management.internal_capability', return_value=True)
+    def test_technician_approval_executes_only_after_approval(self, _capability):
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            intent, inspect_job = self.create('technician_approval')
+        inspect_job.status = AgentJob.STATUS_COMPLETED
+        inspect_job.save(update_fields=['status'])
+        output = {'schema_version': 1, 'action_id': 'windows_restart', 'action_version': 1,
+            'intent_id': str(intent.pk), 'machine_id': self.endpoint.machine_id, 'phase': 'inspect',
+            'state': 'observed', 'evidence': {'machine_id': self.endpoint.machine_id,
+                'reboot_state': 'pending', 'session_state': 'users_present', 'sources': [],
+                'collected_at': timezone.now().isoformat(), 'last_boot_time': timezone.now().isoformat(),
+                'uptime_seconds': 900}}
+        reconcile_restart_job(inspect_job, {'output': output})
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, EndpointRestartIntent.STATUS_PENDING_APPROVAL)
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            _approved, execute_job = approve_restart_intent(self.user, intent.pk, 'Approved synthetic maintenance')
+        self.assertEqual(execute_job.payload['restart_context']['phase'], 'execute')
+        self.assertEqual(execute_job.timeout_seconds, 120)
+        self.assertEqual(EndpointRestartAttempt.objects.filter(intent=intent).count(), 2)
+
+    @patch('agents.restart_management.internal_capability', return_value=True)
+    def test_cancel_is_audited_and_cannot_undo_a_requested_restart(self, _capability):
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            intent, _job = self.create()
+        cancelled = cancel_restart_intent(self.user, intent.pk, 'Cancel synthetic request')
+        self.assertEqual(cancelled.status, EndpointRestartIntent.STATUS_CANCELLED)
+        self.assertTrue(AuditEvent.objects.filter(event_type='endpoint.restart.cancelled').exists())
+        intent.status = EndpointRestartIntent.STATUS_AWAITING_RETURN
+        intent.save(update_fields=['status'])
+        with self.assertRaisesRegex(ValueError, 'already_requested'):
+            cancel_restart_intent(self.user, intent.pk, 'Cannot undo system reboot')
+
+    def test_reboot_requires_same_identity_new_boot_and_lower_uptime(self):
+        requested = timezone.now()
+        intent = EndpointRestartIntent.objects.create(endpoint=self.endpoint,
+            machine_id_snapshot=self.endpoint.machine_id, request_id=uuid.uuid4(),
+            actor=self.user, actor_snapshot=self.user.get_username(), mode='authorized_window',
+            reason='Synthetic authorized maintenance', maintenance_authorized=True,
+            status=EndpointRestartIntent.STATUS_AWAITING_RETURN, expires_at=requested + timedelta(days=1),
+            reboot_requested_at=requested, baseline_last_boot_at=requested - timedelta(hours=2),
+            baseline_uptime_seconds=7200)
+        self.assertFalse(reconcile_restart_boot(self.endpoint, 'different-id', requested.isoformat(), 15))
+        self.assertFalse(reconcile_restart_boot(self.endpoint, self.endpoint.machine_id,
+            (requested - timedelta(minutes=1)).isoformat(), 15))
+        self.assertFalse(reconcile_restart_boot(self.endpoint, self.endpoint.machine_id,
+            (requested + timedelta(minutes=1)).isoformat(), 7200))
+        self.assertTrue(reconcile_restart_boot(self.endpoint, self.endpoint.machine_id,
+            (requested + timedelta(minutes=1)).isoformat(), 15))
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, EndpointRestartIntent.STATUS_CONFIRMED)
+        self.assertEqual(intent.evidence['history'][-1]['source'], 'authenticated_inventory_collection')
+
+    def test_execute_timeout_waits_for_authenticated_boot_reconciliation(self):
+        requested = timezone.now()
+        intent = EndpointRestartIntent.objects.create(endpoint=self.endpoint,
+            machine_id_snapshot=self.endpoint.machine_id, request_id=uuid.uuid4(),
+            actor=self.user, actor_snapshot=self.user.get_username(), mode='when_no_users',
+            reason='Synthetic restart timeout', maintenance_authorized=True,
+            status=EndpointRestartIntent.STATUS_QUEUED, expires_at=requested - timedelta(minutes=1),
+            reboot_requested_at=requested, baseline_last_boot_at=requested - timedelta(hours=1),
+            baseline_uptime_seconds=3600)
+        job = AgentJob.objects.create(endpoint=self.endpoint, job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+            payload={'action_id': 'windows_restart', 'action_version': 1, 'parameters': {},
+                'restart_context': {'intent_id': str(intent.pk), 'phase': 'execute', 'sequence': 1,
+                    'machine_id': self.endpoint.machine_id, 'mode': intent.mode, 'actor': intent.actor_snapshot}},
+            created_by=intent.actor_snapshot, correlation_id='synthetic-restart-timeout', timeout_seconds=120,
+            status=AgentJob.STATUS_TIMED_OUT, error_code='JOB_TIMEOUT')
+        attempt = EndpointRestartAttempt.objects.create(intent=intent, job=job, sequence=1, phase='execute')
+        self.assertTrue(reconcile_restart_job_failure(job))
+        intent.refresh_from_db()
+        attempt.refresh_from_db()
+        self.assertEqual(intent.status, EndpointRestartIntent.STATUS_AWAITING_RETURN)
+        self.assertEqual(attempt.outcome, 'inconclusive')
+        self.assertFalse(reconcile_restart_boot(self.endpoint, self.endpoint.machine_id,
+            (requested - timedelta(minutes=2)).isoformat(), 15))
+        self.assertTrue(reconcile_restart_boot(self.endpoint, self.endpoint.machine_id,
+            (requested + timedelta(minutes=1)).isoformat(), 15))
+        intent.refresh_from_db()
+        attempt.refresh_from_db()
+        self.assertEqual(intent.status, EndpointRestartIntent.STATUS_CONFIRMED)
+        self.assertEqual(attempt.outcome, 'reboot_confirmed')
+
+    @patch('agents.restart_management.internal_capability', return_value=True)
+    def test_unknown_or_server_machine_type_is_not_restart_eligible(self, _capability):
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            snapshot = InventorySnapshot.objects.get(machine=self.endpoint)
+            snapshot.raw_payload['collections']['system']['machine_type'] = 'server'
+            snapshot.save(update_fields=['raw_payload'])
+            with self.assertRaisesRegex(ValueError, 'protected_endpoint_type'):
+                self.create()
+            snapshot.raw_payload['collections']['system']['machine_type'] = 'unknown'
+            snapshot.save(update_fields=['raw_payload'])
+            with self.assertRaisesRegex(ValueError, 'protected_endpoint_type'):
+                self.create()
+            snapshot.raw_payload.pop('collections')
+            snapshot.save(update_fields=['raw_payload'])
+            with self.assertRaisesRegex(ValueError, 'machine_type_unconfirmed'):
+                self.create()
+
+    @patch('agents.restart_management.internal_capability', return_value=True)
+    def test_catalog_keeps_restart_gated_in_manual_and_automation_modes(self, _capability):
+        self.assertIn('windows_restart', OPERATIONAL_ACTIONS)
+        action = CURRENT_ACTIONS['windows_restart']
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ENABLED=False):
+            for mode in ('manual', 'automation'):
+                result = NativeActionCatalogView._availability(self.user, self.endpoint, action, mode)
+                self.assertEqual(result, {'enabled': False, 'reason': 'restart_disabled'})
+        with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+            result = NativeActionCatalogView._availability(self.user, self.endpoint, action, 'automation')
+            self.assertTrue(result['enabled'])

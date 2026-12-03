@@ -27,6 +27,7 @@ from .printer_inventory import PrinterInventoryView
 from .printer_operations import PrinterOperationView
 from .windows_update import WindowsUpdateView
 from .disk_cleanup import DiskCleanupView
+from .restart_management import RestartManagementView, RestartApprovalView, RestartIntentControlView
 
 urlpatterns = [
     path('terminal/admin-grants/<uuid:endpoint_id>/', AdminTerminalGrantView.as_view(), name='terminal-admin-grant'),
@@ -50,6 +51,9 @@ urlpatterns = [
     path('windows-update/<uuid:endpoint_id>/jobs/<uuid:job_id>/', WindowsUpdateView.as_view(), name='windows-update-job'),
     path('disk-cleanup/<uuid:endpoint_id>/', DiskCleanupView.as_view(), name='disk-cleanup'),
     path('disk-cleanup/<uuid:endpoint_id>/jobs/<uuid:job_id>/', DiskCleanupView.as_view(), name='disk-cleanup-job'),
+    path('restart-management/<uuid:endpoint_id>/', RestartManagementView.as_view(), name='restart-management'),
+    path('restart-management/intents/<uuid:intent_id>/approve/', RestartApprovalView.as_view(), name='restart-management-approve'),
+    path('restart-management/intents/<uuid:intent_id>/cancel/', RestartIntentControlView.as_view(), name='restart-management-cancel'),
     path('operational-actions/<uuid:endpoint_id>/', OperationalActionView.as_view(), name='operational-action-create'),
     path('native-actions/', NativeActionCatalogView.as_view(), name='native-action-catalog'),
     path('native-actions/<uuid:endpoint_id>/', NativeActionCatalogView.as_view(), name='native-action-catalog-endpoint'),

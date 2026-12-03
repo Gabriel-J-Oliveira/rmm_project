@@ -510,6 +510,17 @@ try:
 except ValueError as exc:
     raise ImproperlyConfigured(
         'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS must contain only valid UUIDs.') from exc
+# RC49-04E is opt-in; an empty endpoint allowlist keeps reboot execution disabled.
+NIGHTOWL_WINDOWS_RESTART_ENABLED = env.bool('NIGHTOWL_WINDOWS_RESTART_ENABLED', default=False)
+try:
+    NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS = parse_endpoint_uuid_allowlist(
+        env.list('NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS', default=[]))
+except ValueError as exc:
+    raise ImproperlyConfigured(
+        'NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS must contain only valid UUIDs.') from exc
+NIGHTOWL_WINDOWS_RESTART_CONCURRENCY = env.int('NIGHTOWL_WINDOWS_RESTART_CONCURRENCY', default=5)
+if not 1 <= NIGHTOWL_WINDOWS_RESTART_CONCURRENCY <= 5:
+    raise ImproperlyConfigured('NIGHTOWL_WINDOWS_RESTART_CONCURRENCY must be between 1 and 5.')
 
 # D.1 relay is process-local; deployment must explicitly assert one ASGI process.
 NIGHTOWL_TERMINAL_ENABLED = env.bool('NIGHTOWL_TERMINAL_ENABLED', default=False)
