@@ -7,9 +7,11 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from .models import (AgentJob, AgentMachine, AuditEvent, EndpointRestartAttempt,
-                     EndpointRestartIntent, InventorySnapshot)
+from .models import (AgentJob, AgentJobResultReceipt, AgentMachine, AuditEvent,
+                     EndpointRestartAttempt, EndpointRestartIntent, InventorySnapshot,
+                     SoftwarePackageRecord)
 from .native_actions import CURRENT_ACTIONS, OPERATIONAL_ACTIONS, NativeActionCatalogView
+from .software_campaign_models import SoftwareDeploymentCampaign, SoftwareDeploymentTarget
 from .restart_management import (approve_restart_intent, cancel_restart_intent,
                                  create_restart_intent, reconcile_restart_boot,
                                  reconcile_restart_job, reconcile_restart_job_failure,
@@ -218,14 +220,74 @@ class RestartManagementTests(TestCase):
             reason='Synthetic reconciliation expiry', maintenance_authorized=True,
             status=EndpointRestartIntent.STATUS_AWAITING_RETURN,
             expires_at=now - timedelta(days=1), reconciliation_expires_at=now - timedelta(seconds=1),
-            reboot_requested_at=now - timedelta(days=1))
+            reboot_requested_at=now - timedelta(days=1), baseline_last_boot_at=now - timedelta(days=2),
+            baseline_uptime_seconds=172800)
         result = process_pending_restart_intents(now=now)
         intent.refresh_from_db()
         self.assertEqual(intent.status, EndpointRestartIntent.STATUS_INCONCLUSIVE)
         self.assertEqual(intent.status_reason, 'restart_return_reconciliation_expired')
         self.assertEqual(result['processed'], 0)
-        self.assertFalse(EndpointRestartIntent.objects.filter(status__in={
-            EndpointRestartIntent.STATUS_AWAITING_RETURN}).exclude(pk=intent.pk).exists())
+        self.assertFalse(EndpointRestartIntent.objects.filter(endpoint=self.endpoint,
+            status__in={EndpointRestartIntent.STATUS_AWAITING_RETURN,
+                        EndpointRestartIntent.STATUS_REBOOT_REQUESTED}).exists())
+        self.assertTrue(reconcile_restart_boot(self.endpoint, self.endpoint.machine_id,
+            (now - timedelta(hours=23)).isoformat(), 600, observed_at=now + timedelta(minutes=1)))
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, EndpointRestartIntent.STATUS_CONFIRMED)
+        self.assertIsNone(intent.reconciliation_expires_at)
+
+    def test_restart_conflicts_ignore_completed_software_reboot_pending_and_resolved_agent_update(self):
+        package = SoftwarePackageRecord.objects.create(friendly_name='Synthetic package',
+            package_type=SoftwarePackageRecord.TYPE_MSI)
+        campaign = SoftwareDeploymentCampaign.objects.create(request_id=uuid.uuid4(), package=package,
+            package_snapshot={}, operation='install', operator=self.user, operator_snapshot={'username': self.user.username},
+            target_selection_hash='synthetic', preflight_summary={}, scheduled_at=timezone.now(),
+            offline_deadline_at=timezone.now() + timedelta(hours=1))
+        SoftwareDeploymentTarget.objects.create(campaign=campaign, endpoint=self.endpoint,
+            endpoint_uuid_snapshot=self.endpoint.pk, machine_id_snapshot=self.endpoint.machine_id,
+            state=SoftwareDeploymentTarget.STATE_REBOOT_PENDING)
+
+        expired_before_dispatch = AgentJob.objects.create(endpoint=self.endpoint,
+            job_type=AgentJob.TYPE_UPDATE_AGENT, status=AgentJob.STATUS_EXPIRED)
+        _assert_no_mutating_conflicts(self.endpoint)
+
+        expired_before_dispatch.status = AgentJob.STATUS_TIMED_OUT
+        expired_before_dispatch.dispatched_at = timezone.now()
+        expired_before_dispatch.save(update_fields=['status', 'dispatched_at'])
+        with self.assertRaisesRegex(ValueError, 'agent_update_reconciliation_required'):
+            _assert_no_mutating_conflicts(self.endpoint)
+
+        receipt_id = str(uuid.uuid4())
+        expired_before_dispatch.status = AgentJob.STATUS_EXPIRED
+        expired_before_dispatch.result_id = receipt_id
+        expired_before_dispatch.result = {'status': 'expired', 'machine_id': self.endpoint.machine_id}
+        expired_before_dispatch.result_received_at = timezone.now()
+        expired_before_dispatch.save(update_fields=['status', 'result_id', 'result', 'result_received_at'])
+        AgentJobResultReceipt.objects.create(result_id=receipt_id, job=expired_before_dispatch,
+            endpoint=self.endpoint, payload_sha256='a' * 64, first_payload=expired_before_dispatch.result)
+        _assert_no_mutating_conflicts(self.endpoint)
+
+        SoftwareDeploymentTarget.objects.filter(campaign=campaign).update(
+            state=SoftwareDeploymentTarget.STATE_INCONCLUSIVE)
+        with self.assertRaisesRegex(ValueError, 'software_operation_reconciliation_required'):
+            _assert_no_mutating_conflicts(self.endpoint)
+
+    def test_reconciled_update_agent_with_conflicting_receipt_still_blocks_restart(self):
+        job = AgentJob.objects.create(endpoint=self.endpoint, job_type=AgentJob.TYPE_UPDATE_AGENT,
+            status=AgentJob.STATUS_INTERRUPTED, dispatched_at=timezone.now(), result_received_at=timezone.now(),
+            result_id=str(uuid.uuid4()), result={'status': 'completed', 'machine_id': self.endpoint.machine_id})
+        AgentJobResultReceipt.objects.create(result_id=job.result_id, job=job, endpoint=self.endpoint,
+            payload_sha256='b' * 64, first_payload=job.result, conflict_count=1,
+            last_conflict_at=timezone.now())
+        with self.assertRaisesRegex(ValueError, 'agent_update_reconciliation_required'):
+            _assert_no_mutating_conflicts(self.endpoint)
+
+    def test_reconciled_update_agent_result_releases_restart_conflict(self):
+        AgentJob.objects.create(endpoint=self.endpoint, job_type=AgentJob.TYPE_UPDATE_AGENT,
+            status=AgentJob.STATUS_INTERRUPTED, dispatched_at=timezone.now(),
+            result_received_at=timezone.now(), result_id=str(uuid.uuid4()),
+            result={'status': 'rolled_back', 'machine_id': self.endpoint.machine_id})
+        _assert_no_mutating_conflicts(self.endpoint)
 
     def test_execute_timeout_waits_for_authenticated_boot_reconciliation(self):
         requested = timezone.now()

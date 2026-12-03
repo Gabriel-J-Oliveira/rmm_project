@@ -77,6 +77,18 @@ internal static class OperationalActionTests
             RestartOperationGuard.WriteIntent(journal, new RestartIntentRecord(1, Guid.NewGuid().ToString(),
                 Guid.NewGuid().ToString(), RestartConfig().MachineId, "scheduled", DateTimeOffset.UtcNow,
                 DateTimeOffset.UtcNow.AddMinutes(-5)));
+            using (IDisposable? inventoryLease = await RestartOperationGuard.EnterJobAsync(RestartConfig(),
+                new AgentJobRequest { Id = Guid.NewGuid().ToString(), Type = "force_inventory" },
+                CancellationToken.None, journal))
+                Check(inventoryLease is null,
+                    "Read-only inventory needed to reconcile reboot evidence must not be blocked by the local journal.");
+            using (IDisposable? inspectionLease = await RestartOperationGuard.EnterJobAsync(RestartConfig(),
+                new AgentJobRequest { Id = Guid.NewGuid().ToString(), Type = "operational_action",
+                    Payload = new Dictionary<string, object?> { ["action_id"] = "windows_restart",
+                        ["restart_context"] = new { phase = "inspect" } } },
+                CancellationToken.None, journal))
+                Check(inspectionLease is null,
+                    "A read-only restart inspection must be allowed to reconcile the pending local journal.");
             bool mutationBlocked = false;
             try
             {

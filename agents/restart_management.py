@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.permissions import IsAuthenticated
@@ -261,16 +262,27 @@ def _assert_no_mutating_conflicts(endpoint, *, exclude_job_id=None):
     if unreconciled_printer_operation(endpoint, exclude_job_id=exclude_job_id):
         raise ValueError('printer_operation_reconciliation_required')
     from .software_campaign_models import SoftwareDeploymentTarget
-    if SoftwareDeploymentTarget.objects.filter(endpoint=endpoint, state__in=[
-            SoftwareDeploymentTarget.STATE_INCONCLUSIVE,
-            SoftwareDeploymentTarget.STATE_REBOOT_PENDING]).exists():
+    if SoftwareDeploymentTarget.objects.filter(endpoint=endpoint, state=
+            SoftwareDeploymentTarget.STATE_INCONCLUSIVE).exists():
         raise ValueError('software_operation_reconciliation_required')
     update_jobs = endpoint.jobs.filter(job_type=AgentJob.TYPE_UPDATE_AGENT)
     if exclude_job_id:
         update_jobs = update_jobs.exclude(pk=exclude_job_id)
     if update_jobs.filter(status__in=(AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT,
-            AgentJob.STATUS_RUNNING, AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED,
-            AgentJob.STATUS_EXPIRED)).exists():
+            AgentJob.STATUS_RUNNING)).exists():
+        raise ValueError('agent_update_reconciliation_required')
+    uncertain_update_jobs = update_jobs.filter(status__in=(AgentJob.STATUS_TIMED_OUT,
+        AgentJob.STATUS_INTERRUPTED, AgentJob.STATUS_EXPIRED))
+    for update_job in uncertain_update_jobs:
+        # Expiry before dispatch is proof the updater never received the job.
+        if (update_job.status == AgentJob.STATUS_EXPIRED
+                and not update_job.dispatched_at and not update_job.started_at):
+            continue
+        if update_job.result_received_at and update_job.result:
+            from .models import AgentJobResultReceipt
+            receipts = AgentJobResultReceipt.objects.filter(job=update_job)
+            if not receipts.filter(Q(conflict_count__gt=0) | Q(last_conflict_at__isnull=False)).exists():
+                continue
         raise ValueError('agent_update_reconciliation_required')
 
 
@@ -565,8 +577,11 @@ def reconcile_restart_boot(endpoint, machine_id, last_boot_time, uptime_seconds,
         return False
     intent = EndpointRestartIntent.objects.select_for_update().filter(
         endpoint=endpoint, machine_id_snapshot=machine_id,
-        status=EndpointRestartIntent.STATUS_AWAITING_RETURN,
-        reboot_requested_at__isnull=False).order_by('-reboot_requested_at').first()
+        reboot_requested_at__isnull=False).filter(
+            Q(status=EndpointRestartIntent.STATUS_AWAITING_RETURN)
+            | Q(status=EndpointRestartIntent.STATUS_INCONCLUSIVE,
+                status_reason='restart_return_reconciliation_expired')
+        ).order_by('-reboot_requested_at').first()
     if (not intent or boot_at <= intent.reboot_requested_at
             or (intent.baseline_last_boot_at and boot_at <= intent.baseline_last_boot_at)
             or (intent.baseline_uptime_seconds is not None and uptime_seconds >= intent.baseline_uptime_seconds)):

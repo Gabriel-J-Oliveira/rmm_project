@@ -105,7 +105,15 @@ internal static class RestartOperationGuard
         if (job.Type is "install_software" or "update_agent" or "restart_agent" or "repair_agent" or "uninstall_agent") return true;
         if (job.Type != "operational_action" || !job.Payload.TryGetValue("action_id", out object? raw)) return false;
         string action = raw?.ToString() ?? "";
-        if (action is "windows_update_install" or "printer_profile_operation" or "windows_restart"
+        if (action == "windows_restart")
+        {
+            if (!job.Payload.TryGetValue("restart_context", out object? restartContext) || restartContext is null)
+                return true;
+            JsonElement context = JsonSerializer.SerializeToElement(restartContext);
+            return !context.TryGetProperty("phase", out JsonElement phase)
+                || phase.GetString() != "inspect";
+        }
+        if (action is "windows_update_install" or "printer_profile_operation"
             or "start_service" or "stop_service" or "restart_service" or "flush_dns" or "gpupdate"
             or "run_approved_script") return true;
         if (action == "disk_cleanup" && job.Payload.TryGetValue("parameters", out object? parameters) && parameters is not null)
