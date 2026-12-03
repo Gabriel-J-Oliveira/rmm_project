@@ -1391,6 +1391,13 @@ class AgentJobsPullView(APIView):
         machine = authenticate_agent_token(request)
         now = timezone.now()
         protocol_v2 = request.headers.get('X-NightOwl-Job-Protocol') == '2'
+        # Printer dispatch and campaign controls share one lock. Acquire it
+        # before the endpoint row so an individual job cannot race campaign
+        # admission and a campaign job cannot escape concurrent pause/cancel.
+        if machine.jobs.filter(job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+                payload__action_id='printer_profile_operation', status=AgentJob.STATUS_QUEUED).exists():
+            from .printer_campaigns import lock_printer_scheduler_state
+            lock_printer_scheduler_state()
         # The result endpoint locks job then endpoint. Skip a busy endpoint here
         # so a concurrent result cannot form the inverse lock cycle.
         machine = AgentMachine.objects.select_for_update(skip_locked=True).filter(pk=machine.pk).first()

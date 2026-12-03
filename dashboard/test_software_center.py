@@ -207,6 +207,16 @@ class SoftwareCenterVisualTests(StaticLiveServerTestCase):
                 {'name': 'Old Only App', 'publisher': 'Old Vendor', 'version': '0.8'},
             ],
         )
+        campaign_endpoint = AgentMachine.objects.create(
+            hostname='LAB-PRINTER-CAMPAIGN', machine_id=str(uuid.uuid4()), agent_token_hash='6' * 64,
+            status=AgentMachine.STATUS_ONLINE, last_seen_at=timezone.now(),
+        )
+        InventorySnapshot.objects.create(machine=campaign_endpoint, hostname=campaign_endpoint.hostname,
+            collected_at=timezone.now(), received_at=timezone.now(), raw_payload={
+                'snapshot_source': 'heartbeat', 'machine_id': campaign_endpoint.machine_id,
+                'agent_version': campaign_endpoint.agent_version,
+                'agent': {'capabilities': ['jobs_protocol_v2', 'operational_action:printer_profile_operation:2']},
+            })
         SoftwarePackageRecord.objects.create(
             friendly_name='Visual Installer', original_filename='visual-installer.exe',
             package_type=SoftwarePackageRecord.TYPE_EXE, version='1.5', size_bytes=2048,
@@ -230,12 +240,21 @@ class SoftwareCenterVisualTests(StaticLiveServerTestCase):
                 'driver': {'strategy':'preinstalled', 'name':'Contoso Universal', 'architecture':'x64'},
             })
         jobs_before_browser = AgentJob.objects.count()
-        result = subprocess.run(
-            ['node', str(Path(settings.BASE_DIR) / 'tests/frontend/test_software_center_visual.cjs')],
-            env={**os.environ, 'NIGHTOWL_E2E_SERVER': self.live_server_url,
-                 'NIGHTOWL_E2E_SESSION': self.client.cookies['sessionid'].value},
-            capture_output=True, encoding='utf-8', timeout=90,
-        )
+        with override_settings(
+            NIGHTOWL_PRINTER_CAMPAIGNS_ENABLED=True,
+            NIGHTOWL_PRINTER_CAMPAIGNS_DISPATCH_ENABLED=False,
+            NIGHTOWL_PRINTER_CAMPAIGNS_DRY_RUN=True,
+            NIGHTOWL_PRINTER_OPERATIONS_ENABLED=True,
+            NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=(str(campaign_endpoint.pk),),
+            NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
+        ):
+            result = subprocess.run(
+                ['node', str(Path(settings.BASE_DIR) / 'tests/frontend/test_software_center_visual.cjs')],
+                env={**os.environ, 'NIGHTOWL_E2E_SERVER': self.live_server_url,
+                     'NIGHTOWL_E2E_SESSION': self.client.cookies['sessionid'].value,
+                     'NIGHTOWL_E2E_PRINTER_ENDPOINT': str(campaign_endpoint.pk)},
+                capture_output=True, encoding='utf-8', timeout=120,
+            )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(AgentJob.objects.count(), jobs_before_browser,
                          'Printer profile management must never create remote jobs.')

@@ -74,6 +74,8 @@ jobs:
           node tests/frontend/test_endpoint_terminal_clipboard.cjs
           node --check static/js/endpoint_printer_operations.js
           node --check tests/frontend/test_endpoint_printer_operations_e2e.cjs
+          node --check static/js/printer_campaigns.js
+          node tests/frontend/test_printer_campaigns_static.cjs
       - name: Alert policy configuration
         run: |
           node --test tests/frontend/test_alert_policies.cjs
