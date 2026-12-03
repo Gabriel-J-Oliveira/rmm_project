@@ -1840,6 +1840,10 @@ def record_collection(machine, collection_type: str, payload: dict) -> Inventory
     if collection_type == 'full_inventory' or 'oem_product' in hardware:
         from .asset_hardware import observe_hardware
         observe_hardware(machine.pk, snapshot, hardware)
+    if system.get('last_boot_time') is not None:
+        from .restart_management import reconcile_restart_boot
+        reconcile_restart_boot(machine, identity['machine_id'], system.get('last_boot_time'),
+                               system.get('uptime_seconds'), observed_at=timezone.now())
     return snapshot
 
 

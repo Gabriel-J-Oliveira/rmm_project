@@ -436,7 +436,7 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                       endpoint_id=str(endpoint.pk), action_id=action_id, action_version=action_version,
                       status=occurrence.status, reason=occurrence.reason)
                 continue
-            if policy_revision and action_id in {'windows_update_install', 'disk_cleanup'}:
+            if policy_revision and action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart'}:
                 scheduled_job_type = 'operational_action'
                 scheduled_payload = {
                     'action_id': action_id, 'action_version': action_version, 'parameters': payload,
@@ -468,9 +468,14 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                 else:
                     occurrence.status, occurrence.reason = 'enqueued', ''
             else:
-                job = AgentJob.objects.create(endpoint=endpoint, job_type=scheduled_job_type, payload=scheduled_payload,
-                    created_by=actor.get_username(), expires_at=occurrence.expires_at,
-                    correlation_id=str(occurrence.pk), timeout_seconds=action.timeout_seconds)
+                if action_id == 'windows_restart' and policy_revision:
+                    from .restart_management import create_restart_intent
+                    intent, job = create_restart_intent(actor, endpoint.pk, payload,
+                        request_id=str(occurrence.pk), policy_context=scheduled_payload.get('policy_context'))
+                else:
+                    job = AgentJob.objects.create(endpoint=endpoint, job_type=scheduled_job_type, payload=scheduled_payload,
+                        created_by=actor.get_username(), expires_at=occurrence.expires_at,
+                        correlation_id=str(occurrence.pk), timeout_seconds=action.timeout_seconds)
                 occurrence.job = job
                 occurrence.status, occurrence.reason = 'enqueued', ''
                 AuditEvent.objects.create(event_type='job.created', title='Job de automacao criado',
@@ -722,6 +727,8 @@ def scheduler_round(now=None, limit=20, analysis_dry_run=False):
                 definition.save()
                 audit(definition,'retry',attempt=definition.retry_count,reason=definition.last_error,state=definition.state)
             failed+=1
+    from .restart_management import process_pending_restart_intents
+    restart_intents = process_pending_restart_intents(now=now, limit=min(100, limit * 5))
     from .execution_policies import reevaluate_waiting_policy_occurrences
     waiting_policy_occurrences = reevaluate_waiting_policy_occurrences(now=now, limit=min(100, limit * 5))
     changes={'processed':processed,'failed':failed}
@@ -729,7 +736,8 @@ def scheduler_round(now=None, limit=20, analysis_dry_run=False):
         changes['last_success_at']=now
     AutomationSchedulerHealth.objects.filter(key='jobs').update(**changes)
     result={'processed':processed,'failed':failed,
-            'policy_occurrences_rechecked':waiting_policy_occurrences}
+            'policy_occurrences_rechecked':waiting_policy_occurrences,
+            'restart_intents': restart_intents}
     if analysis_enabled or analysis_dry_run:
         from .telemetry_persisted_analysis import scheduled_analysis_round
         analysis = scheduled_analysis_round(
@@ -755,11 +763,14 @@ def validate_scheduled_dispatch(job):
     action_id = occurrence.snapshot.get('action_id', occurrence.snapshot.get('job_type'))
     action_version = occurrence.snapshot.get('action_version', 1)
     action = get_action(action_id, action_version)
-    expected_job_type = 'operational_action' if action_id in {'windows_update_install', 'disk_cleanup'} else action_id
+    expected_job_type = 'operational_action' if action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart'} else action_id
     if action is None or action.action_id != action_id or job.job_type != expected_job_type:
         raise ValueError('automation_action_version_unavailable')
     payload=validate_payload(action_id,occurrence.snapshot.get('payload',{}),version=action_version)
-    if job.job_type == 'operational_action' and action_id in {'windows_update_install', 'disk_cleanup'}:
+    if action_id == 'windows_restart' and occurrence.snapshot.get('policy_id'):
+        from .restart_management import normalize_parameters
+        payload = normalize_parameters(payload, policy=True)
+    if job.job_type == 'operational_action' and action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart'}:
         from .models import IntelligentExecutionPolicyRevision
         from .execution_policies import policy_revision_for_definition
         revision = policy_revision_for_definition(occurrence.definition)
@@ -776,6 +787,11 @@ def validate_scheduled_dispatch(job):
                 'condition_handling': revision.condition_handling,
             },
         }
+        if action_id == 'windows_restart':
+            restart_context = job.payload.get('restart_context') if isinstance(job.payload, dict) else None
+            if not isinstance(restart_context, dict):
+                raise ValueError('restart_context_invalid')
+            payload['restart_context'] = restart_context
     if action_id=='ping':
         endpoint=job.endpoint
         payload['target']=endpoint.hostname.rstrip('.') + ('.'+endpoint.domain.rstrip('.') if endpoint.domain and not endpoint.hostname.lower().endswith('.'+endpoint.domain.lower()) else '')

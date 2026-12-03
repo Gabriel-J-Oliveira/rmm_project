@@ -72,6 +72,7 @@ public sealed class JobExecutor
 
         try
         {
+            using IDisposable? mutationLease = await RestartOperationGuard.EnterJobAsync(config, job, jobToken);
             if (job.Type == "sync_software_publisher_policy")
             {
                 SoftwarePublisherPolicyStore.Apply(config, job);

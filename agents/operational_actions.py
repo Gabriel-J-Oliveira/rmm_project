@@ -29,7 +29,9 @@ TIMEOUT_SECONDS = 15
 def validate_payload(payload, *, allow_expired_policy_context=False):
     if (not isinstance(payload, dict)
             or set(payload) not in ({'action_id', 'action_version', 'parameters'},
-                                    {'action_id', 'action_version', 'parameters', 'policy_context'})):
+                                    {'action_id', 'action_version', 'parameters', 'policy_context'},
+                                    {'action_id', 'action_version', 'parameters', 'restart_context'},
+                                    {'action_id', 'action_version', 'parameters', 'restart_context', 'policy_context'})):
         raise ValueError('invalid_action_envelope')
     action = payload['action_id']
     if not isinstance(action, str) or action not in CATALOG:
@@ -48,6 +50,22 @@ def validate_payload(payload, *, allow_expired_policy_context=False):
             from .windows_update import validate_policy_context
             normalized['policy_context'] = validate_policy_context(
                 payload['policy_context'], allow_expired=allow_expired_policy_context)
+        return normalized
+    if action == 'windows_restart':
+        from .restart_management import normalize_parameters
+        policy_context = payload.get('policy_context')
+        normalized = {'action_id': action, 'action_version': version,
+                      'parameters': normalize_parameters(params, policy=bool(policy_context))}
+        if policy_context:
+            from .windows_update import validate_policy_context
+            normalized['policy_context'] = validate_policy_context(
+                policy_context, allow_expired=allow_expired_policy_context)
+        if 'restart_context' in payload:
+            context = payload['restart_context']
+            if not isinstance(context, dict) or set(context) != {
+                    'intent_id', 'phase', 'sequence', 'machine_id', 'mode', 'actor', 'session_snapshot', 'expires_at'}:
+                raise ValueError('restart_context_invalid')
+            normalized['restart_context'] = context
         return normalized
     if action == 'printer_profile_operation':
         normalized = {'action_id': action, 'action_version': version,
@@ -120,6 +138,10 @@ def validate_dispatch(job, *, creating=False):
     if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
         raise ValueError('operational_actions_disabled')
     authorize_scope(operator, job.endpoint, payload['action_id'], payload['parameters'])
+    if payload['action_id'] != 'windows_restart':
+        from .restart_management import has_active_restart, job_mutates_endpoint
+        if job_mutates_endpoint(job) and has_active_restart(job.endpoint):
+            raise ValueError('restart_operation_conflict')
     if payload['action_id'] in admin.PERMISSIONS:
         admin.validate_dispatch(job, operator, creating)
     if payload['action_id'] == 'disk_cleanup':
@@ -131,12 +153,14 @@ def validate_dispatch(job, *, creating=False):
     endpoint = job.endpoint
     capability = ('windows_update_install:1' if payload['action_id'] == 'windows_update_install'
                   else 'disk_cleanup:1' if payload['action_id'] == 'disk_cleanup'
+                  else 'windows_restart:1' if payload['action_id'] == 'windows_restart'
                   else f"operational_action:{payload['action_id']}:{payload['action_version']}")
     if (not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1
             or not internal_capability(endpoint, capability)):
         raise ValueError('action_capability_unconfirmed')
     maximum_timeout = (14400 if payload['action_id'] == 'windows_update_install'
                        else 120 if payload['action_id'] == 'printer_profile_operation'
+                       else 3900 if payload['action_id'] == 'windows_restart'
                        else 900 if payload['action_id'] == 'disk_cleanup' else TIMEOUT_SECONDS)
     if job.timeout_seconds is None or not 5 <= job.timeout_seconds <= maximum_timeout:
         raise ValueError('invalid_action_timeout')
@@ -158,6 +182,9 @@ def validate_dispatch(job, *, creating=False):
         from .disk_cleanup import assert_no_unresolved_cleanup
         if payload['parameters']['mode'] in {'execute', 'policy'}:
             assert_no_unresolved_cleanup(endpoint, exclude_job_id=job.pk)
+    if payload['action_id'] == 'windows_restart':
+        from .restart_management import validate_job_dispatch
+        validate_job_dispatch(job, creating=creating)
     if payload['action_id'] == 'run_approved_script':
         from .script_library import validate_dispatch as validate_script_dispatch
         validate_script_dispatch(job, payload['parameters'])
@@ -226,6 +253,10 @@ def validate_completion(job, result):
         from .disk_cleanup import validate_result
         validate_result(job, output)
         return
+    if payload['action_id'] == 'windows_restart':
+        from .restart_management import _validate_agent_output
+        _validate_agent_output(job, output)
+        return
     common = {'schema_version', 'action_id', 'action_version', 'success'}
     fields = {'service_name', 'state'} if payload['action_id'] == 'query_service' else set()
     if (not isinstance(output, dict) or set(output) != common | fields
@@ -243,6 +274,24 @@ class OperationalActionView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, endpoint_id):
+        body = request.data if isinstance(request.data, dict) else {}
+        if body.get('action_id') == 'windows_restart':
+            from .restart_management import create_restart_intent
+            request_id = body.get('request_id')
+            if not request_id:
+                import uuid
+                request_id = str(uuid.uuid4())
+            try:
+                intent, job = create_restart_intent(request.user, endpoint_id,
+                    body.get('parameters'), request_id, request=request)
+            except PermissionError:
+                return Response({'error': 'action_forbidden'}, status=403)
+            except AgentMachine.DoesNotExist:
+                return Response({'error': 'endpoint_not_found'}, status=404)
+            except ValueError as exc:
+                return Response({'error': str(exc)}, status=409)
+            return Response({'intent_id': str(intent.pk), 'job_id': str(job.pk) if job else None,
+                             'status': intent.status}, status=201)
         try:
             job = create_action_job(request.user, endpoint_id, request.data)
         except PermissionError:

@@ -43,6 +43,7 @@ public sealed class OperationalActions
     public const int MaxTimeoutSeconds = 15;
     public const int MaxPrinterOperationTimeoutSeconds = 120;
     public const int MaxWindowsUpdateTimeoutSeconds = 14400;
+    public const int MaxWindowsRestartTimeoutSeconds = 3900;
     public static IReadOnlyDictionary<string, OperationalActionDefinition> Catalog { get; } =
         new ReadOnlyDictionary<string, OperationalActionDefinition>(new Dictionary<string, OperationalActionDefinition>(StringComparer.Ordinal)
         {
@@ -55,6 +56,9 @@ public sealed class OperationalActions
             ["disk_cleanup"] = new("disk_cleanup", 1, true,
                 Array.AsReadOnly(new[] { "mode", "categories", "min_age_days", "max_bytes", "volume",
                     "preview_job_id", "preview_sha256", "items", "confirm_cleanup" })),
+            ["windows_restart"] = new("windows_restart", 1, true,
+                Array.AsReadOnly(new[] { "mode", "reason", "maintenance_authorized", "notice_minutes",
+                    "defer_minutes", "max_deferrals", "window_start", "window_end", "timezone", "confirm_restart" })),
             ["run_approved_script"] = new("run_approved_script", 1, false, Array.AsReadOnly(new[] { "script_id", "script_version", "sha256", "parameters" })),
             ["start_service"] = new("start_service", 1, true, Array.AsReadOnly(new[] { "service_name" })),
             ["stop_service"] = new("stop_service", 1, true, Array.AsReadOnly(new[] { "service_name" })),
@@ -69,28 +73,33 @@ public sealed class OperationalActions
     private readonly IWindowsUpdateAction _windowsUpdate;
     private readonly IPrinterProfileOperationAction _printerOperation;
     private readonly IDiskCleanupAction _diskCleanup;
+    private readonly IWindowsRestartAction _restart;
     public OperationalActions(IOperationalActionNative? native = null, AdministrativeActions? administrative = null,
         IWindowsUpdateAction? windowsUpdate = null, IPrinterProfileOperationAction? printerOperation = null,
-        IDiskCleanupAction? diskCleanup = null)
+        IDiskCleanupAction? diskCleanup = null, IWindowsRestartAction? restart = null)
     {
         _native = native ?? new WindowsOperationalActionNative();
         _administrative = administrative ?? new AdministrativeActions();
         _windowsUpdate = windowsUpdate ?? new WindowsUpdateAgent();
         _printerOperation = printerOperation ?? new PrinterProfileOperationAgent();
         _diskCleanup = diskCleanup ?? new DiskCleanupAgent();
+        _restart = restart ?? new WindowsRestartAgent();
     }
 
     public static OperationalActionRequest Validate(AgentConfig config, AgentJobRequest job)
     {
         JsonElement p = JsonSerializer.SerializeToElement(job.Payload);
         bool hasPolicyContext = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("policy_context", out _);
-        if (p.ValueKind != JsonValueKind.Object || p.EnumerateObject().Count() != (hasPolicyContext ? 4 : 3) ||
+        bool hasRestartContext = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("restart_context", out _);
+        if (p.ValueKind != JsonValueKind.Object || p.EnumerateObject().Count() != (hasPolicyContext && hasRestartContext ? 5 : hasPolicyContext || hasRestartContext ? 4 : 3) ||
             !p.TryGetProperty("action_id", out var id) || id.ValueKind != JsonValueKind.String ||
             !p.TryGetProperty("action_version", out var version) || version.ValueKind != JsonValueKind.Number ||
             !version.TryGetInt32(out int v) || !p.TryGetProperty("parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException("invalid_action_envelope");
         string action = id.GetString()!;
-        if (hasPolicyContext && action is not ("windows_update_install" or "disk_cleanup"))
+        if (hasPolicyContext && action is not ("windows_update_install" or "disk_cleanup" or "windows_restart"))
+            throw new InvalidOperationException("invalid_action_envelope");
+        if (hasRestartContext && action != "windows_restart")
             throw new InvalidOperationException("invalid_action_envelope");
         if (!Catalog.TryGetValue(action, out var definition)) throw new InvalidOperationException("unknown_action");
         if (v != definition.Version) throw new InvalidOperationException("unsupported_action_version");
@@ -115,6 +124,12 @@ public sealed class OperationalActions
                 || (mode == "policy") != hasPolicyContext)
                 throw new InvalidOperationException("invalid_disk_cleanup_parameters");
             DiskCleanupAgent.ValidateParameters(config, job, parameters, mode);
+        }
+        if (action == "windows_restart")
+        {
+            if (!hasRestartContext || !parameterNames.SequenceEqual(definition.Parameters.Order()))
+                throw new InvalidOperationException("restart_context_invalid");
+            WindowsRestartAgent.ValidateEnvelope(config, job, p, hasPolicyContext);
         }
         bool categoryPolicy = action == "windows_update_install" && hasPolicyContext &&
             parameterNames.SequenceEqual(new[] { "categories", "reboot_behavior", "selection_mode" });
@@ -188,7 +203,8 @@ public sealed class OperationalActions
                 .Where(x => !AdministrativeActions.Contains(x.Id) || AdministrativeActions.CanAdvertise(config, x.Id))
                 .Where(x => x.Id != "printer_profile_operation" || PrinterProfileOperationAgent.CanAdvertise(config))
                 .Select(x => x.Id == "windows_update_install" ? "windows_update_install:1"
-                    : x.Id == "disk_cleanup" ? "disk_cleanup:1" : $"operational_action:{x.Id}:{x.Version}")
+                    : x.Id == "disk_cleanup" ? "disk_cleanup:1"
+                    : x.Id == "windows_restart" ? "windows_restart:1" : $"operational_action:{x.Id}:{x.Version}")
                 .Where(capability => capability != "windows_update_install:1" || config.WindowsUpdateInstallEnabled)
                 .Concat(config.AllowedOperationalActions.Contains("run_approved_script", StringComparer.Ordinal) && ApprovedScripts.Enabled(config)
                     ? new[] { ApprovedScripts.Capability } : Array.Empty<string>()) : Array.Empty<string>();
@@ -198,6 +214,7 @@ public sealed class OperationalActions
         var request = Validate(config, job);
         if (AdministrativeActions.Contains(request.Id)) return _administrative.Execute(config, job, ct);
         if (request.Id == "windows_update_install") return _windowsUpdate.Install(config, job, ct);
+        if (request.Id == "windows_restart") return _restart.Execute(config, job, ct);
         if (request.Id == "printer_profile_operation")
             return _printerOperation.Execute(config, job, request.PrinterOperation ?? throw new InvalidOperationException("printer_operation_invalid"), ct);
         if (request.Id == "disk_cleanup")

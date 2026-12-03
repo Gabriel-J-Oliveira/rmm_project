@@ -654,7 +654,7 @@ def revalidate_policy_dispatch(job, occurrence):
     authorize(user, 'execute_policy')
     from .native_actions import get_action, validate_schema
     action = get_action(revision.action_id, revision.action_version)
-    expected_job_type = ('operational_action' if revision.action_id in {'windows_update_install', 'disk_cleanup'}
+    expected_job_type = ('operational_action' if revision.action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart'}
                          else revision.action_id)
     if not action or action.action_id != revision.action_id or job.job_type != expected_job_type or action.version != revision.action_version:
         raise ValueError('automation_action_version_unavailable')
@@ -664,13 +664,17 @@ def revalidate_policy_dispatch(job, occurrence):
     endpoint_identity(job.endpoint, snapshot.get('target'))
     if not known_v2(job.endpoint):
         raise ValueError('jobs_v2_capability_unconfirmed')
-    expected_payload = validate_schema(action.parameter_schema, revision.parameters)
+    if revision.action_id == 'windows_restart':
+        from .restart_management import normalize_parameters
+        expected_payload = normalize_parameters(revision.parameters, policy=True)
+    else:
+        expected_payload = validate_schema(action.parameter_schema, revision.parameters)
     if job.job_type == 'ping':
         endpoint = job.endpoint
         expected_payload['target'] = endpoint.hostname.rstrip('.') + (
             '.' + endpoint.domain.rstrip('.') if endpoint.domain and
             not endpoint.hostname.lower().endswith('.' + endpoint.domain.lower()) else '')
-    if revision.action_id in {'windows_update_install', 'disk_cleanup'}:
+    if revision.action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart'}:
         expected_payload = {
             'action_id': revision.action_id, 'action_version': revision.action_version,
             'parameters': expected_payload,
@@ -681,6 +685,11 @@ def revalidate_policy_dispatch(job, occurrence):
                 'condition_handling': revision.condition_handling,
             },
         }
+        if revision.action_id == 'windows_restart':
+            restart_context = job.payload.get('restart_context') if isinstance(job.payload, dict) else None
+            if not isinstance(restart_context, dict):
+                raise ValueError('restart_context_invalid')
+            expected_payload['restart_context'] = restart_context
     if (job.payload != expected_payload or job.expires_at != occurrence.expires_at
             or timezone.now() < occurrence.scheduled_for or occurrence.expires_at <= timezone.now()):
         raise ValueError('execution_policy_job_contract_changed')
@@ -693,6 +702,23 @@ def revalidate_policy_dispatch(job, occurrence):
         occurrence.reason = reason
         record_occurrence_evaluation(occurrence, revision, evaluation, decision, reason, user)
         occurrence.save(update_fields=['status', 'reason', 'snapshot'])
+        if revision.action_id == 'windows_restart':
+            from .restart_management import defer_restart_policy_dispatch
+            if decision == 'waiting_condition':
+                defer_restart_policy_dispatch(job, reason)
+            else:
+                from .models import EndpointRestartIntent
+                context = job.payload.get('restart_context') if isinstance(job.payload, dict) else {}
+                intent = EndpointRestartIntent.objects.select_for_update().filter(
+                    pk=(context or {}).get('intent_id'), endpoint=job.endpoint).first()
+                if intent and intent.status not in {'cancelled', 'expired', 'reboot_confirmed'}:
+                    intent.status = EndpointRestartIntent.STATUS_FAILED
+                    intent.status_reason = reason[:80]
+                    intent.next_action_at = None
+                    intent.save(update_fields=['status', 'status_reason', 'next_action_at', 'updated_at'])
+                    from .restart_management import _audit
+                    _audit(intent, 'endpoint.restart.policy_ignored', None, reason=reason,
+                           metadata={'job_id': str(job.pk)})
         if decision == 'skipped':
             job.status = AgentJob.STATUS_CANCELLED
             job.error_code = 'POLICY_CONDITION_NOT_MET'

@@ -154,6 +154,26 @@ _actions = [
             capabilities=('disk_cleanup:1',), permissions=('agents.view_agentmachine',),
             risk='high', confirmation=True, timeout=900, idempotency='request_id_and_preview_digest',
             validator='disk_cleanup', icon='hard-drive-download'),
+    _action('windows_restart', 1, 'Gerenciar reinicialização',
+            'Informa, agenda ou solicita uma reinicialização Windows autorizada; nunca força o fechamento de aplicações.',
+            'maintenance', ('manual', 'automation'), properties={
+                'mode': _field('enum', 'Modalidade', choices=[
+                    'inform', 'when_no_users', 'notify_defer', 'authorized_window', 'technician_approval']),
+                'reason': _field('string', 'Motivo', minLength=5, maxLength=500),
+                'maintenance_authorized': _field('boolean', 'Manutenção programada autorizada', default=False),
+                'notice_minutes': _field('integer', 'Aviso antes do reinício (minutos)', minimum=5, maximum=60, default=15),
+                'defer_minutes': _field('integer', 'Adiamento (minutos)', minimum=5, maximum=180, default=30),
+                'max_deferrals': _field('integer', 'Limite de adiamentos', minimum=0, maximum=3, default=3),
+                'window_start': _field('string', 'Início da janela', pattern=r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$', default='19:00'),
+                'window_end': _field('string', 'Fim da janela', pattern=r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$', default='23:00'),
+                'timezone': _field('string', 'Fuso horário', minLength=1, maxLength=80, default='America/Sao_Paulo'),
+                'confirm_restart': _field('boolean', 'Confirmo a solicitação de reinicialização', default=False),
+            }, required=('mode', 'reason', 'maintenance_authorized', 'notice_minutes',
+                         'defer_minutes', 'max_deferrals', 'window_start', 'window_end',
+                         'timezone', 'confirm_restart'),
+            capabilities=('windows_restart:1',), permissions=('agents.request_endpoint_restart',),
+            risk='high', confirmation=True, timeout=3900, idempotency='restart_intent_request_id',
+            validator='windows_restart', icon='power'),
     _action('collect_services', 1, 'Consultar serviços', 'Consulta serviços pela coleta paginada autorizada.',
             'inventory', ('manual',), capabilities=(),
             capability_any_of=(('collect_services_paged:2', 'collect_services_paged:3'),), timeout=120),
@@ -250,7 +270,7 @@ CURRENT_ACTIONS = MappingProxyType({item.action_id: item for item in _actions if
 AUTOMATION_ACTIONS = tuple(item for item in _actions if item.available and 'automation' in item.execution_modes)
 OPERATIONAL_ACTIONS = MappingProxyType({item.action_id: item for item in _actions
     if (item.category in ('operations', 'accounts') and item.validator in ('schema', 'approved_script', 'administrative'))
-    or item.action_id in {'windows_update_install', 'printer_profile_operation', 'disk_cleanup'}})
+    or item.action_id in {'windows_update_install', 'printer_profile_operation', 'disk_cleanup', 'windows_restart'}})
 
 
 def get_action(action_id, version=None):
@@ -273,6 +293,9 @@ def materialized_action_timeout(job):
     else:
         action_id, version = job.job_type, None
     action = get_action(action_id, version)
+    if action_id == 'windows_restart' and isinstance(payload, dict):
+        timeout = getattr(job, 'timeout_seconds', None)
+        return timeout if type(timeout) is int and 5 <= timeout <= 3900 else None
     if action and job.timeout_seconds == action.timeout_seconds:
         return action.timeout_seconds
     return None
@@ -425,7 +448,16 @@ class NativeActionCatalogView(APIView):
 
     @staticmethod
     def _availability(user, endpoint, action, mode):
-        if mode == 'automation':
+        if action.action_id == 'windows_restart':
+            from .restart_management import endpoint_allowed
+            allowed, reason = endpoint_allowed(endpoint)
+            if not allowed:
+                return {'enabled': False, 'reason': reason}
+            if not user.has_perm('agents.request_endpoint_restart'):
+                return {'enabled': False, 'reason': 'action_forbidden'}
+            if mode == 'automation' and not user.has_perm('agents.execute_policy'):
+                return {'enabled': False, 'reason': 'policy_execution_forbidden'}
+        elif mode == 'automation':
             from .automation import endpoint_identity, known_v2
             try:
                 endpoint_identity(endpoint)
