@@ -375,7 +375,11 @@ class ContinuousTelemetryTests(TestCase):
     def test_rollup_to_hour_and_expiry_preserve_weighted_evidence(self):
         persist_windows(self.machine,[window(self.at),window(self.at+timedelta(minutes=1))])
         compact_history(apply=True, now=self.at+timedelta(days=31))
-        row = EndpointPerformanceSample.objects.get(schema_version=2)
+        row = EndpointPerformanceSample.objects.get(
+            endpoint=self.machine,
+            schema_version=2,
+            resolution_seconds=3600,
+        )
         self.assertEqual(row.resolution_seconds,3600)
         self.assertEqual(row.metric_summaries['received_samples'],12)
         self.assertEqual(row.metric_summaries['metrics']['cpu.usage_percent']['max'],95)
