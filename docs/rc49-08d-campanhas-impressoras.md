@@ -13,7 +13,7 @@ O incremento não instala drivers, não altera GPO, não executa impersonação 
 - `PrinterOperationCampaignAttempt` preserva request ID, job, ordinal, dispatch, recibos, resultado e prova de retry.
 - `PrinterOperationCampaignSchedulerState` fornece o lock compartilhado de admissão usado também pelas operações individuais 08C.
 
-A migration local `0074_rc49_printer_operation_campaigns` depende de `0073_rc49_printer_profiles`. A numeração e a dependência final precisam ser confirmadas com o responsável pela RC49-07B antes de publicar a branch; esta migration não foi aplicada operacionalmente.
+A migration `0074_rc49_printer_operation_campaigns` está reservada para a RC49-08D e depende de `0073_rc49_printer_profiles`. Ela não foi aplicada operacionalmente.
 
 O pré-check e a confirmação explícita usam um digest de prévia assinado pelo servidor. O request ID fica vinculado ao digest da intenção, portanto replay com horário, fuso ou concorrência diferentes é rejeitado. O scheduler revalida autorização, perfil aprovado, identidade, capability, flags, allowlist, conectividade e conflitos antes da materialização e novamente no pull.
 
@@ -46,22 +46,28 @@ O comando `process_printer_operation_campaigns` é chamado pelo runner de manute
 
 Cobertura incluída para prévia de 1.000 endpoints sintéticos, allowlist revogada, identidade duplicada, endpoint offline, agendamento futuro, dry-run sem escrita, idempotência, replay com intenção divergente, pausa antes do pull, cancelamento de job ainda queued, acompanhamento de job enviado, retry seguro e verificação de estados pendentes. O gate Windows executa a validação de layout/responsividade via navegador real e captura screenshots desktop e mobile.
 
-Execução local mais recente:
+Validação comparativa local:
 
-- `agents.test_printer_campaigns` e `dashboard.test_software_center`: **27 passaram, 2 skips** (concorrência `select_for_update` não disponível em SQLite).
-- `agents.test_printer_operations` e `agents.test_printer_campaigns`: **31 passaram, 3 skips** (testes condicionados a PostgreSQL).
-- Chrome E2E desktop/mobile: passou; confirmou prévia, confirmação explícita, criação sem despacho (dispatch desligado), detalhe paginado e ausência de overflow móvel.
-- `manage.py check`, `makemigrations --check --dry-run`, `git diff --check`, `node --check` e contrato estático JS: passaram.
+- Foco 08D após a correção PostgreSQL: `agents.test_printer_campaigns`: **16 passaram, 2 skips** em SQLite; os skips são testes que exigem `select_for_update` real.
+- Antes da correção do lock, `agents.test_printer_campaigns` + `dashboard.test_software_center`: **27 passaram, 2 skips**; `agents.test_printer_operations` + `agents.test_printer_campaigns`: **31 passaram, 3 skips**.
+- Chrome E2E desktop/mobile passou, confirmando prévia, confirmação, ausência de despacho sob configuração padrão e ausência de overflow móvel.
+- `manage.py check`, `makemigrations --check --dry-run`, `git diff --check`, `node --check` e contrato estático JS passaram.
+- Main limpa `eb95892`: **1.697 testes, 4 failures, 4 errors, 73 skips**.
+- Branch 08D antes do ajuste PostgreSQL: **1.712 testes, 3 failures, 4 errors, 73 skips** (inclui 15 testes do incremento).
 
-Os testes concorrentes de PostgreSQL são gate de CI e ainda precisam ser executados no runner PostgreSQL antes da integração. A sincronização do navegador no runner Windows também depende dos gates remotos; o teste local usa Chrome instalado apenas como teste.
+As quatro ocorrências de erro coincidem nas duas bases: `test_windows_update_policy_failure_is_terminal_and_timeout_requires_reconciliation` (job ausente), `test_only_safe_frames_are_consumed_and_actual_exit_preserved` (helper chamado sem `endpoint_ip` e `expected_computer`) e os dois testes de `SecurityPreflightCommandTests` nos quais `git init` falha dentro de diretórios temporários. São fora do escopo da 08D e estão reproduzidas na main.
 
-Na regressão local ampla (`manage.py test agents dashboard config --exclude-tag windows_e2e`), executaram-se 1.712 testes, com 73 skips, 4 falhas e 4 erros. Os casos identificados são anteriores e fora dos arquivos/fluxos desta entrega: `agents.test_execution_policies.ExecutionPolicyTests.test_windows_update_policy_failure_is_terminal_and_timeout_requires_reconciliation` (job ausente), `dashboard.test_remote_install_diagnostics.InstallDiagnosticTests.test_only_safe_frames_are_consumed_and_actual_exit_preserved` (chamada de helper sem os novos argumentos obrigatórios) e `dashboard.test_remote_install.RemoteInstallJobTests.test_global_single_active_job_and_stale_reconciliation` (job ficou `QUEUED`). A suíte focada 08C/08D passa. Como o resumo amplo registrou ainda resultados além desses casos e o terminal truncou parte dos diagnósticos, a validação CI remota continua necessária para classificar o conjunto completo.
+Falhas pré-existentes observadas em ambas as suítes amplas: `test_jobs_and_installation_render_batch_ui_without_dispatch` e `test_global_single_active_job_and_stale_reconciliation`. As outras falhas variaram com a composição/ordem da suíte: na main falharam `test_unreconciled_windows_update_blocks_a_later_policy_occurrence` e `test_stale_install_outcome_blocks_reinstallation`; na branch falhou `test_v3_is_selected_only_for_advertised_capability_and_keeps_actual_cursor_count`. Os três casos variáveis passaram em execução isolada na outra base; portanto são classificados como dependentes do contexto da suíte, não como regressões demonstradas da 08D.
 
-Este ambiente local não tem serviço PostgreSQL nem Docker; a concorrência PostgreSQL real não foi executada localmente. A branch ainda não foi publicada: a confirmação de numeração da migration 0074 foi solicitada na conversa da PR #86 e os gates GitHub ainda não foram disparados.
+O workflow remoto executou os testes PostgreSQL e Windows. O primeiro attempt identificou um defeito concreto da 08D em `queue_campaign_verification`: `select_for_update()` incluía a relação opcional `endpoint`, e PostgreSQL rejeitou o lock no lado nullable do outer join. O alvo agora é bloqueado com `of=('self',)` e o endpoint continua sendo bloqueado explicitamente pela consulta seguinte. Foi adicionada regressão `test_manual_verification_locks_nullable_target_without_locking_outer_join`, condicionada a backend com `select_for_update`. A revalidação remota desse ajuste está pendente no novo HEAD.
+
+O primeiro attempt remoto aprovou os gates SQLite, concorrência/idempotência PostgreSQL, contratos/deployment Windows e comparação isolada Chrome. O Windows .NET e terminal E2E também passou. Apenas o workflow `Identity regression (postgresql)` ficou vermelho pelo erro de lock acima. Esta estação não possui PostgreSQL/Docker, então a regressão específica depende do runner PostgreSQL.
+
+A branch `codex/rc49-08d-printer-campaigns` está publicada na PR #100, em draft. O commit original `9544cada8dae2a099e4300d699f8537c22d3b290` permanece como ancestral direto; os ajustes são commits adicionais sem reescrita de histórico.
 
 ## Operação e limitações
 
 - Nenhuma campanha operacional foi criada ou executada fora do banco temporário dos testes.
 - Não há publicação, ativação de flag, migration operacional, distribuição de agente ou alteração em endpoints reais.
 - O executor 08C tem limitações já documentadas: instalação por SYSTEM não comprova visibilidade na sessão do usuário; drivers continuam preinstalados ou gerenciados pelo servidor; nenhuma porta/driver compartilhado é removido.
-- Antes de publicar, coordenar a folha de migration com Codex 1. O merge da PR #86 permanece fora de escopo e intacto.
+- O diff funcional permanece na PR #100, em draft, para revisão; a PR #86 permanece intacta.

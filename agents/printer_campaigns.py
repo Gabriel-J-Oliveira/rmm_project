@@ -910,7 +910,10 @@ def queue_campaign_verification(actor, campaign_id, target_id, request_id):
     request_uuid = _uuid(request_id, 'printer_campaign_request_id_invalid')
     lock_printer_scheduler_state()
     campaign = PrinterOperationCampaign.objects.select_for_update().filter(pk=campaign_id).first()
-    target = PrinterOperationCampaignTarget.objects.select_for_update().select_related('endpoint').filter(
+    # The endpoint relation is nullable (SET_NULL). PostgreSQL rejects an
+    # unrestricted FOR UPDATE across the nullable side of this join, so lock
+    # only the target row here and lock the endpoint explicitly below.
+    target = PrinterOperationCampaignTarget.objects.select_for_update(of=('self',)).select_related('endpoint').filter(
         pk=target_id, campaign=campaign).first() if campaign else None
     if not target or target.state not in {PrinterOperationCampaignTarget.STATE_PENDING_INSTALL,
             PrinterOperationCampaignTarget.STATE_PENDING_REMOVE, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE}:

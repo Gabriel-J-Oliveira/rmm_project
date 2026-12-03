@@ -272,6 +272,32 @@ class PrinterCampaignPostgresConcurrencyTests(TransactionTestCase):
     reset_sequences = True
 
     @skipUnlessDBFeature('has_select_for_update')
+    def test_manual_verification_locks_nullable_target_without_locking_outer_join(self):
+        operator = get_user_model().objects.create_superuser('printer-campaign-verify-pg')
+        profile, revision = _approved_unc_profile(operator)
+        endpoint, _token = AgentMachine.create_with_token(hostname='VERIFY-PRINTER-PG',
+            machine_id=str(uuid.uuid4()), status=AgentMachine.STATUS_ONLINE)
+        endpoint.last_seen_at = timezone.now()
+        endpoint.save(update_fields=['last_seen_at', 'updated_at'])
+        InventorySnapshot.objects.create(machine=endpoint, hostname=endpoint.hostname, collected_at=timezone.now(),
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                'agent_version': endpoint.agent_version,
+                'agent': {'capabilities': ['jobs_protocol_v2', 'operational_action:printer_profile_operation:2']}})
+        allowlist = (str(endpoint.pk),)
+        with override_settings(**DEFAULT_SETTINGS, NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=allowlist):
+            campaign, _ = create_printer_campaign(operator, request_id=str(uuid.uuid4()),
+                profile_id=profile.pk, revision=revision.revision, operation='install',
+                endpoint_ids=[str(endpoint.pk)], confirmation=True, reason='PostgreSQL verification lock regression')
+            target = campaign.targets.get()
+            target.state = PrinterOperationCampaignTarget.STATE_PENDING_INSTALL
+            target.save(update_fields=['state', 'updated_at'])
+
+            job = queue_campaign_verification(operator, campaign.pk, target.pk, str(uuid.uuid4()))
+
+        self.assertEqual(job.payload['parameters']['operation'], 'verify')
+        self.assertEqual(job.job_type, AgentJob.TYPE_OPERATIONAL_ACTION)
+
+    @skipUnlessDBFeature('has_select_for_update')
     def test_concurrent_campaign_rounds_admit_each_target_once_under_shared_lock(self):
         from concurrent.futures import ThreadPoolExecutor
         actor = get_user_model().objects.create_superuser('printer-campaign-concurrent')
