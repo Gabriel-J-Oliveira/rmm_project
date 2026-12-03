@@ -81,7 +81,7 @@
     function renderPreflight(data) {
         var node = root.querySelector('[data-printer-campaign-preview-result]');
         var entries = Object.keys(data.summary || {}).sort().map(function (key) {
-            return '<span class="printer-campaign-count"><strong>' + esc(data.summary[key]) + '</strong> ' + esc(key.replace(/_/g, ' ')) + '</span>';
+            return '<span class="printer-campaign-count"><strong>' + esc(data.summary[key]) + '</strong> ' + esc(statusLabel(key)) + '</span>';
         }).join('');
         var rows = (data.targets || []).map(function (item) { return '<li><strong>' + esc(item.hostname || item.endpoint_uuid) + '</strong> · ' + esc(statusLabel(item.state)) + (item.reason_code ? ' · ' + esc(statusLabel(item.reason_code)) : '') + '</li>'; }).join('');
         node.innerHTML = '<div class="printer-campaign-summary">' + entries + '</div><p>Perfil: <strong>' + esc(data.profile.friendly_name) + '</strong> · revisão ' + esc(data.profile.revision) + ' · ' + esc(data.operation) + '</p>' +

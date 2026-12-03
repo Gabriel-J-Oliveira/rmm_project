@@ -276,6 +276,7 @@ const {chromium} = require('playwright');
         assert.match(await printerCampaignRoot.locator('[data-printer-campaign-preview-result]').innerText(), /A prévia não materializa jobs/);
         const previewText = await printerCampaignRoot.locator('[data-printer-campaign-preview-result]').innerText();
         assert.match(previewText, /Pronto/, 'Preview presents the translated eligibility state');
+        assert.match(previewText, /1 Pronto/, 'Preview summary presents the translated eligibility count');
         assert.doesNotMatch(previewText, /\bready\b/i, 'Preview does not expose the internal state label');
         await printerCampaignRoot.locator('[data-campaign-confirm-check]').check();
         await printerCampaignRoot.locator('[data-campaign-reason]').fill('Campanha sintética de validação visual');
