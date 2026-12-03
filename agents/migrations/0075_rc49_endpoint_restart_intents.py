@@ -10,9 +10,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        # Temporary CI-safe parent until Codex 2's 08D migration 0074 is
-        # integrated; then this dependency must be updated to that migration.
-        ('agents', '0073_rc49_printer_profiles'),
+        ('agents', '0074_rc49_printer_operation_campaigns'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 

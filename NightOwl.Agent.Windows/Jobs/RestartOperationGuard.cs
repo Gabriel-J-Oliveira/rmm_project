@@ -113,7 +113,17 @@ internal static class RestartOperationGuard
             return !context.TryGetProperty("phase", out JsonElement phase)
                 || phase.GetString() != "inspect";
         }
-        if (action is "windows_update_install" or "printer_profile_operation"
+        if (action == "printer_profile_operation")
+        {
+            if (job.Payload.TryGetValue("parameters", out object? printerParameters) && printerParameters is not null)
+            {
+                JsonElement value = JsonSerializer.SerializeToElement(printerParameters);
+                if (value.TryGetProperty("operation", out JsonElement operation)
+                    && operation.GetString() == "verify") return false;
+            }
+            return true;
+        }
+        if (action is "windows_update_install"
             or "start_service" or "stop_service" or "restart_service" or "flush_dns" or "gpupdate"
             or "run_approved_script") return true;
         if (action == "disk_cleanup" && job.Payload.TryGetValue("parameters", out object? parameters) && parameters is not null)

@@ -89,6 +89,26 @@ internal static class OperationalActionTests
                 CancellationToken.None, journal))
                 Check(inspectionLease is null,
                     "A read-only restart inspection must be allowed to reconcile the pending local journal.");
+            using (IDisposable? printerVerifyLease = await RestartOperationGuard.EnterJobAsync(RestartConfig(),
+                new AgentJobRequest { Id = Guid.NewGuid().ToString(), Type = "operational_action",
+                    Payload = new Dictionary<string, object?> { ["action_id"] = "printer_profile_operation",
+                        ["parameters"] = new { operation = "verify" } } },
+                CancellationToken.None, journal))
+                Check(printerVerifyLease is null,
+                    "Read-only printer verification must remain available while a reboot journal is pending.");
+            bool printerMutationBlocked = false;
+            try
+            {
+                using IDisposable? lease = await RestartOperationGuard.EnterJobAsync(RestartConfig(),
+                    new AgentJobRequest { Id = Guid.NewGuid().ToString(), Type = "operational_action",
+                        Payload = new Dictionary<string, object?> { ["action_id"] = "printer_profile_operation",
+                            ["parameters"] = new { operation = "install" } } },
+                    CancellationToken.None, journal);
+            }
+            catch (InvalidOperationException ex) when (ex.Message == "restart_result_reconciliation_required")
+            { printerMutationBlocked = true; }
+            Check(printerMutationBlocked,
+                "Printer installation must remain blocked until the pending reboot journal is resolved.");
             bool mutationBlocked = false;
             try
             {

@@ -38,10 +38,10 @@ As modalidades `technician_approval` e `notify_defer` não estão disponíveis e
 
 ## Migration
 
-A migration de reinicializações é `agents.0075_rc49_endpoint_restart_intents`. A PR #100 (08D) reserva `0074`; nesta branch a dependência está temporariamente em `0073_rc49_printer_profiles` para permitir os testes sem incorporar trabalho ainda não integrado. Após a integração da 08D, ajustar a dependência definitiva para `0074_rc49_printer_operation_campaigns` e validar o grafo final antes de merge. Não aplicar migrations operacionais nesta tarefa.
+A migration de reinicializações é `agents.0075_rc49_endpoint_restart_intents`, dependente de `agents.0074_rc49_printer_operation_campaigns`. A cadeia está linear após a integração da PR #100 (08D). Não aplicar migrations operacionais nesta tarefa.
 
 ## Verificações e limites
 
-Os testes usam somente dados sintéticos e simuladores. Cobrem os gates fechados, allowlist, idempotência, permissões, estados terminais, aprovação, cancelamento, identidade, sessão vinculada, aviso dentro da janela, retenção do prazo congelado, expiração finita de `awaiting_return`, reconciliação tardia após liberação do slot, resolução dos conflitos de software/update_agent e prova de novo boot; o harness Windows cobre agregação tri-state das fontes, proteção local contra replay do mesmo job e passagem de inspeções somente leitura com journal pendente. Nenhum endpoint real é reiniciado nesta entrega.
+Os testes usam somente dados sintéticos e simuladores. Cobrem os gates fechados, allowlist, idempotência, permissões, estados terminais, aprovação, cancelamento, identidade, sessão vinculada, aviso dentro da janela, retenção do prazo congelado, expiração finita de `awaiting_return`, reconciliação tardia após liberação do slot, resolução dos conflitos de software/update_agent e prova de novo boot; o harness Windows cobre agregação tri-state das fontes, proteção local contra replay do mesmo job, passagem de inspeções somente leitura e verificação de impressoras com journal pendente, mantendo instalações de perfis bloqueadas. Nenhum endpoint real é reiniciado nesta entrega.
 
 O resultado é um incremento de backend/agente pronto para revisão, não autorização de operação. A validação visual do diálogo de notificação e da experiência desktop/mobile requer homologação humana em ambiente de teste. A disponibilidade de telemetria de sessões depende da execução do agente em contexto com acesso às sessões WTS. Flags continuam desabilitadas e a allowlist permanece vazia por padrão.
