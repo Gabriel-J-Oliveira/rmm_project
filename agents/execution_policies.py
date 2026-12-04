@@ -198,10 +198,30 @@ def _policy_action_reason(user, endpoint, action):
         endpoint_identity(endpoint)
     except ValueError as error:
         return str(error)
-    if not known_v2(endpoint):
+    printer_waiting_offline = (action.action_id == 'printer_operation_campaign'
+        and (endpoint.status != AgentMachine.STATUS_ONLINE or not endpoint.last_seen_at
+             or endpoint.last_seen_at < timezone.now() - timedelta(minutes=15)))
+    if not known_v2(endpoint) and not printer_waiting_offline:
         return 'jobs_v2_capability_unconfirmed'
+    if action.action_id == 'printer_operation_campaign':
+        if (not getattr(settings, 'NIGHTOWL_PRINTER_POLICY_CAMPAIGNS_ENABLED', False)
+                or not getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_ENABLED', False)
+                or not getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ENABLED', False)
+                or not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)):
+            return 'printer_policy_campaigns_disabled'
+        allowed = getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS', ())
+        try:
+            allowed_ids = {str(UUID(str(value))) for value in allowed}
+        except (ValueError, TypeError, AttributeError):
+            return 'printer_operations_configuration_invalid'
+        if not allowed_ids or str(endpoint.pk) not in allowed_ids:
+            return 'endpoint_not_allowed'
+        from .operational_actions import authorize_scope
+        try:
+            authorize_scope(user, endpoint, 'printer_profile_operation', {'operation': 'campaign'})
+        except (PermissionError, ValueError):
+            return 'action_scope_forbidden'
     if action.action_id == 'windows_update_install':
-        from django.conf import settings
         if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
                 or not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)):
             return 'windows_update_install_disabled'
@@ -224,9 +244,9 @@ def _policy_action_reason(user, endpoint, action):
     from .internal_jobs import internal_capability
     for capability in mode_capabilities:
         if capability in ('jobs_protocol_v2', 'job_protocol_v2'):
-            if not known_v2(endpoint):
+            if not known_v2(endpoint) and not printer_waiting_offline:
                 return 'action_capability_unconfirmed'
-        elif not internal_capability(endpoint, capability):
+        elif not internal_capability(endpoint, capability) and not printer_waiting_offline:
             return 'action_capability_unconfirmed'
     if any(not any(internal_capability(endpoint, cap) for cap in group)
            for group in action.capability_any_of):
@@ -264,6 +284,11 @@ def _normalize_policy_data(user, data, now, *, editing=False):
         if not user.has_perm(permission):
             raise PermissionError('automation_forbidden')
     parameters = validate_payload(action_id, data.get('parameters', {}), version=action_version)
+    if action_id == 'printer_operation_campaign':
+        # Bind the policy to an exact, approved profile revision at authoring
+        # time. The campaign service revalidates the same revision at runtime.
+        from .printer_operations import _snapshot
+        _snapshot(parameters['profile_id'], parameters['profile_revision'])
     trigger = data.get('trigger')
     if trigger not in ('manual', 'recurring'):
         raise ValueError('invalid_policy_trigger')
@@ -292,7 +317,8 @@ def _normalize_policy_data(user, data, now, *, editing=False):
         raise ValueError('invalid_condition_handling')
     conditions = validate_conditions(data.get('conditions'))
     ids = data.get('endpoint_ids')
-    if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_TARGETS:
+    target_limit = 1000 if action_id == 'printer_operation_campaign' else MAX_TARGETS
+    if not isinstance(ids, list) or not 1 <= len(ids) <= target_limit:
         raise ValueError('invalid_targets')
     try:
         parsed_ids = [str(UUID(str(item))) for item in ids]
@@ -592,6 +618,39 @@ def policy_revision_for_definition(definition):
     except IntelligentExecutionPolicy.DoesNotExist:
         return None
     return IntelligentExecutionPolicyRevision.objects.filter(policy=policy, revision=definition.revision).first()
+
+
+def resolve_policy_target_scope(revision):
+    """Resolve the revision's frozen endpoint cohort through a stable contract.
+
+    RC49-04F can replace this source with its typed dynamic-scope resolver while
+    preserving the returned UUID + machine identity snapshots. This function
+    intentionally performs no hostname or AD lookup.
+    """
+    from .printer_campaigns import MAX_TARGETS
+    rows = revision.scope_snapshot
+    if (revision.action_id != 'printer_operation_campaign' or not isinstance(rows, list)
+            or not rows or len(rows) > MAX_TARGETS):
+        raise ValueError('execution_policy_scope_invalid')
+    resolved, seen = [], set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError('execution_policy_scope_invalid')
+        try:
+            endpoint_id = str(UUID(str(row.get('id'))))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError('execution_policy_scope_invalid') from None
+        machine_id = row.get('machine_id')
+        hostname = row.get('hostname')
+        domain = row.get('domain')
+        if (endpoint_id in seen or not isinstance(machine_id, str) or not machine_id.strip()
+                or not isinstance(hostname, str) or not hostname.strip()
+                or not isinstance(domain, str)):
+            raise ValueError('execution_policy_scope_invalid')
+        seen.add(endpoint_id)
+        resolved.append({'id': endpoint_id, 'machine_id': machine_id,
+                         'hostname': hostname, 'domain': domain})
+    return {'source': 'frozen_endpoint_identity', 'targets': resolved}
 
 
 def record_occurrence_evaluation(occurrence, revision, evaluation, decision, reason, actor=None):

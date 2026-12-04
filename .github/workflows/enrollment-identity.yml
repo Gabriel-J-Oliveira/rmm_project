@@ -109,6 +109,7 @@ jobs:
           agents.test_software_publisher_policy_postgresql.PublisherPolicyPostgreSQLConcurrencyTests
           agents.test_execution_policies.ExecutionPolicyPostgresConcurrencyTests
           agents.test_printer_operations.PrinterOperationPostgreSQLConcurrencyTests
+          agents.test_printer_policy_campaigns.PrinterPolicyCampaignPostgreSQLTests
           --noinput --verbosity 2
 
   windows-e2e:

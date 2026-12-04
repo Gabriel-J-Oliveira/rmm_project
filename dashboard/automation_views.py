@@ -6,6 +6,7 @@ from django.conf import settings
 from django.http import JsonResponse
 from django.utils import timezone
 from django.db.models import Case, CharField, F, OuterRef, Subquery, When
+from django.core.exceptions import ObjectDoesNotExist
 from django.views.decorators.http import require_http_methods
 from agents.automation import (ALLOWED, authorize, save_definition, control_definition,
                                cancel_occurrence, QUARANTINE, ACTIVE, endpoint_identity,
@@ -261,6 +262,15 @@ def _policy_occurrence_row(occurrence):
     job = occurrence.job
     snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
     policy_snapshot = snapshot.get('policy_snapshot') if isinstance(snapshot.get('policy_snapshot'), dict) else {}
+    printer_campaign = None
+    try:
+        target = occurrence.printer_campaign_target
+    except ObjectDoesNotExist:
+        target = None
+    if target:
+        printer_campaign = {'campaign_id': str(target.campaign_id), 'target_id': str(target.pk),
+            'state': target.state, 'reason': target.reason_code,
+            'attempts': target.attempts.count()}
     return {
         'id': str(occurrence.pk), 'revision': occurrence.revision,
         'policy_name': policy_snapshot.get('name') or occurrence.definition.name,
@@ -274,6 +284,7 @@ def _policy_occurrence_row(occurrence):
         'job_id': str(job.pk) if job else None,
         'evaluation': snapshot.get('policy_evaluation', {}),
         'evaluation_history': snapshot.get('policy_evaluation_history', []),
+        'printer_campaign': printer_campaign,
     }
 
 
@@ -338,7 +349,8 @@ def intelligent_policies(request, policy_id=None):
             rows = [_policy_row(item, latest_revisions.get(item.pk)) for item in page_rows]
             occurrences = AutomationOccurrence.objects.filter(
                 definition__intelligent_policy__isnull=False).select_related(
-                    'definition', 'endpoint', 'job').order_by('-scheduled_for', '-created_at')
+                    'definition', 'endpoint', 'job', 'printer_campaign_target__campaign').prefetch_related(
+                    'printer_campaign_target__attempts').order_by('-scheduled_for', '-created_at')
             if policy_id:
                 occurrences = occurrences.filter(definition__intelligent_policy__pk=policy_id)
             history_total = occurrences.count()

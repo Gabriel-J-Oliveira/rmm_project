@@ -14,6 +14,8 @@
     var endpointPage = 1;
     var endpointTotal = 0;
     var loaded = false;
+    var requestedCampaignId = new URLSearchParams(window.location.search).get('campaign');
+    var requestedCampaignOpened = false;
     var marker = '00000000-0000-0000-0000-000000000000';
     function esc(value) { return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) { return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]; }); }
     function csrf() {
@@ -135,12 +137,21 @@
             config.textContent = !data.enabled ? 'Campanhas desabilitadas pela configuração do servidor.' :
                 (data.dry_run ? 'Dry-run ativo: nenhuma campanha despacha jobs.' :
                 (!data.dispatch_enabled ? 'Despacho bloqueado: flags de campanha, operações de impressão e ações operacionais devem estar habilitadas.' : 'Despacho configurado; cada endpoint continua sujeito à allowlist e revalidação.'));
-            if (!data.items.length) { list.innerHTML = ''; setState('Nenhuma campanha de impressão cadastrada.'); return; }
+            if (!data.items.length) { list.innerHTML = ''; setState('Nenhuma campanha de impressão cadastrada.');
+                if (requestedCampaignId && !requestedCampaignOpened) { requestedCampaignOpened = true; openCampaign(requestedCampaignId); }
+                return; }
             setState('');
             list.innerHTML = data.items.map(function (item) {
                 var counts = Object.keys(item.summary || {}).map(function (key) { return '<span>' + esc(item.summary[key]) + ' ' + esc(statusLabel(key)) + '</span>'; }).join('');
-                return '<article class="printer-campaign-card"><button type="button" class="printer-campaign-open" data-printer-campaign-open="' + esc(item.id) + '"><strong>' + esc(item.profile.friendly_name) + '</strong><small>' + esc(statusLabel(item.operation)) + ' · ' + esc(statusLabel(item.state)) + ' · ' + esc(item.target_count) + ' endpoints</small><span>' + counts + '</span><time>' + esc(new Date(item.scheduled_at).toLocaleString()) + '</time></button></article>';
+                var origin = item.origin && item.origin.kind === 'execution_policy'
+                    ? 'Política: ' + (item.origin.policy_name || 'sem nome') + ' · revisão ' + item.origin.policy_revision
+                    : 'Campanha manual';
+                return '<article class="printer-campaign-card"><button type="button" class="printer-campaign-open" data-printer-campaign-open="' + esc(item.id) + '"><strong>' + esc(item.profile.friendly_name) + '</strong><small>' + esc(origin) + '</small><small>' + esc(statusLabel(item.operation)) + ' · ' + esc(statusLabel(item.state)) + ' · ' + esc(item.target_count) + ' endpoints</small><span>' + counts + '</span><time>' + esc(new Date(item.scheduled_at).toLocaleString()) + '</time></button></article>';
             }).join('');
+            if (requestedCampaignId && !requestedCampaignOpened) {
+                requestedCampaignOpened = true;
+                openCampaign(requestedCampaignId);
+            }
         }).catch(function (error) { list.innerHTML = ''; setState('Falha ao consultar campanhas: ' + error.message, 'error'); });
     }
     function campaignUrl(base, id) { return base.replace(marker, encodeURIComponent(id)); }
@@ -171,7 +182,10 @@
                 return '<tr><td data-label="Endpoint">' + esc(target.hostname) + '<small>' + esc(target.machine_id) + '</small></td><td data-label="Estado e motivo">' + esc(statusLabel(target.state)) + '<small>' + esc(statusLabel(target.reason_code)) + '</small></td><td data-label="Execução">' + esc(target.materialized_count || target.attempts) + ' jobs · ' + esc(target.dispatched_attempts) + ' despachados · ' + esc(target.retry_count) + ' novas tentativas</td><td data-label="Histórico"><details><summary>Tentativas</summary><ol>' + (attempts || '<li>Sem tentativas.</li>') + '</ol>' + verify + '</details></td></tr>';
             }).join('');
             var pageCount = Math.max(1, Math.ceil(data.total / data.page_size));
-            drawer('<div class="printer-campaign-drawer-actions">' + actions + '</div><p>Operação: <strong>' + esc(statusLabel(c.operation)) + '</strong> · concorrência ' + esc(c.concurrency_limit) + '</p><div class="printer-campaign-summary">' + Object.keys(c.summary).map(function (k) { return '<span>' + esc(c.summary[k]) + ' ' + esc(statusLabel(k)) + '</span>'; }).join('') + '</div><div class="printer-campaign-table-wrap"><table><thead><tr><th>Endpoint</th><th>Estado e motivo</th><th>Execução</th><th>Histórico</th></tr></thead><tbody>' + rows + '</tbody></table></div><div class="printer-campaign-picker-actions"><button class="refresh-button" type="button" data-campaign-detail-page="' + Math.max(1, detailPage - 1) + '" data-campaign-id="' + esc(c.id) + '" ' + (detailPage <= 1 ? 'disabled' : '') + '>Anterior</button><span>Página ' + detailPage + ' de ' + pageCount + ' · ' + data.total + ' alvos</span><button class="refresh-button" type="button" data-campaign-detail-page="' + Math.min(pageCount, detailPage + 1) + '" data-campaign-id="' + esc(c.id) + '" ' + (detailPage >= pageCount ? 'disabled' : '') + '>Próxima</button></div><p class="printer-campaign-safety-note">Pendente de logon não é sucesso. A verificação executa somente consulta no contexto do serviço e não comprova efetividade na sessão interativa.</p>', c.profile.friendly_name, 'Campanha · ' + statusLabel(c.operation));
+            var originLabel = c.origin && c.origin.kind === 'execution_policy'
+                ? 'Política ' + (c.origin.policy_name || 'sem nome') + ' · revisão ' + c.origin.policy_revision
+                : 'Campanha manual';
+            drawer('<div class="printer-campaign-drawer-actions">' + actions + '</div><p>Origem: <strong>' + esc(originLabel) + '</strong></p><p>Operação: <strong>' + esc(statusLabel(c.operation)) + '</strong> · concorrência ' + esc(c.concurrency_limit) + '</p><div class="printer-campaign-summary">' + Object.keys(c.summary).map(function (k) { return '<span>' + esc(c.summary[k]) + ' ' + esc(statusLabel(k)) + '</span>'; }).join('') + '</div><div class="printer-campaign-table-wrap"><table><thead><tr><th>Endpoint</th><th>Estado e motivo</th><th>Execução</th><th>Histórico</th></tr></thead><tbody>' + rows + '</tbody></table></div><div class="printer-campaign-picker-actions"><button class="refresh-button" type="button" data-campaign-detail-page="' + Math.max(1, detailPage - 1) + '" data-campaign-id="' + esc(c.id) + '" ' + (detailPage <= 1 ? 'disabled' : '') + '>Anterior</button><span>Página ' + detailPage + ' de ' + pageCount + ' · ' + data.total + ' alvos</span><button class="refresh-button" type="button" data-campaign-detail-page="' + Math.min(pageCount, detailPage + 1) + '" data-campaign-id="' + esc(c.id) + '" ' + (detailPage >= pageCount ? 'disabled' : '') + '>Próxima</button></div><p class="printer-campaign-safety-note">Pendente de logon não é sucesso. A verificação executa somente consulta no contexto do serviço e não comprova efetividade na sessão interativa.</p>', c.profile.friendly_name, 'Campanha · ' + statusLabel(c.operation));
         }).catch(function (error) { drawer('<p role="alert">Falha ao carregar campanha: ' + esc(error.message) + '</p>', 'Detalhes indisponíveis', id); });
     }
     root.addEventListener('change', function (event) {

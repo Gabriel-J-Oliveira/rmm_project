@@ -63,8 +63,16 @@ def _counts(campaign):
 
 
 def _campaign_summary(campaign):
+    source_revision = getattr(campaign, 'source_policy_revision', None)
+    origin = {'kind': 'execution_policy' if source_revision else 'manual'}
+    if source_revision:
+        origin.update({'policy_id': str(source_revision.policy_id),
+            'policy_name': source_revision.name_snapshot,
+            'policy_revision': source_revision.revision,
+            'window_start': campaign.source_window_start.isoformat() if campaign.source_window_start else None})
     return {'id': str(campaign.pk), 'state': campaign.state, 'operation': campaign.operation,
         'profile': campaign.profile_snapshot, 'target_count': campaign.targets.count(),
+        'origin': origin,
         'created_at': campaign.created_at.isoformat(), 'scheduled_at': campaign.scheduled_at.isoformat(),
         'offline_deadline_at': campaign.offline_deadline_at.isoformat(),
         'finished_at': campaign.finished_at.isoformat() if campaign.finished_at else None,
@@ -152,7 +160,8 @@ def printer_campaign_list_view(request):
         page = max(1, min(int(request.GET.get('page', '1') or 1), 100000))
     except ValueError:
         return _private(JsonResponse({'error': 'page_invalid'}, status=400))
-    qs = PrinterOperationCampaign.objects.select_related('profile', 'profile_revision', 'operator').order_by('-created_at')
+    qs = PrinterOperationCampaign.objects.select_related('profile', 'profile_revision', 'operator',
+        'source_policy_revision').order_by('-created_at')
     total = qs.count()
     campaigns = list(qs[(page-1)*25:page*25])
     return _private(JsonResponse({'items': [_campaign_summary(item) for item in campaigns], 'page': page,
@@ -167,7 +176,8 @@ def printer_campaign_list_view(request):
 def printer_campaign_detail_view(request, campaign_id):
     if not _actor_can_campaign(request.user, read=True):
         return _denied()
-    campaign = PrinterOperationCampaign.objects.select_related('profile', 'profile_revision', 'operator').filter(pk=campaign_id).first()
+    campaign = PrinterOperationCampaign.objects.select_related('profile', 'profile_revision', 'operator',
+        'source_policy_revision').filter(pk=campaign_id).first()
     if not campaign:
         return _private(JsonResponse({'error': 'printer_campaign_not_found'}, status=404))
     try:

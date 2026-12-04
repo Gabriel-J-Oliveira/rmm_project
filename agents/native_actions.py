@@ -208,6 +208,20 @@ _actions = [
             permissions=('agents.change_printerprofile',), risk='high', confirmation=True,
             timeout=120, idempotency='request_id_and_approved_profile_revision',
             validator='printer_profile_operation', icon='printer'),
+    _action('printer_operation_campaign', 1, 'Aplicar perfil de impressão',
+            'Agenda uma operação de impressão aprovada através das campanhas existentes.',
+            'printers', ('automation',), {
+                'profile_id': _field('string', 'Perfil de impressão aprovado', minLength=36, maxLength=36,
+                                     pattern=r'^[0-9a-f-]{36}$'),
+                'profile_revision': _field('integer', 'Revisão aprovada', minimum=1, maximum=2147483647),
+                'operation': _field('enum', 'Operação', choices=['install', 'update', 'repair', 'remove']),
+            }, ('profile_id', 'profile_revision', 'operation'),
+            capabilities=('operational_action:printer_profile_operation:2',),
+            permissions=('agents.execute_printeroperationcampaign', 'agents.view_printerprofile',
+                         'agents.change_printerprofile', 'agents.change_agentmachine',
+                         'agents.add_agentjob'),
+            risk='high', confirmation=False, timeout=120,
+            validator='printer_policy_campaign', icon='printer'),
 ]
 
 for action_id, permission, label, icon in (
