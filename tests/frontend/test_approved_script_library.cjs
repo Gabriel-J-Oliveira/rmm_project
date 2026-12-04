@@ -49,7 +49,7 @@ const {chromium} = require('playwright');
         assert.match(await page.locator('[data-script-list]').innerText(), /Impressão e Spooler/);
         assert.doesNotMatch(await page.locator('[data-script-list]').innerText(), /Conectividade e DNS/);
         await page.locator('[data-script-filter]').fill('');
-        await page.locator('[data-script-choice]').selectOption({label: 'Conectividade e DNS · v1'});
+        await page.locator('[data-script-choice]').selectOption({label: 'Conectividade e DNS · v2'});
         const hostname = page.locator('[data-script-parameter="hostname"]');
         await hostname.fill('EXAMPLE.INTERNAL');
         assert.equal(await hostname.evaluate(node => node.checkValidity()), true, 'Uppercase DNS names should pass the browser schema.');
