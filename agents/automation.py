@@ -262,7 +262,9 @@ def online(endpoint,now):
 
 
 def known_v2(endpoint):
-    heartbeat=InventorySnapshot.objects.filter(machine=endpoint,raw_payload__snapshot_source='heartbeat').order_by('-received_at').first()
+    heartbeat=InventorySnapshot.objects.filter(
+        machine=endpoint, raw_payload__snapshot_source='heartbeat'
+    ).order_by('-received_at', '-created_at', '-pk').first()
     raw=heartbeat.raw_payload if heartbeat else {}
     agent=raw.get('agent') if isinstance(raw.get('agent'),dict) else {}
     capabilities=agent.get('capabilities')

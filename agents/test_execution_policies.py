@@ -48,6 +48,19 @@ class PolicyFixture:
     def create_policy(self, **changes):
         return save_execution_policy(self.user, self.policy_payload(**changes), now=self.now)
 
+    def advertise_capabilities(self, *capabilities):
+        """Update the fixture heartbeat instead of creating a timestamp tie."""
+        heartbeat = InventorySnapshot.objects.get(
+            machine=self.endpoint, raw_payload__snapshot_source='heartbeat')
+        payload = dict(heartbeat.raw_payload)
+        agent = dict(payload.get('agent') or {})
+        agent['capabilities'] = list(dict.fromkeys([
+            *(agent.get('capabilities') or []), *capabilities,
+        ]))
+        payload['agent'] = agent
+        heartbeat.raw_payload = payload
+        heartbeat.save(update_fields=['raw_payload'])
+
 
 @override_settings(NIGHTOWL_JOB_AUTOMATIONS_ENABLED=True)
 class ExecutionPolicyTests(PolicyFixture, TestCase):
@@ -56,10 +69,7 @@ class ExecutionPolicyTests(PolicyFixture, TestCase):
 
     def test_windows_update_policy_materializes_operational_job_and_reconciles_local_condition(self):
         from .models import IntelligentExecutionPolicyRevision
-        InventorySnapshot.objects.create(machine=self.endpoint, collected_at=self.now, received_at=self.now,
-            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
-                'agent_version': self.endpoint.agent_version,
-                'agent': {'capabilities': ['jobs_protocol_v2', 'windows_update_install:1']}})
+        self.advertise_capabilities('windows_update_install:1')
         with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
                            NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED=True,
                            NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
@@ -108,10 +118,7 @@ class ExecutionPolicyTests(PolicyFixture, TestCase):
             self.assertEqual(occurrence.snapshot['windows_update_result']['coverage_state'], 'already_current')
 
     def test_windows_update_policy_failure_is_terminal_and_timeout_requires_reconciliation(self):
-        InventorySnapshot.objects.create(machine=self.endpoint, collected_at=self.now, received_at=self.now,
-            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
-                'agent_version': self.endpoint.agent_version,
-                'agent': {'capabilities': ['jobs_protocol_v2', 'windows_update_install:1']}})
+        self.advertise_capabilities('windows_update_install:1')
         with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
                            NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED=True,
                            NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
@@ -137,10 +144,7 @@ class ExecutionPolicyTests(PolicyFixture, TestCase):
             self.assertFalse(record_windows_update_policy_job_failure(job))
 
     def test_unreconciled_windows_update_blocks_a_later_policy_occurrence(self):
-        InventorySnapshot.objects.create(machine=self.endpoint, collected_at=self.now, received_at=self.now,
-            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
-                'agent_version': self.endpoint.agent_version,
-                'agent': {'capabilities': ['jobs_protocol_v2', 'windows_update_install:1']}})
+        self.advertise_capabilities('windows_update_install:1')
         AgentJob.objects.create(endpoint=self.endpoint, job_type='operational_action',
             created_by=self.user.get_username(), payload={'action_id': 'windows_update_install'},
             status=AgentJob.STATUS_TIMED_OUT, dispatched_at=self.now, started_at=self.now)
