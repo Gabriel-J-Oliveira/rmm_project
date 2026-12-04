@@ -1,4 +1,5 @@
 import uuid
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from unittest import mock
@@ -6,6 +7,7 @@ from unittest import skipUnless
 
 from django.contrib.auth import get_user_model
 from django.db import close_old_connections, connection
+from django.test.utils import CaptureQueriesContext
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
@@ -15,7 +17,7 @@ from .ad_policy_scopes import (
 )
 from .models import (
     ADComputerEndpointBinding, ADComputerScopeSnapshot, ADComputerScopeState,
-    AgentMachine, AuditEvent, InventorySnapshot,
+    AgentMachine, AgentReleaseGroup, AuditEvent, InventorySnapshot,
 )
 
 
@@ -42,7 +44,8 @@ class ADPolicyScopeTests(TestCase):
         InventorySnapshot.objects.create(machine=endpoint, collected_at=self.now, received_at=self.now,
             raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
                 'agent_version': endpoint.agent_version,
-                'agent': {'capabilities': ['jobs_protocol_v2']}})
+                'agent': {'capabilities': ['jobs_protocol_v2']},
+                'collections': {'system': {'machine_type': 'workstation'}}})
         return endpoint
 
     def computer_record(self, endpoint, guid, sid, *, groups=None):
@@ -50,9 +53,10 @@ class ADPolicyScopeTests(TestCase):
                 'distinguished_name': f'CN={endpoint.hostname},OU=Computers,DC=example,DC=test',
                 'fqdn': endpoint.hostname.lower() + '.example.test', 'hostname': endpoint.hostname.lower(),
                 'ou_dn': 'ou=computers,dc=example,dc=test', 'enabled': True,
-                'operating_system': 'Windows 11', 'group_identities': groups or []}
+                'operating_system': 'Windows 11', 'group_identities': groups or [],
+                'direct_group_identities': groups or []}
 
-    def publish_snapshot(self, computers, *, status=ADComputerScopeSnapshot.STATUS_COMPLETE,
+    def publish_snapshot(self, computers, *, groups=None, status=ADComputerScopeSnapshot.STATUS_COMPLETE,
                          expires=None, configuration=None):
         current = ADComputerScopeState.objects.filter(pk='computers').values_list(
             'current_snapshot_id', flat=True).first()
@@ -61,7 +65,8 @@ class ADPolicyScopeTests(TestCase):
         snapshot = ADComputerScopeSnapshot.objects.create(status=status, started_at=self.now,
             completed_at=self.now, expires_at=expires or self.now + timedelta(minutes=30),
             configuration_sha256=configuration or _configuration_digest(),
-            content_sha256='a' * 64, computers=computers, active=status == ADComputerScopeSnapshot.STATUS_COMPLETE)
+            content_sha256='a' * 64, computers=computers, groups=groups or [],
+            active=status == ADComputerScopeSnapshot.STATUS_COMPLETE)
         state, _ = ADComputerScopeState.objects.get_or_create(scope_key='computers')
         state.current_snapshot = snapshot if status == ADComputerScopeSnapshot.STATUS_COMPLETE else (
             ADComputerScopeSnapshot.objects.filter(pk=current).first() if current else None)
@@ -77,24 +82,48 @@ class ADPolicyScopeTests(TestCase):
             verified_at=self.now, verified_by=self.user, verification_reason='Synthetic test binding')
 
     def scope(self, *, include=None, exclude=None):
-        empty = {'domains': [], 'ous': [], 'groups': [], 'endpoint_ids': []}
-        return {'include': include or empty, 'exclude': exclude or empty}
+        empty = {'domains': [], 'ous': [], 'groups': [], 'endpoint_ids': [],
+                 'include_sub_ous': False, 'include_nested_groups': False}
+        include = {**empty, **(include or {})}
+        exclude = {**empty, **(exclude or {})}
+        return {'include': include, 'exclude': exclude}
 
-    def test_scope_matching_uses_bound_identity_and_sub_ou_suffix(self):
+    def test_scope_matching_requires_explicit_sub_ou_inclusion(self):
         ou_spec = self.scope(include={'domains': [], 'ous': ['ou=computers,dc=example,dc=test'],
             'groups': [], 'endpoint_ids': []})
         result = resolve_scope_spec(ou_spec, self.now)
         self.assertEqual([row['target']['id'] for row in result['targets']], [str(self.endpoint.pk)])
         self.assertEqual(result['targets'][0]['ad_identity']['object_guid'], self.computer['object_guid'])
-        nested_spec = self.scope(include={'domains': [], 'ous': ['ou=computers,dc=example,dc=test'],
-            'groups': [], 'endpoint_ids': []}, exclude={'domains': [],
-            'ous': ['ou=computers,dc=example,dc=test,dc=invalid'], 'groups': [], 'endpoint_ids': []})
-        self.assertEqual(len(resolve_scope_spec(nested_spec, self.now)['targets']), 1)
+        self.computer['distinguished_name'] = 'CN=AD-SCOPE-01,OU=Field,OU=Computers,DC=example,DC=test'
+        self.computer['ou_dn'] = 'ou=field,ou=computers,dc=example,dc=test'
+        self.snapshot = self.publish_snapshot([self.computer])
+        self.assertEqual(resolve_scope_spec(ou_spec, self.now)['targets'], [])
+        ou_spec['include']['include_sub_ous'] = True
+        self.assertEqual(len(resolve_scope_spec(ou_spec, self.now)['targets']), 1)
 
     def test_exclusions_take_precedence_over_domain_inclusion(self):
         spec = self.scope(include={'domains': ['example.test'], 'ous': [], 'groups': [], 'endpoint_ids': []},
             exclude={'domains': ['example.test'], 'ous': [], 'groups': [], 'endpoint_ids': []})
         self.assertEqual(resolve_scope_spec(spec, self.now)['targets'], [])
+
+    def test_unbound_count_does_not_include_ad_records_matched_by_exclusions(self):
+        unbound = self.computer_record(self.endpoint, uuid.uuid4(), 'S-1-5-21-100-909')
+        self.publish_snapshot([self.computer, unbound])
+        spec = self.scope(include={'domains': ['example.test'], 'ous': [], 'groups': [], 'endpoint_ids': []},
+            exclude={'domains': ['example.test'], 'ous': [], 'groups': [], 'endpoint_ids': []})
+        self.assertEqual(resolve_scope_spec(spec, self.now)['unbound_count'], 0)
+
+    def test_stale_machine_type_heartbeat_excludes_dynamic_endpoint(self):
+        InventorySnapshot.objects.filter(machine=self.endpoint).delete()
+        InventorySnapshot.objects.create(machine=self.endpoint, collected_at=self.now - timedelta(minutes=16),
+            received_at=self.now - timedelta(minutes=16), raw_payload={
+                'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
+                'agent_version': self.endpoint.agent_version,
+                'collections': {'system': {'machine_type': 'workstation'}}})
+        spec = self.scope(include={'domains': ['example.test'], 'ous': [], 'groups': [], 'endpoint_ids': []})
+        result = resolve_scope_spec(spec, self.now)
+        self.assertEqual(result['targets'], [])
+        self.assertEqual(result['excluded_reason_counts']['machine_type_unconfirmed'], 1)
 
     def test_group_selectors_require_matching_guid_and_sid(self):
         group_guid, group_sid = str(uuid.uuid4()), 'S-1-5-21-100-202'
@@ -102,11 +131,32 @@ class ADPolicyScopeTests(TestCase):
         self.snapshot = self.publish_snapshot([self.computer])
         valid = self.scope(include={'domains': [], 'ous': [], 'groups': [
             {'object_guid': group_guid, 'object_sid': group_sid}], 'endpoint_ids': []})
+        self.assertEqual(resolve_scope_spec(valid, self.now)['targets'], [])
+        self.computer['direct_group_identities'] = []
+        valid['include']['include_nested_groups'] = True
         self.assertEqual(len(resolve_scope_spec(valid, self.now)['targets']), 1)
         invalid = self.scope(include={'domains': [], 'ous': [], 'groups': [
             {'object_guid': group_guid, 'object_sid': 'S-1-5-21-100-999'}], 'endpoint_ids': []})
         with self.assertRaisesMessage(ValueError, 'ad_scope_group_identity_unavailable'):
             resolve_scope_spec(invalid, self.now)
+
+    def test_group_scope_fails_closed_when_direct_membership_evidence_is_missing(self):
+        group_guid, group_sid = str(uuid.uuid4()), 'S-1-5-21-100-303'
+        self.computer.pop('direct_group_identities', None)
+        self.computer['group_identities'] = [{'object_guid': group_guid, 'object_sid': group_sid}]
+        self.publish_snapshot([self.computer])
+        spec = self.scope(include={'domains': [], 'ous': [], 'groups': [
+            {'object_guid': group_guid, 'object_sid': group_sid}], 'endpoint_ids': []})
+        with self.assertRaisesMessage(ValueError, 'ad_scope_group_membership_incomplete'):
+            resolve_scope_spec(spec, self.now)
+
+    def test_empty_ad_group_is_selectable_but_has_zero_members(self):
+        group_guid, group_sid = str(uuid.uuid4()), 'S-1-5-21-100-404'
+        self.publish_snapshot([self.computer], groups=[{'object_guid': group_guid,
+            'object_sid': group_sid, 'name': 'Empty', 'distinguished_name': 'CN=Empty,DC=example,DC=test'}])
+        spec = self.scope(include={'domains': [], 'ous': [], 'groups': [
+            {'object_guid': group_guid, 'object_sid': group_sid}], 'endpoint_ids': []})
+        self.assertEqual(resolve_scope_spec(spec, self.now)['targets'], [])
 
     def test_stale_or_incomplete_snapshot_fails_closed_without_using_previous_snapshot(self):
         self.snapshot = self.publish_snapshot([self.computer],
@@ -126,18 +176,21 @@ class ADPolicyScopeTests(TestCase):
     def test_binding_requires_exact_ad_identity_and_records_audit(self):
         binding = bind_ad_computer(self.user, endpoint_id=str(self.endpoint.pk),
             machine_id=self.endpoint.machine_id, object_guid=self.computer['object_guid'],
-            object_sid=self.computer['object_sid'], reason='Verified synthetic identity', now=self.now)
+            object_sid=self.computer['object_sid'], reason='Verified synthetic identity',
+            confirmed=True, now=self.now)
         self.assertEqual(binding.endpoint_uuid_snapshot, self.endpoint.pk)
         self.assertTrue(AuditEvent.objects.filter(event_type='execution_policy.ad_scope_endpoint_bound').exists())
         with self.assertRaisesMessage(ValueError, 'ad_scope_object_not_in_current_snapshot'):
             bind_ad_computer(self.user, endpoint_id=str(self.endpoint.pk), machine_id=self.endpoint.machine_id,
-                object_guid=str(uuid.uuid4()), object_sid='S-1-5-21-100-999', reason='Rejected synthetic identity', now=self.now)
+                object_guid=str(uuid.uuid4()), object_sid='S-1-5-21-100-999',
+                reason='Rejected synthetic identity', confirmed=True, now=self.now)
 
     def test_rebinding_and_unbinding_preserve_audited_history(self):
         from .ad_policy_scopes import unbind_ad_computer
         new = bind_ad_computer(self.user, endpoint_id=str(self.endpoint.pk),
             machine_id=self.endpoint.machine_id, object_guid=self.computer['object_guid'],
-            object_sid=self.computer['object_sid'], reason='Revalidate synthetic binding', now=self.now)
+            object_sid=self.computer['object_sid'], reason='Revalidate synthetic binding',
+            confirmed=True, now=self.now)
         self.binding.refresh_from_db()
         self.assertFalse(self.binding.active)
         self.assertTrue(new.active)
@@ -233,6 +286,47 @@ class ADPolicyScopeTests(TestCase):
         with self.assertRaisesMessage(ValueError, 'ad_scope_sync_incomplete'):
             serialize_scope_catalog(self.now)
 
+    def test_scope_catalog_keeps_empty_computer_groups_selectable(self):
+        empty_group = {'object_guid': str(uuid.uuid4()), 'object_sid': 'S-1-5-21-100-909',
+                       'name': 'Empty Workstations', 'distinguished_name': 'CN=Empty Workstations,OU=Groups,DC=example,DC=test'}
+        self.publish_snapshot([self.computer], groups=[empty_group])
+        self.assertIn(empty_group, serialize_scope_catalog(self.now)['groups'])
+
+    def test_resolver_scales_to_1000_synthetic_endpoints_without_n_plus_one(self):
+        endpoints, records, bindings, inventory = [], [], [], []
+        for index in range(1000):
+            endpoint_token = AgentMachine.generate_token()
+            endpoint = AgentMachine(hostname=f'AD-SCALE-{index:04d}', domain='example.test',
+                machine_id=str(uuid.uuid4()), agent_version='synthetic-v2', last_seen_at=self.now)
+            endpoint.set_agent_token(endpoint_token)
+            endpoints.append(endpoint)
+        AgentMachine.objects.bulk_create(endpoints, batch_size=200)
+        for index, endpoint in enumerate(endpoints):
+            guid = str(uuid.uuid4())
+            sid = f'S-1-5-21-200-{index + 1}'
+            record = self.computer_record(endpoint, guid, sid)
+            records.append(record)
+            bindings.append(ADComputerEndpointBinding(object_guid=guid, object_sid=sid,
+                domain_dns='example.test', endpoint=endpoint, endpoint_uuid_snapshot=endpoint.pk,
+                machine_id_snapshot=endpoint.machine_id, verified_at=self.now,
+                verified_by=self.user, verification_reason='Synthetic scale fixture'))
+            inventory.append(InventorySnapshot(machine=endpoint, collected_at=self.now, received_at=self.now,
+                raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
+                    'agent_version': endpoint.agent_version,
+                    'collections': {'system': {'machine_type': 'workstation'}}}))
+        ADComputerEndpointBinding.objects.bulk_create(bindings, batch_size=200)
+        InventorySnapshot.objects.bulk_create(inventory, batch_size=200)
+        self.publish_snapshot([self.computer, *records])
+        spec = self.scope(include={'domains': ['example.test'], 'ous': [], 'groups': [], 'endpoint_ids': []})
+        started = time.monotonic()
+        with CaptureQueriesContext(connection) as captured:
+            result = resolve_scope_spec(spec, self.now)
+        elapsed = time.monotonic() - started
+        self.assertEqual(len(result['targets']), 1001)
+        self.assertLessEqual(len(captured), 12, f'Expected bounded queries, got {len(captured)}')
+        self.assertLess(elapsed, 20, f'1001 endpoint synthetic resolution took {elapsed:.2f}s')
+        print(f'AD_SCOPE_SYNTHETIC_ENDPOINTS=1001 QUERIES={len(captured)} SECONDS={elapsed:.3f}')
+
     def test_scope_catalog_and_binding_api_enforce_permissions_and_csrf_contract(self):
         from django.urls import reverse
         self.client.force_login(self.user)
@@ -242,12 +336,87 @@ class ADPolicyScopeTests(TestCase):
         response = self.client.post(reverse('job-intelligent-policy-scope-binding'), data=__import__('json').dumps({
             'action': 'bind', 'endpoint_id': str(self.endpoint.pk), 'machine_id': self.endpoint.machine_id,
             'object_guid': self.computer['object_guid'], 'object_sid': self.computer['object_sid'],
-            'reason': 'API binding regression'}), content_type='application/json')
+            'reason': 'API binding regression', 'confirmed': True, 'replace_binding_ids': []}),
+            content_type='application/json')
         self.assertEqual(response.status_code, 201, response.content)
         ordinary = get_user_model().objects.create_user('ordinary-ad-scope', password='synthetic-only')
         self.client.force_login(ordinary)
         denied = self.client.get(reverse('job-intelligent-policy-scope-catalog'))
         self.assertIn(denied.status_code, (302, 403))
+
+    def test_scope_excludes_server_vm_lab_protected_and_unknown_endpoints(self):
+        spec = self.scope(include={'domains': ['example.test'], 'ous': [], 'groups': [], 'endpoint_ids': []})
+        self.computer['operating_system'] = 'Windows Server 2025'
+        self.publish_snapshot([self.computer])
+        self.assertEqual(resolve_scope_spec(spec, self.now)['targets'], [])
+        self.computer['operating_system'] = 'Windows 11'
+        self.computer['distinguished_name'] = 'CN=AD-SCOPE-01,OU=Lab,DC=example,DC=test'
+        self.publish_snapshot([self.computer])
+        self.assertEqual(resolve_scope_spec(spec, self.now)['targets'], [])
+        self.computer['distinguished_name'] = 'CN=AD-SCOPE-01,OU=Computers,DC=example,DC=test'
+        self.endpoint.model = 'VMware Virtual Machine'
+        self.endpoint.save(update_fields=['model'])
+        self.publish_snapshot([self.computer])
+        self.assertEqual(resolve_scope_spec(spec, self.now)['targets'], [])
+        self.endpoint.model = ''
+        self.endpoint.save(update_fields=['model'])
+        critical_group, _ = AgentReleaseGroup.objects.get_or_create(slug='critical',
+            defaults={'name': 'Critical'})
+        self.endpoint.rollout_groups.add(critical_group)
+        self.publish_snapshot([self.computer])
+        self.assertEqual(resolve_scope_spec(spec, self.now)['targets'], [])
+        self.endpoint.rollout_groups.remove(critical_group)
+        InventorySnapshot.objects.filter(machine=self.endpoint).update(raw_payload={
+            'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
+            'collections': {'system': {'machine_type': 'unknown'}}})
+        self.publish_snapshot([self.computer])
+        self.assertEqual(resolve_scope_spec(spec, self.now)['targets'], [])
+        InventorySnapshot.objects.filter(machine=self.endpoint).update(raw_payload={
+            'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
+            'collections': {'system': {'machine_type': 'workstation'}}})
+        self.endpoint.is_pilot_endpoint = True
+        self.endpoint.save(update_fields=['is_pilot_endpoint'])
+        self.publish_snapshot([self.computer])
+        self.assertEqual(resolve_scope_spec(spec, self.now)['targets'], [])
+
+    def test_manual_binding_requires_confirmation_and_conflict_acknowledgement(self):
+        with self.assertRaisesMessage(ValueError, 'ad_scope_binding_confirmation_required'):
+            bind_ad_computer(self.user, endpoint_id=str(self.endpoint.pk), machine_id=self.endpoint.machine_id,
+                object_guid=self.computer['object_guid'], object_sid=self.computer['object_sid'],
+                reason='Confirmed binding test')
+
+    def test_reassignment_requires_exact_conflict_confirmation_and_audit(self):
+        replacement = self.computer_record(self.endpoint, uuid.uuid4(), 'S-1-5-21-100-808')
+        self.publish_snapshot([self.computer, replacement])
+        with self.assertRaisesMessage(ValueError, 'ad_scope_binding_conflict_confirmation_required'):
+            bind_ad_computer(self.user, endpoint_id=str(self.endpoint.pk), machine_id=self.endpoint.machine_id,
+                object_guid=replacement['object_guid'], object_sid=replacement['object_sid'],
+                reason='Reassign synthetic endpoint', confirmed=True)
+        binding = bind_ad_computer(self.user, endpoint_id=str(self.endpoint.pk), machine_id=self.endpoint.machine_id,
+            object_guid=replacement['object_guid'], object_sid=replacement['object_sid'],
+            reason='Reassign synthetic endpoint', confirmed=True, replace_binding_ids=[str(self.binding.pk)])
+        self.binding.refresh_from_db()
+        self.assertFalse(self.binding.active)
+        self.assertEqual(binding.object_guid, replacement['object_guid'])
+        event = AuditEvent.objects.get(event_type='execution_policy.ad_scope_endpoint_bound',
+            metadata__binding_id=str(binding.pk))
+        self.assertTrue(event.metadata['conflict_reassignment_confirmed'])
+        self.assertEqual(event.metadata['replaced_binding_ids'], [str(self.binding.pk)])
+
+    def test_machine_id_reassignment_requires_explicit_confirmation(self):
+        previous_machine_id = self.endpoint.machine_id
+        self.endpoint.machine_id = str(uuid.uuid4())
+        self.endpoint.save(update_fields=['machine_id'])
+        with self.assertRaisesMessage(ValueError, 'ad_scope_binding_conflict_confirmation_required'):
+            bind_ad_computer(self.user, endpoint_id=str(self.endpoint.pk), machine_id=self.endpoint.machine_id,
+                object_guid=self.computer['object_guid'], object_sid=self.computer['object_sid'],
+                reason='Confirm Machine ID reassignment', confirmed=True)
+        binding = bind_ad_computer(self.user, endpoint_id=str(self.endpoint.pk), machine_id=self.endpoint.machine_id,
+            object_guid=self.computer['object_guid'], object_sid=self.computer['object_sid'],
+            reason='Confirm Machine ID reassignment', confirmed=True,
+            replace_binding_ids=[str(self.binding.pk)])
+        self.assertEqual(binding.machine_id_snapshot, self.endpoint.machine_id)
+        self.assertNotEqual(binding.machine_id_snapshot, previous_machine_id)
 
     def test_empty_computer_snapshot_keeps_configured_domain_and_search_ou_selectable(self):
         self.publish_snapshot([])
@@ -281,7 +450,8 @@ class ADPolicyScopePostgresConcurrencyTests(TransactionTestCase):
         InventorySnapshot.objects.create(machine=self.endpoint, collected_at=self.now, received_at=self.now,
             raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
                 'agent_version': self.endpoint.agent_version,
-                'agent': {'capabilities': ['jobs_protocol_v2']}})
+                'agent': {'capabilities': ['jobs_protocol_v2']},
+                'collections': {'system': {'machine_type': 'workstation'}}})
         record = {'object_guid': str(uuid.uuid4()), 'object_sid': 'S-1-5-21-100-301',
             'domain_dns': 'example.test', 'distinguished_name': 'CN=AD-SCOPE-PG,OU=Computers,DC=example,DC=test',
             'hostname': 'ad-scope-pg', 'fqdn': 'ad-scope-pg.example.test',

@@ -7,7 +7,7 @@ from django.test import SimpleTestCase, override_settings
 
 from config import ad_ldap
 from access_inventory.services.ad_computer_discovery import (
-    COMPUTER_FILTER, PAGED_RESULTS_OID, discover_ad_computers,
+    COMPUTER_FILTER, PAGED_RESULTS_OID, discover_ad_computer_groups, discover_ad_computers,
     normalize_fqdn, normalize_hostname, project_ou,
     expand_computer_group_memberships,
 )
@@ -100,6 +100,63 @@ class ADComputerDiscoveryTests(SimpleTestCase):
         self.assertEqual(item['object_guid'], str(object_guid))
         self.assertEqual(item['member_of_dns'], ['cn=workstations,ou=groups,dc=example,dc=test'])
         self.assertNotIn('raw_attributes', item)
+
+    def test_multivalued_groups_and_primary_group_sid_are_preserved(self):
+        result, _ = self.discover([([computer(objectSid='S-1-5-21-10-20-30-1101',
+            primaryGroupID='515', memberOf=['CN=Workstations,OU=Groups,DC=example,DC=test',
+            'CN=Managed,OU=Groups,DC=example,DC=test'])], b'', 0)])
+        self.assertEqual(result[0]['member_of_dns'], [
+            'cn=managed,ou=groups,dc=example,dc=test',
+            'cn=workstations,ou=groups,dc=example,dc=test'])
+        self.assertEqual(result[0]['primary_group_sid'], 'S-1-5-21-10-20-30-515')
+
+    def test_ranged_member_of_is_not_misread_as_no_group_membership(self):
+        conn = FakeConnection([([computer(**{'memberOf;range=0-1499': ['CN=A,DC=example,DC=test']})], b'', 0)])
+        with mock.patch.object(ad_ldap, 'service_connection', return_value=conn):
+            with self.assertRaises(ad_ldap.ActiveDirectoryUnavailable):
+                discover_ad_computers(require_complete=True)
+
+    def test_group_catalog_is_paged_and_keeps_empty_groups(self):
+        empty_guid, used_guid = uuid.uuid4(), uuid.uuid4()
+        def group(name, guid, sid):
+            return SimpleNamespace(entry_dn=f'CN={name},OU=Groups,DC=example,DC=test',
+                entry_attributes_as_dict={'name': name,
+                    'distinguishedName': f'CN={name},OU=Groups,DC=example,DC=test',
+                    'objectGUID': guid.bytes_le, 'objectSid': sid, 'memberOf': []})
+        conn = FakeConnection([([group('Empty', empty_guid, 'S-1-5-21-1-10')], b'next', 0),
+            ([group('Used', used_guid, 'S-1-5-21-1-11')], b'', 0)])
+        with mock.patch.object(ad_ldap, 'service_connection', return_value=conn):
+            rows = discover_ad_computer_groups()
+        self.assertEqual({row['object_guid'] for row in rows}, {str(empty_guid), str(used_guid)})
+        self.assertIn('Empty', {row['name'] for row in rows})
+        self.assertEqual(conn.search_calls[0]['search_base'], 'DC=example,DC=test')
+        self.assertEqual([call['paged_cookie'] for call in conn.search_calls], [None, b'next'])
+
+    def test_scope_group_expansion_includes_primary_and_nested_memberships(self):
+        from config.ad_ldap import ActiveDirectoryUnavailable
+        primary, direct, nested = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        groups = [
+            {'object_guid': str(primary), 'object_sid': 'S-1-5-21-10-20-30-515',
+             'name': 'Domain Users', 'distinguished_name': 'CN=Domain Users,DC=example,DC=test', 'member_of_dns': []},
+            {'object_guid': str(direct), 'object_sid': 'S-1-5-21-10-20-30-1001',
+             'name': 'Workstations', 'distinguished_name': 'CN=Workstations,OU=Groups,DC=example,DC=test',
+             'member_of_dns': ['CN=Managed,OU=Groups,DC=example,DC=test']},
+            {'object_guid': str(nested), 'object_sid': 'S-1-5-21-10-20-30-1002',
+             'name': 'Managed', 'distinguished_name': 'CN=Managed,OU=Groups,DC=example,DC=test',
+             'member_of_dns': []},
+        ]
+        computer_row = {'primary_group_sid': 'S-1-5-21-10-20-30-515',
+            'member_of_dns': ['CN=Workstations,OU=Groups,DC=example,DC=test']}
+        with mock.patch.object(ad_ldap, 'service_connection') as bind:
+            expanded = expand_computer_group_memberships([computer_row], groups=groups)
+        bind.assert_not_called()
+        self.assertEqual({row['object_guid'] for row in expanded[0]['direct_group_identities']},
+                         {str(primary), str(direct)})
+        self.assertEqual({row['object_guid'] for row in expanded[0]['group_identities']},
+                         {str(primary), str(direct), str(nested)})
+        with self.assertRaises(ActiveDirectoryUnavailable):
+            expand_computer_group_memberships([{'primary_group_sid': 'S-1-5-21-9-9-9-515',
+                'member_of_dns': []}], groups=groups)
 
     def test_nested_computer_groups_are_resolved_by_guid_and_sid(self):
         group_a, group_b = uuid.uuid4(), uuid.uuid4()

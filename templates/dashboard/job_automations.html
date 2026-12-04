@@ -73,11 +73,15 @@
                     <p class="muted-text" data-ad-scope-status>Catálogo AD não carregado; políticas manuais continuam disponíveis.</p>
                     <div class="execution-policy-grid">
                         <label>Incluir domínios<select multiple size="4" data-scope-domains="include"></select></label>
-                        <label>Incluir OU e sub-OUs<select multiple size="4" data-scope-ous="include"></select></label>
+                        <label>Incluir OUs<select multiple size="4" data-scope-ous="include"></select></label>
                         <label>Incluir grupos de computadores<select multiple size="4" data-scope-groups="include"></select></label>
                         <label>Excluir domínios<select multiple size="4" data-scope-domains="exclude"></select></label>
-                        <label>Excluir OU e sub-OUs<select multiple size="4" data-scope-ous="exclude"></select></label>
+                        <label>Excluir OUs<select multiple size="4" data-scope-ous="exclude"></select></label>
                         <label>Excluir grupos de computadores<select multiple size="4" data-scope-groups="exclude"></select></label>
+                        <label><input type="checkbox" data-scope-sub-ous="include">Incluir também sub-OUs</label>
+                        <label><input type="checkbox" data-scope-nested-groups="include">Incluir também grupos aninhados</label>
+                        <label><input type="checkbox" data-scope-sub-ous="exclude">Aplicar exclusão às sub-OUs</label>
+                        <label><input type="checkbox" data-scope-nested-groups="exclude">Aplicar exclusão a grupos aninhados</label>
                         <label class="policy-wide">Excluir endpoints selecionados manualmente<select multiple size="5" data-scope-endpoint-exclusions></select></label>
                     </div>
                     <div class="ad-scope-binding">

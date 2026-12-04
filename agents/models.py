@@ -2472,6 +2472,7 @@ class ADComputerScopeSnapshot(models.Model):
     configuration_sha256 = models.CharField(max_length=64)
     content_sha256 = models.CharField(max_length=64, blank=True)
     computers = models.JSONField(default=list)
+    groups = models.JSONField(default=list)
     warnings = models.JSONField(default=list)
     error_code = models.CharField(max_length=80, blank=True)
     active = models.BooleanField(default=False, db_index=True)
@@ -2484,9 +2485,9 @@ class ADComputerScopeSnapshot(models.Model):
     def save(self, *args, **kwargs):
         if self.pk and type(self).objects.filter(pk=self.pk).exists():
             previous = type(self).objects.only('status', 'started_at', 'completed_at', 'expires_at',
-                'configuration_sha256', 'content_sha256', 'computers', 'warnings', 'error_code').get(pk=self.pk)
+                'configuration_sha256', 'content_sha256', 'computers', 'groups', 'warnings', 'error_code').get(pk=self.pk)
             immutable_fields = ('status', 'started_at', 'completed_at', 'expires_at',
-                'configuration_sha256', 'content_sha256', 'computers', 'warnings', 'error_code')
+                'configuration_sha256', 'content_sha256', 'computers', 'groups', 'warnings', 'error_code')
             if any(getattr(previous, field) != getattr(self, field) for field in immutable_fields):
                 raise ValueError('ad_scope_snapshot_immutable')
         return super().save(*args, **kwargs)

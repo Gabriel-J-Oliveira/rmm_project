@@ -34,14 +34,16 @@ class ExecutionPolicyBrowserTests(LiveServerTestCase):
             agent_version='synthetic-v2', last_seen_at=now)
         InventorySnapshot.objects.create(machine=endpoint, collected_at=now, raw_payload={
             'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
-            'agent_version': endpoint.agent_version, 'agent': {'capabilities': ['jobs_protocol_v2']}})
+            'agent_version': endpoint.agent_version, 'agent': {'capabilities': ['jobs_protocol_v2']},
+            'collections': {'system': {'machine_type': 'workstation'}}})
         import agents.ad_policy_scopes as scope_service
         computer = {'object_guid': str(uuid.uuid4()), 'object_sid': 'S-1-5-21-200-301',
             'domain_dns': 'isolated.invalid', 'distinguished_name':
                 'CN=SYNTHETIC-POLICY-BROWSER,OU=Computers,DC=isolated,DC=invalid',
             'fqdn': 'synthetic-policy-browser.isolated.invalid', 'hostname': 'synthetic-policy-browser',
             'ou_dn': 'ou=computers,dc=isolated,dc=invalid', 'enabled': True,
-            'operating_system': 'Windows 11', 'group_identities': []}
+            'operating_system': 'Windows 11', 'group_identities': [],
+            'direct_group_identities': []}
         snapshot = ADComputerScopeSnapshot.objects.create(status='complete', started_at=now,
             completed_at=now, expires_at=now + timedelta(minutes=30),
             configuration_sha256=scope_service._configuration_digest(), content_sha256='c' * 64,

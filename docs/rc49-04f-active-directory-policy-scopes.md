@@ -8,7 +8,7 @@ A descoberta AD permanece desabilitada por padrão (`AD_COMPUTER_DISCOVERY_ENABL
 
 ## Seletores
 
-Uma revisão de política congela `scope_spec` com inclusões e exclusões por domínio, OU/sub-OU, grupo de computadores e endpoint selecionado manualmente. Os grupos são identificados pelo par objectGUID/objectSID. Os endpoints manuais são UUIDs completos. O catálogo não usa `ADGroupMembership` de usuários.
+Uma revisão de política congela `scope_spec` com inclusões e exclusões por domínio, OU, grupo de computadores e endpoint selecionado manualmente. Sub-OUs e grupos aninhados são opções explícitas, separadas para inclusão e exclusão, e começam desativadas; domínio continua abrangendo seus objetos descendentes. Os grupos são identificados pelo par objectGUID/objectSID. Os endpoints manuais são UUIDs completos. O catálogo não usa `ADGroupMembership` de usuários.
 
 Os seletores são combinados por união dentro de cada lado; exclusões prevalecem sobre qualquer inclusão. Um escopo AD pode ser salvo sem membros atualmente vinculados. Isso representa zero alvos observados, não uma frota vazia em termos absolutos nem cobertura de 100%. O domínio e a OU base configurada continuam disponíveis no catálogo quando o snapshot não contém computadores, permitindo a entrada de membros futuros.
 
@@ -23,7 +23,9 @@ Configurações:
 - O intervalo não pode exceder a validade máxima.
 - A descoberta e o transporte LDAP seguro existentes precisam estar habilitados e configurados.
 
-O runner compartilhado sincroniza quando há política ativa com seletor AD e a sincronização está devida. O ciclo enumera computadores por paginação e expande grupos de computadores selecionados e seus ancestrais. Leituras incompletas, limite de resultados atingido antes do fim da paginação, falha de consulta, identidade ausente, ciclo ou limite de duração produzem estado `incomplete`; não substituem o último snapshot completo e bloqueiam o seu uso mutável até uma sincronização completa. Snapshots completos são imutáveis; somente o indicador `active` muda ao publicar um sucessor.
+O runner compartilhado sincroniza quando há política ativa com seletor AD e a sincronização está devida. O ciclo enumera computadores e o catálogo de grupos do domínio por paginação, incluindo grupos vazios. Preserva o `primaryGroupID`, associações diretas multivaloradas e a expansão aninhada por objectGUID/objectSID, com detecção de ciclos. A associação primária precisa resolver a um grupo com identidade estável. A resposta AD que usa atributos `memberOf;range=...`, paginação ausente/inválida, limite de resultados antes do fim, falha de consulta, identidade ausente, ciclo ou limite de duração produz estado `incomplete`; nunca é interpretada como ausência de associação, não substitui o último snapshot completo e bloqueia seu uso mutável até uma sincronização completa. Snapshots completos, incluindo computadores e catálogo de grupos, são imutáveis; somente o indicador `active` muda ao publicar um sucessor.
+
+Antes da inclusão, o resolvedor exclui objetos AD desabilitados, servidores, OUs/grupos classificados como laboratório e endpoints piloto. Também exclui endpoints inativos/terminais, em quarentena, associados a grupos locais `servers`, `critical`, `lab`, `laboratory`, `pilot` ou `virtual-machines`, reportados como servidor/VM, ou sem evidência atual e correspondente de `machine_type` workstation/notebook/desktop no heartbeat. A identidade da máquina deve corresponder ao Machine ID atual; classificação ausente ou ambígua falha fechada. A correspondência não usa hostname/FQDN como prova de vínculo.
 
 Uma alteração de configuração LDAP invalida o hash do snapshot e força nova leitura. Grupos são expandidos com limites de consultas e duração, dentro do lease do estado de sincronização. Os grupos precisam aparecer no catálogo completo para serem selecionáveis.
 
@@ -55,10 +57,12 @@ Políticas recorrentes com escopo inicialmente sem alvos continuam agendadas. Qu
 - `POST /jobs/automations/policies/scope-bindings/`: vincular ou desvincular identidades; requer autenticação, CSRF, permissão específica, Machine ID, GUID/SID e justificativa.
 - A API de políticas aceita `scope_spec`; `endpoint_ids` deve corresponder exatamente aos membros manuais do seletor.
 
-A tela de automações preserva as políticas existentes e inclui seletores AD, exclusões e vínculo auditado. Snapshot vencido/incompleto desabilita o uso do catálogo AD; políticas manuais sem seleção AD permanecem disponíveis. O usuário recebe motivo de indisponibilidade em vez de fallback de identidade.
+A tela de automações preserva as políticas existentes e inclui seletores AD, opções explícitas de sub-OU/grupo aninhado, exclusões e vínculo auditado. Antes de vincular, o operador confirma em diálogo o GUID/SID do objeto AD, UUID/Machine ID do endpoint, motivo e eventuais vínculos conflitantes a substituir. A API exige confirmação explícita, justificativa, autorização específica e o conjunto exato dos IDs conflitantes; a operação e as identidades substituídas são auditadas e o histórico anterior permanece inativo, não apagado. Snapshot vencido/incompleto desabilita o uso do catálogo AD; políticas manuais sem seleção AD permanecem disponíveis. O usuário recebe motivo de indisponibilidade em vez de fallback de identidade.
 
 ## Validação
 
-Testes cobrem GUID/SID, paginação completa, grupos aninhados e ciclos, OU/sub-OU, exclusões, vínculo/unvínculo auditados, associação UUID/Machine ID, snapshot imutável, falha de sincronização, validade, escopo inicialmente vazio, inclusão posterior, prévia, política/revisão congelada, revalidação no despacho e RBAC.
+Testes cobrem GUID/SID, paginação de computadores e grupos, grupos vazios, associações primárias/diretas/aninhadas e multivaloradas, respostas AD incompletas/ranged e ciclos, seleção explícita de OU/sub-OU/grupos aninhados, exclusão de servidores/VMs/laboratório/protegidos/classificação desconhecida, vínculo/unvínculo e reatribuição auditados, confirmação UUID/Machine ID, snapshot imutável, falha de sincronização, validade, escopo inicialmente vazio, inclusão posterior, prévia, política/revisão congelada, revalidação no despacho, RBAC e resolução sintética de mais de 1.000 endpoints com número de queries limitado e sem N+1.
+
+O teste de agregação horária da telemetria usa timestamp UTC fixo para não cruzar a fronteira durante a execução. Há regressão separada que confirma dois buckets horários quando as amostras realmente atravessam uma fronteira. Nenhuma alteração à lógica operacional de telemetria foi necessária.
 
 Nenhuma operação LDAP de produção, mudança operacional, execução de política ou job real foi feita durante o desenvolvimento.

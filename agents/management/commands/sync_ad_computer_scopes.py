@@ -25,10 +25,11 @@ class Command(BaseCommand):
                 raise CommandError('ad_scope_sync_incomplete')
             return
         from access_inventory.services.ad_computer_discovery import (
-            discover_ad_computers, expand_computer_group_memberships)
+            discover_ad_computer_groups, discover_ad_computers, expand_computer_group_memberships)
         try:
+            groups = discover_ad_computer_groups(max_groups=20000)
             computers = expand_computer_group_memberships(
-                discover_ad_computers(require_complete=True), max_group_reads=10000,
+                discover_ad_computers(require_complete=True), groups=groups, max_group_reads=10000,
                 max_duration_seconds=480)
             identities = []
             for item in computers:
@@ -38,10 +39,17 @@ class Command(BaseCommand):
                 if not item.get('object_guid') or not computer_domain:
                     raise ValueError('ad_scope_computer_identity_incomplete')
                 identities.append({'object_guid': item['object_guid'], 'object_sid': item['sid'],
-                                   'domain_dns': computer_domain})
+                                   'domain_dns': computer_domain,
+                                   'primary_group_sid': item.get('primary_group_sid', ''),
+                                   'direct_groups': item.get('direct_group_identities', []),
+                                   'nested_groups': item.get('group_identities', [])})
         except Exception as error:
             code = str(error) if type(error) is ValueError else 'ad_scope_preview_failed'
             raise CommandError(code if code.startswith('ad_scope_') else 'ad_scope_preview_failed') from None
-        digest = hashlib.sha256(json.dumps(identities, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        group_identities = [{key: row[key] for key in ('object_guid', 'object_sid')}
+                            for row in groups]
+        digest = hashlib.sha256(json.dumps({'computers': identities, 'groups': group_identities},
+            sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         self.stdout.write(json.dumps({'status': 'preview_only', 'computer_count': len(identities),
+                                      'group_count': len(groups),
                                       'identity_sha256': digest, 'database_changed': False}, sort_keys=True))

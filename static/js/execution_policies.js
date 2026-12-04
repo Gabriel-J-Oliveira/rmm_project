@@ -102,6 +102,8 @@
         });
         return {domains: selectedValues(root.querySelector('[data-scope-domains="' + side + '"]')),
             ous: selectedValues(root.querySelector('[data-scope-ous="' + side + '"]')), groups,
+            include_sub_ous: root.querySelector('[data-scope-sub-ous="' + side + '"]').checked,
+            include_nested_groups: root.querySelector('[data-scope-nested-groups="' + side + '"]').checked,
             endpoint_ids: side === 'include' ? Array.from(selected) :
                 selectedValues(root.querySelector('[data-scope-endpoint-exclusions]'))};
     }
@@ -117,6 +119,8 @@
                 });
                 Array.from(select.options).forEach(option => { option.selected = values.includes(option.value); });
             });
+        root.querySelector('[data-scope-sub-ous="' + side + '"]').checked = source.include_sub_ous === true;
+        root.querySelector('[data-scope-nested-groups="' + side + '"]').checked = source.include_nested_groups === true;
         if (side === 'exclude') {
             const excluded = new Set(source.endpoint_ids || []);
             const select = root.querySelector('[data-scope-endpoint-exclusions]');
@@ -500,8 +504,29 @@
         if (selectedComputer.length !== 2 || !endpoint || !endpoint.machine_id) throw new Error('Selecione as duas identidades válidas.');
         const reason = root.querySelector('[data-scope-binding-reason]').value.trim();
         if (reason.length < 8) throw new Error('Informe um motivo de pelo menos 8 caracteres.');
+        const computer = scopeCatalog && scopeCatalog.computers.find(item =>
+            item.object_guid === selectedComputer[0] && item.object_sid === selectedComputer[1]);
+        if (!computer) throw new Error('A identidade AD não pertence ao snapshot válido atual.');
+        const replaceBindingIds = (scopeCatalog.active_bindings || []).filter(binding =>
+            (binding.object_guid.toLowerCase() === selectedComputer[0].toLowerCase() ||
+             binding.object_sid.toUpperCase() === selectedComputer[1].toUpperCase() ||
+             binding.endpoint_id === endpointId ||
+             binding.machine_id.toLowerCase() !== endpoint.machine_id.toLowerCase()) &&
+            !(binding.object_guid.toLowerCase() === selectedComputer[0].toLowerCase() &&
+              binding.object_sid.toUpperCase() === selectedComputer[1].toUpperCase() &&
+              binding.endpoint_id === endpointId &&
+              binding.machine_id.toLowerCase() === endpoint.machine_id.toLowerCase())).map(binding => binding.binding_id).sort();
+        const conflicts = replaceBindingIds.length ? '\n\nVínculos conflitantes que serão desativados:\n' +
+            (scopeCatalog.active_bindings || []).filter(binding => replaceBindingIds.includes(binding.binding_id))
+                .map(binding => binding.object_guid + ' / ' + binding.object_sid + ' → ' +
+                    binding.endpoint_id + ' / ' + binding.machine_id).join('\n') : '';
+        const confirmation = 'Confirmar vínculo auditado?\n\nAD: ' + selectedComputer[0] + ' / ' + selectedComputer[1] +
+            '\nEndpoint: ' + endpointId + ' / ' + endpoint.machine_id + conflicts +
+            '\n\nA ação será registrada com seu usuário e motivo.';
+        if (!window.confirm(confirmation)) return;
         await request(root.dataset.scopeBindingsUrl, {action: 'bind', endpoint_id: endpointId,
-            machine_id: endpoint.machine_id, object_guid: selectedComputer[0], object_sid: selectedComputer[1], reason});
+            machine_id: endpoint.machine_id, object_guid: selectedComputer[0], object_sid: selectedComputer[1], reason,
+            confirmed: true, replace_binding_ids: replaceBindingIds});
         root.querySelector('[data-scope-binding-reason]').value = '';
         await refreshScopeCatalog();
     }));

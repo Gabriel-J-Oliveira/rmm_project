@@ -30,6 +30,7 @@ class Migration(migrations.Migration):
                 ('configuration_sha256', models.CharField(max_length=64)),
                 ('content_sha256', models.CharField(blank=True, max_length=64)),
                 ('computers', models.JSONField(default=list)),
+                ('groups', models.JSONField(default=list)),
                 ('warnings', models.JSONField(default=list)),
                 ('error_code', models.CharField(blank=True, max_length=80)),
                 ('active', models.BooleanField(db_index=True, default=False)),

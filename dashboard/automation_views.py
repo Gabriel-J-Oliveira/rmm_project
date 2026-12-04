@@ -345,11 +345,13 @@ def intelligent_policy_scope_binding(request):
             raise ValueError('invalid_request')
         action = data.get('action', 'bind')
         if action == 'bind' and set(data) == {
-                'action', 'endpoint_id', 'machine_id', 'object_guid', 'object_sid', 'reason'}:
+                'action', 'endpoint_id', 'machine_id', 'object_guid', 'object_sid', 'reason',
+                'confirmed', 'replace_binding_ids'}:
             from agents.ad_policy_scopes import bind_ad_computer
             binding = bind_ad_computer(request.user, endpoint_id=data['endpoint_id'],
                 machine_id=data['machine_id'], object_guid=data['object_guid'],
-                object_sid=data['object_sid'], reason=data['reason'])
+                object_sid=data['object_sid'], reason=data['reason'],
+                confirmed=data['confirmed'], replace_binding_ids=data['replace_binding_ids'])
             return JsonResponse({'binding_id': str(binding.pk), 'active': binding.active}, status=201)
         if action == 'unbind' and set(data) == {'action', 'binding_id', 'reason'}:
             from agents.ad_policy_scopes import unbind_ad_computer

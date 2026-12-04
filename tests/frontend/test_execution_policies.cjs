@@ -52,6 +52,9 @@ const {chromium} = require('playwright');
         await form.locator('[name="starts_at"]').fill(new Date(Date.now() + 3600000).toISOString().slice(0, 16));
         await form.locator('[name="endpoint_ids"]').selectOption(process.env.NIGHTOWL_E2E_ENDPOINT);
         await form.locator('[data-scope-domains="include"]').selectOption('isolated.invalid');
+        await form.locator('[data-scope-sub-ous="include"]').check();
+        assert.equal(await form.locator('[data-scope-sub-ous="exclude"]').isChecked(), false,
+            'Sub-OU expansion is explicit independently for exclusions');
         await root.locator('[data-policy-add-condition]').click();
         const rule = root.locator('.policy-condition-row').first();
         await rule.locator('select').nth(0).selectOption('telemetry.cpu_percent');
@@ -76,6 +79,21 @@ const {chromium} = require('playwright');
         await page.waitForFunction(() => document.querySelector('[data-policy-list]').textContent.includes('Pausada'));
         await row.getByRole('button', {name: 'Retomar política'}).click();
         await page.waitForFunction(() => !document.querySelector('[data-policy-list]').textContent.includes('Pausada'));
+
+        const bindingComputer = root.locator('[data-scope-binding-computer]');
+        const bindingEndpoint = root.locator('[data-scope-binding-endpoint]');
+        await bindingComputer.selectOption({index: 0});
+        await bindingEndpoint.selectOption(process.env.NIGHTOWL_E2E_ENDPOINT);
+        await root.locator('[data-scope-binding-reason]').fill('Explicit browser binding confirmation');
+        page.once('dialog', async dialog => {
+            assert(dialog.message().includes(process.env.NIGHTOWL_E2E_ENDPOINT), 'Confirmation identifies the exact endpoint UUID');
+            assert(dialog.message().includes('AD:'), 'Confirmation identifies the AD object');
+            await dialog.accept();
+        });
+        const bindingResponse = page.waitForResponse(response => response.url().includes('/scope-bindings/') && response.status() === 201);
+        await root.locator('[data-scope-bind]').click();
+        await bindingResponse;
+        await page.waitForFunction(() => document.querySelector('[data-ad-scope-status]').textContent.includes('Snapshot completo'));
         assert.deepEqual(errors, [], 'No uncaught browser errors; failed=' + JSON.stringify(failedRequests) + '; HTTP=' + JSON.stringify(badResponses));
 
         const output = process.env.RUNNER_TEMP || process.env.TEMP || require('node:os').tmpdir();
