@@ -677,6 +677,10 @@ def _policy_campaign_gate(campaign, target, endpoint, now=None):
         if (frozen_scope_snapshot_id is not None
                 and occurrence_snapshot.get('ad_scope_snapshot_id') != frozen_scope_snapshot_id):
             return 'blocked', 'execution_policy_ad_scope_snapshot_changed'
+        if revision.scope_spec:
+            from .ad_policy_scopes import endpoint_scope_authorized
+            if not endpoint_scope_authorized(revision, endpoint, occurrence_ad, now):
+                return 'blocked', 'execution_policy_ad_identity_changed'
     except ValueError:
         return 'blocked', 'endpoint_identity_changed'
     from .restart_management import has_active_restart

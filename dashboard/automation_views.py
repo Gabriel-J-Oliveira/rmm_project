@@ -251,7 +251,7 @@ def targets(request):
     query=AgentMachine.objects.exclude(machine_id='').order_by('hostname')
     if request.GET.get('q'):
         query=query.filter(hostname__icontains=request.GET['q'][:100])
-    rows=[{'id':str(e.pk),'hostname':e.hostname,'domain':e.domain} for e in query[:500]
+    rows=[{'id':str(e.pk),'hostname':e.hostname,'domain':e.domain,'machine_id':e.machine_id} for e in query[:500]
           if not e.has_terminal_lifecycle and e.hostname.upper().split('.')[0] not in QUARANTINE]
     response=JsonResponse({'endpoints':rows,'limit':500})
     response['Cache-Control']='no-store'
@@ -300,6 +300,7 @@ def _policy_row(policy, revision=None):
         'action_id': revision.action_id, 'action_version': revision.action_version,
         'parameters': revision.parameters, 'targets': revision.scope_snapshot,
         'endpoint_ids': [target['id'] for target in revision.scope_snapshot],
+        'scope_spec': revision.scope_spec or None,
         'schedule': revision.schedule_snapshot, 'timezone': revision.timezone_name,
         'starts_at': revision.starts_at.isoformat(),
         'ends_at': revision.ends_at.isoformat() if revision.ends_at else None,
@@ -324,6 +325,55 @@ def intelligent_policy_signals(request):
                              'read_only': True})
     response['Cache-Control'] = 'no-store'
     return response
+
+
+@login_required
+@require_http_methods(['GET'])
+def intelligent_policy_scope_catalog(request):
+    try:
+        authorize(request.user, 'view_intelligentexecutionpolicy')
+        from agents.ad_policy_scopes import serialize_scope_catalog
+        data = serialize_scope_catalog()
+        data['can_manage_bindings'] = request.user.has_perm('agents.manage_adcomputerscopebinding')
+    except PermissionError:
+        return JsonResponse({'error': 'forbidden'}, status=403)
+    except ValueError as error:
+        code = str(error) if str(error).startswith('ad_scope_') else 'ad_scope_unavailable'
+        return JsonResponse({'error': code}, status=409)
+    response = JsonResponse(data)
+    response['Cache-Control'] = 'no-store'
+    return response
+
+
+@login_required
+@require_http_methods(['POST'])
+def intelligent_policy_scope_binding(request):
+    if len(request.body) > 8192:
+        return JsonResponse({'error': 'request_too_large'}, status=400)
+    try:
+        data = json.loads(request.body)
+        if not isinstance(data, dict):
+            raise ValueError('invalid_request')
+        action = data.get('action', 'bind')
+        if action == 'bind' and set(data) == {
+                'action', 'endpoint_id', 'machine_id', 'object_guid', 'object_sid', 'reason',
+                'confirmed', 'replace_binding_ids'}:
+            from agents.ad_policy_scopes import bind_ad_computer
+            binding = bind_ad_computer(request.user, endpoint_id=data['endpoint_id'],
+                machine_id=data['machine_id'], object_guid=data['object_guid'],
+                object_sid=data['object_sid'], reason=data['reason'],
+                confirmed=data['confirmed'], replace_binding_ids=data['replace_binding_ids'])
+            return JsonResponse({'binding_id': str(binding.pk), 'active': binding.active}, status=201)
+        if action == 'unbind' and set(data) == {'action', 'binding_id', 'reason'}:
+            from agents.ad_policy_scopes import unbind_ad_computer
+            binding = unbind_ad_computer(request.user, binding_id=data['binding_id'], reason=data['reason'])
+            return JsonResponse({'binding_id': str(binding.pk), 'active': binding.active})
+        raise ValueError('invalid_request')
+    except PermissionError:
+        return JsonResponse({'error': 'forbidden'}, status=403)
+    except (ValueError, TypeError, json.JSONDecodeError) as error:
+        code = str(error) if type(error) is ValueError and str(error).replace('_', '').isalnum() else 'invalid_request'
+        return JsonResponse({'error': code}, status=409 if code.startswith('ad_scope_') else 400)
 
 
 @login_required

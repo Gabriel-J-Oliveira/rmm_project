@@ -14,7 +14,7 @@ Para não repetir uma mutação recorrente logo após um resultado confirmado, p
 
 ## Escopo e 04F
 
-O contrato `resolve_policy_target_scope(revision)` retorna uma coorte de snapshots com UUID, `machine_id`, hostname e domínio, e não faz resolução por hostname nem consulta AD. Ele é a fronteira para o adaptador tipado da RC49-04F. Até esse adaptador existir, o escopo de impressoras continua uma seleção explícita, imutável e limitada a 1.000 endpoints. Não há expansão dinâmica de grupo neste incremento.
+O contrato `resolve_policy_target_scope(revision)` retorna uma coorte congelada com UUID, `machine_id`, hostname e domínio. A RC49-04F integra esse contrato ao resolvedor AD: uma ocorrência e a campanha 08D preservam a revisão, o snapshot e as identidades GUID/SID observadas, sem tratar o snapshot como autorização permanente. Antes do pull, o gate revalida o vínculo AD ativo, a mesma identidade do endpoint, a elegibilidade atual e a autorização da política. Associação removida, reatribuição ou identidade divergente bloqueia o despacho; hostname/FQDN isolados nunca autorizam uma operação. Escopos manuais continuam limitados a 1.000 endpoints, enquanto seletores AD seguem seus próprios limites e exclusões explícitas.
 
 ## Interface
 

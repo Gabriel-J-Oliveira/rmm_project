@@ -34,6 +34,8 @@
     <section class="execution-policy-workspace" data-execution-policy-root
         data-policies-url="{% url 'job-intelligent-policies' %}"
         data-signals-url="{% url 'job-intelligent-policy-signals' %}"
+        data-scope-catalog-url="{% url 'job-intelligent-policy-scope-catalog' %}"
+        data-scope-bindings-url="{% url 'job-intelligent-policy-scope-binding' %}"
         data-preview-url="{% url 'job-intelligent-policy-preview' %}"
         data-targets-url="{% url 'job-automation-targets' %}"
         data-printer-profiles-url="{% url 'printer-profiles' %}"
@@ -67,7 +69,32 @@
                 <label>Endpoint offline<select name="offline_policy"><option value="wait">Aguardar dentro da janela</option><option value="skip">Ignorar ocorrência</option><option value="expire">Expirar</option></select></label>
                 <label>Condição não atendida/indeterminada<select name="condition_handling"><option value="wait">Aguardar nova avaliação</option><option value="ignore">Ignorar esta ocorrência</option></select></label>
                 <label class="policy-wide">Buscar endpoint<input type="search" data-policy-search></label>
-                <label class="policy-wide">Escopo <span data-policy-selected>0 / 50</span><select name="endpoint_ids" data-policy-targets multiple size="7" required></select><small>Políticas comuns: até 50 endpoints. Políticas de impressão: até 1.000 alvos congelados.</small></label>
+                <label class="policy-wide">Endpoints selecionados manualmente <span data-policy-selected>0 / 50</span><select name="endpoint_ids" data-policy-targets multiple size="7"></select><small>Campanhas de impressão aceitam até 1.000 alvos; escopos dinâmicos são congelados na ocorrência e limitados pelo contrato da ação.</small></label>
+                <fieldset class="policy-wide ad-policy-scope" data-ad-scope-panel>
+                    <legend>Escopo Active Directory</legend>
+                    <p class="muted-text" data-ad-scope-status>Catálogo AD não carregado; políticas manuais continuam disponíveis.</p>
+                    <div class="execution-policy-grid">
+                        <label>Incluir domínios<select multiple size="4" data-scope-domains="include"></select></label>
+                        <label>Incluir OUs<select multiple size="4" data-scope-ous="include"></select></label>
+                        <label>Incluir grupos de computadores<select multiple size="4" data-scope-groups="include"></select></label>
+                        <label>Excluir domínios<select multiple size="4" data-scope-domains="exclude"></select></label>
+                        <label>Excluir OUs<select multiple size="4" data-scope-ous="exclude"></select></label>
+                        <label>Excluir grupos de computadores<select multiple size="4" data-scope-groups="exclude"></select></label>
+                        <label><input type="checkbox" data-scope-sub-ous="include">Incluir também sub-OUs</label>
+                        <label><input type="checkbox" data-scope-nested-groups="include">Incluir também grupos aninhados</label>
+                        <label><input type="checkbox" data-scope-sub-ous="exclude">Aplicar exclusão às sub-OUs</label>
+                        <label><input type="checkbox" data-scope-nested-groups="exclude">Aplicar exclusão a grupos aninhados</label>
+                        <label class="policy-wide">Excluir endpoints selecionados manualmente<select multiple size="5" data-scope-endpoint-exclusions></select></label>
+                    </div>
+                    <div class="ad-scope-binding">
+                        <h4>Vínculo explícito AD ↔ NightOwl</h4>
+                        <label>Computador AD<select data-scope-binding-computer></select></label>
+                        <label>Endpoint NightOwl<select data-scope-binding-endpoint></select></label>
+                        <label>Motivo do vínculo<input maxlength="500" data-scope-binding-reason></label>
+                        <button type="button" class="secondary-button" data-scope-bind><i data-lucide="link-2"></i>Vincular identidades</button>
+                        <button type="button" class="secondary-button" data-scope-unbind><i data-lucide="unlink"></i>Remover vínculo selecionado</button>
+                    </div>
+                </fieldset>
             </div></fieldset>
             <fieldset class="policy-conditions"><legend>Condições confiáveis</legend>
                 <div class="policy-condition-toolbar"><label>Combinar<select name="condition_operator"><option value="all">Todas (E)</option><option value="any">Qualquer (OU)</option></select></label><button type="button" class="secondary-button" data-policy-add-condition><i data-lucide="plus"></i>Adicionar condição</button></div>

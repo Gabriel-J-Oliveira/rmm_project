@@ -2,7 +2,7 @@ import copy
 import json
 import tempfile
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as datetime_timezone
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -373,8 +373,9 @@ class ContinuousTelemetryTests(TestCase):
         self.assertNotEqual(result['network']['status'], 'SUSTAINED_PRESSURE')
 
     def test_rollup_to_hour_and_expiry_preserve_weighted_evidence(self):
-        persist_windows(self.machine,[window(self.at),window(self.at+timedelta(minutes=1))])
-        compact_history(apply=True, now=self.at+timedelta(days=31))
+        fixed_at = datetime(2026, 1, 17, 12, 10, tzinfo=datetime_timezone.utc)
+        persist_windows(self.machine,[window(fixed_at),window(fixed_at+timedelta(minutes=1))])
+        compact_history(apply=True, now=fixed_at+timedelta(days=31))
         row = EndpointPerformanceSample.objects.get(
             endpoint=self.machine,
             schema_version=2,
@@ -383,8 +384,17 @@ class ContinuousTelemetryTests(TestCase):
         self.assertEqual(row.resolution_seconds,3600)
         self.assertEqual(row.metric_summaries['received_samples'],12)
         self.assertEqual(row.metric_summaries['metrics']['cpu.usage_percent']['max'],95)
-        compact_history(apply=True, now=self.at+timedelta(days=92))
+        compact_history(apply=True, now=fixed_at+timedelta(days=92))
         self.assertFalse(EndpointPerformanceSample.objects.filter(schema_version=2).exists())
+
+    def test_rollup_crossing_utc_hour_boundary_creates_two_hourly_buckets(self):
+        before_boundary = datetime(2026, 1, 17, 12, 59, tzinfo=datetime_timezone.utc)
+        persist_windows(self.machine, [window(before_boundary), window(before_boundary + timedelta(minutes=1))])
+        compact_history(apply=True, now=before_boundary + timedelta(days=31))
+        hourly = EndpointPerformanceSample.objects.filter(endpoint=self.machine, schema_version=2,
+            resolution_seconds=3600).order_by('window_end_at')
+        self.assertEqual(hourly.count(), 2)
+        self.assertEqual([row.metric_summaries['received_samples'] for row in hourly], [6, 6])
 
     def test_low_available_memory_with_paging_not_necessarily_high_commit(self):
         for index in range(2):

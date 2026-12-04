@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from .execution_policies import run_execution_policy, save_execution_policy
 from .models import (AgentJob, AgentMachine, AutomationDefinition, AutomationOccurrence,
+    ADComputerEndpointBinding, ADComputerScopeSnapshot, ADComputerScopeState,
     IntelligentExecutionPolicy, IntelligentExecutionPolicyRevision, InventorySnapshot,
     PrinterOperationCampaign, PrinterOperationCampaignTarget)
 from .printer_campaign_models import PrinterOperationCampaignAttempt
@@ -125,6 +126,80 @@ class PrinterPolicyCampaignIntegrationTests(TestCase):
         self.assertEqual(again['id'], str(occurrence.pk))
         self.assertEqual(PrinterOperationCampaign.objects.filter(source_policy_revision=revision).count(), 1)
         self.assertEqual(AgentJob.objects.count(), 1)
+
+    def test_dynamic_ad_policy_freezes_printer_window_and_revalidates_binding_before_pull(self):
+        from agents.ad_policy_scopes import _configuration_digest
+        self.now = (timezone.now() + timedelta(seconds=10)).replace(microsecond=0)
+        ad_config = {'ENABLED': True, 'SERVER_URI': 'ldaps://ad.isolated.invalid', 'DOMAIN': 'isolated.invalid',
+            'REQUIRE_TLS': True, 'COMPUTER_DISCOVERY_ENABLED': True,
+            'COMPUTER_SEARCH_BASE': 'DC=isolated,DC=invalid', 'COMPUTER_DISCOVERY_LIMIT': 5000,
+            'COMPUTER_SCOPE_SYNC_INTERVAL_MINUTES': 15, 'COMPUTER_SCOPE_MAX_AGE_MINUTES': 30}
+        with override_settings(AD_AUTH_CONFIG=ad_config,
+                NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
+            record = {'object_guid': str(uuid.uuid4()), 'object_sid': 'S-1-5-21-501-502-503-1001',
+                'domain_dns': 'isolated.invalid', 'distinguished_name':
+                    f'CN={self.endpoint.hostname},DC=isolated,DC=invalid',
+                'ou_dn': '', 'hostname': self.endpoint.hostname.casefold(),
+                'fqdn': self.endpoint.hostname.casefold() + '.isolated.invalid',
+                'enabled': True, 'operating_system': 'Windows 11',
+                'group_identities': [], 'direct_group_identities': []}
+            ad_snapshot = ADComputerScopeSnapshot.objects.create(status='complete', started_at=self.now,
+                completed_at=self.now, expires_at=self.now + timedelta(minutes=30),
+                configuration_sha256=_configuration_digest(), content_sha256='c' * 64,
+                computers=[record], groups=[], active=True)
+            ADComputerScopeState.objects.create(scope_key='computers', current_snapshot=ad_snapshot,
+                last_attempt_at=self.now, last_status='complete')
+            ADComputerEndpointBinding.objects.create(object_guid=record['object_guid'],
+                object_sid=record['object_sid'], domain_dns='isolated.invalid', endpoint=self.endpoint,
+                endpoint_uuid_snapshot=self.endpoint.pk, machine_id_snapshot=self.endpoint.machine_id,
+                verified_at=self.now, verified_by=self.operator, verification_reason='Synthetic AD policy fixture')
+            InventorySnapshot.objects.create(machine=self.endpoint, hostname=self.endpoint.hostname,
+                collected_at=self.now, received_at=self.now, raw_payload={
+                    'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
+                    'agent_version': self.endpoint.agent_version,
+                    'agent': {'capabilities': ['jobs_protocol_v2',
+                        'operational_action:printer_profile_operation:2']},
+                    'collections': {'system': {'machine_type': 'workstation'}}})
+            latest_heartbeat = InventorySnapshot.objects.filter(machine=self.endpoint,
+                raw_payload__snapshot_source='heartbeat').order_by('-received_at', '-pk').first()
+            from agents.ad_policy_scopes import _protected_scope_reason
+            self.assertEqual(_protected_scope_reason(self.endpoint, record, {},
+                {self.endpoint.pk: latest_heartbeat}, now=self.now), '', {
+                    'received_at': latest_heartbeat.received_at.isoformat(),
+                    'now': self.now.isoformat(), 'machine_id': latest_heartbeat.raw_payload.get('machine_id'),
+                    'expected_machine_id': self.endpoint.machine_id,
+                    'agent_version': latest_heartbeat.raw_payload.get('agent_version'),
+                    'expected_agent_version': self.endpoint.agent_version,
+                    'collections': latest_heartbeat.raw_payload.get('collections'),
+                    'pilot': self.endpoint.is_pilot_endpoint, 'os_name': self.endpoint.os_name})
+            empty = {'domains': [], 'ous': [], 'groups': [], 'endpoint_ids': [],
+                     'include_sub_ous': False, 'include_nested_groups': False}
+            scope_spec = {'include': {**empty, 'domains': ['isolated.invalid']}, 'exclude': empty}
+            from agents.ad_policy_scopes import resolve_scope_spec
+            scope_resolution = resolve_scope_spec(scope_spec, self.now)
+            self.assertEqual(len(scope_resolution['targets']), 1, scope_resolution)
+            policy, definition, revision = save_execution_policy(self.operator,
+                self.policy_data(endpoint_ids=[], scope_spec=scope_spec), now=self.now)
+            occurrence_id = str(uuid.uuid4())
+            results = run_execution_policy(self.operator, policy.pk, definition.revision,
+                occurrence_id, self.now)
+            self.assertEqual(len(results), 1, results)
+            result = results[0]
+            occurrence = AutomationOccurrence.objects.get(pk=result['id'])
+            campaign = PrinterOperationCampaign.objects.get(source_policy_revision=revision,
+                source_window_start=occurrence.scheduled_for)
+            target = campaign.targets.get(automation_occurrence=occurrence)
+            self.assertEqual(occurrence.snapshot['ad_scope_identity']['object_guid'], record['object_guid'])
+            self.assertEqual(target.identity_snapshot['ad_identity'], occurrence.snapshot['ad_scope_identity'])
+            self.assertEqual(campaign.source_policy_snapshot['resolved_scope_snapshot_id'], str(ad_snapshot.pk))
+
+            process_printer_campaigns(now=self.now + timedelta(seconds=1), dry_run=False)
+            target.refresh_from_db()
+            job = target.current_job
+            self.assertIsNotNone(job, 'AD → policy → campaign → AgentJob should use the shared campaign executor')
+            ADComputerEndpointBinding.objects.filter(endpoint=self.endpoint, active=True).update(active=False)
+            with self.assertRaisesMessage(ValueError, 'printer_policy_dispatch_execution_policy_ad_identity_changed'):
+                validate_printer_campaign_job_for_dispatch(job, now=self.now + timedelta(seconds=2))
 
     def test_policy_campaign_window_keeps_first_resolved_scope_without_later_expansion(self):
         from .execution_policies import resolve_policy_target_scope
