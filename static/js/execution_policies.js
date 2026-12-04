@@ -444,7 +444,10 @@
     root.querySelector('[data-policy-refresh]').addEventListener('click', refresh);
     root.querySelector('[data-policy-reset]').addEventListener('click', reset);
     root.querySelector('[data-policy-detail-close]').addEventListener('click', () => root.querySelector('[data-policy-detail-dialog]').close());
-    actionSelect.addEventListener('change', () => renderAction(actionSelect.value));
+    actionSelect.addEventListener('change', () => {
+        renderAction(actionSelect.value);
+        syncScopeOptions();
+    });
     field('trigger').addEventListener('change', toggleSchedule);
     field('schedule_kind').addEventListener('change', toggleSchedule);
     root.querySelector('[data-policy-search]').addEventListener('input', () => {
