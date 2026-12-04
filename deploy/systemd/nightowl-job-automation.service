@@ -1,0 +1,17 @@
+[Unit]
+Description=NightOwl bounded backend automation scheduler round
+After=network.target
+
+[Service]
+Type=oneshot
+User=nightowl
+Group=nightowl
+WorkingDirectory=/opt/nightowl
+ExecStart=/opt/nightowl/.venv/bin/python3.13 manage.py process_job_automations --limit 20
+TimeoutStartSec=180s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=true
+UMask=0077
