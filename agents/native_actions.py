@@ -310,6 +310,13 @@ def materialized_action_timeout(job):
     if action_id == 'windows_restart' and isinstance(payload, dict):
         timeout = getattr(job, 'timeout_seconds', None)
         return timeout if type(timeout) is int and 5 <= timeout <= 3900 else None
+    if action_id == 'run_approved_script' and isinstance(payload.get('parameters'), dict):
+        from .script_library import resolve
+        reference = payload['parameters']
+        try:
+            return resolve(reference.get('script_id'), reference.get('script_version')).timeout_seconds
+        except (TypeError, ValueError):
+            return None
     if action and job.timeout_seconds == action.timeout_seconds:
         return action.timeout_seconds
     return None

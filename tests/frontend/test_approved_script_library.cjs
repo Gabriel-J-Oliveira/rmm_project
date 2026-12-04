@@ -15,10 +15,23 @@ const {chromium} = require('playwright');
             url: base, httpOnly: true, sameSite: 'Lax'}]);
         const page = await context.newPage();
         const errors = [];
+        const catalogResponses = [];
         page.on('pageerror', error => errors.push(error.message));
+        page.on('response', response => {
+            if (response.url().includes('/api/agent/approved-scripts/')) {
+                catalogResponses.push({url: response.url(), status: response.status()});
+            }
+        });
         await page.goto(base + '/approved-scripts/', {waitUntil: 'networkidle'});
         await page.locator('[data-script-run-form]').waitFor();
-        await page.waitForFunction(() => document.querySelectorAll('[data-script-choice] option').length >= 6);
+        try {
+            await page.waitForFunction(() => document.querySelectorAll('[data-script-choice] option').length >= 6,
+                {timeout: 30000});
+        } catch (_) {
+            throw new Error(`Approved catalog did not populate: responses=${JSON.stringify(catalogResponses)}, ` +
+                `status=${await page.locator('[data-script-library-status]').innerText()}, ` +
+                `options=${await page.locator('[data-script-choice] option').count()}`);
+        }
         assert.match(await page.locator('h1').innerText(), /Biblioteca de scripts aprovados/);
         assert.match(await page.locator('[data-script-list]').innerText(), /Conectividade e DNS/);
         assert.match(await page.locator('[data-script-list]').innerText(), /Armazenamento/);

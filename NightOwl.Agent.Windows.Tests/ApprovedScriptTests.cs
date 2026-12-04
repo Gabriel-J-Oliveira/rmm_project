@@ -36,6 +36,10 @@ internal static class ApprovedScriptTests
             Check(!policy.Prepare(config, Job()).ShouldExecute, "Unapproved local version ran");
             config.AllowedScriptVersions.Add("environment_diagnostic:1");
             Check(OperationalActions.Capabilities(config).Contains(ApprovedScripts.Capability), "Pinned capability missing");
+            var timedJob = Job();
+            timedJob.TimeoutSeconds = 45;
+            Check(JobExecutionPolicy.ResolveTimeoutSeconds(timedJob) == 45,
+                "Approved script timeout was capped by the generic operational-action timeout.");
             var good = new Dictionary<string, object?> { ["script_id"] = ApprovedScripts.Id,
                 ["script_version"] = 1, ["sha256"] = ApprovedScripts.Sha256, ["parameters"] = new { } };
             foreach (var (field, value) in new (string, object?)[] { ("script_id", "unknown"), ("script_version", 2),

@@ -96,17 +96,17 @@ jobs:
       postgres:
         image: postgres:17
         env:
-          POSTGRES_DB: nightowl_rc49_04g
+          POSTGRES_DB: nightowl_rc46_isolated
           POSTGRES_USER: nightowl_test
           POSTGRES_PASSWORD: isolated-ci-only
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U nightowl_test -d nightowl_rc49_04g"
+          --health-cmd "pg_isready -U nightowl_test -d nightowl_rc46_isolated"
           --health-interval 10s --health-timeout 5s --health-retries 10
     env:
       DJANGO_SETTINGS_MODULE: config.settings_test_automations_postgres
-      NIGHTOWL_TEST_POSTGRES_URL: postgresql://nightowl_test:isolated-ci-only@127.0.0.1:5432/nightowl_rc49_04g
+      NIGHTOWL_TEST_POSTGRES_URL: postgresql://nightowl_test:isolated-ci-only@127.0.0.1:5432/nightowl_rc46_isolated
       DJANGO_SECRET_KEY: synthetic-rc49-04g-postgres-key
     steps:
       - uses: actions/checkout@v4

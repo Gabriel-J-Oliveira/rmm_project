@@ -27,7 +27,7 @@ public static class ApprovedScripts
 
     private static readonly Definition[] Definitions =
     [
-        new(Id, Version, Sha256, "environment_diagnostic_v1.ps1", [], 4096, 15),
+        new(Id, Version, Sha256, "environment_diagnostic_v1.ps1", [], 4096, 45),
         new("connectivity_dns", 1, "1b7a6d2653d88ea2df2d76c0e1f4e87bd0e5c30c7ed48d84570a8bfe2b10d757",
             "connectivity_dns_v1.ps1", ["hostname"], 8192, 20),
         new("domain_secure_channel", 1, "d2e5b9e96e15a17a5046694afe5381ac0b60da7b61df32549ebc33b36024d75f",
@@ -56,6 +56,13 @@ public static class ApprovedScripts
 
     private static Definition Find(string id, int version) => Definitions.SingleOrDefault(x => x.Id == id && x.Version == version)
         ?? throw new InvalidOperationException("invalid_script_reference");
+
+    internal static int TimeoutSeconds(AgentJobRequest job)
+    {
+        JsonElement reference = JsonSerializer.SerializeToElement(job.Payload["parameters"]);
+        return Find(reference.GetProperty("script_id").GetString()!,
+            reference.GetProperty("script_version").GetInt32()).TimeoutSeconds;
+    }
 
     public static void Validate(AgentConfig config, JsonElement value)
     {

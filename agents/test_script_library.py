@@ -18,6 +18,7 @@ from django.utils import timezone
 from .models import (AgentMachine, AgentJob, AgentJobResultReceipt, ApprovedScriptVersion,
                      AuditEvent, InventorySnapshot)
 from .operational_actions import create_action_job, validate_payload
+from .native_actions import materialized_action_timeout
 from .script_library import DEMO, capability, resolve
 
 
@@ -50,6 +51,9 @@ class ScriptLibraryTests(TestCase):
 
     def test_pinned_registry_real_bytes_and_immutability(self):
         self.assertEqual(resolve(DEMO.script_id, 1), DEMO)
+        job = AgentJob(endpoint=self.machine, job_type='operational_action', timeout_seconds=DEMO.timeout_seconds,
+            payload=payload())
+        self.assertEqual(materialized_action_timeout(job), DEMO.timeout_seconds)
         with self.assertRaises(FrozenInstanceError):
             DEMO.version = 2
         from .script_library import CATALOG
@@ -240,7 +244,8 @@ class ScriptLibraryE2ETests(LiveServerTestCase):
         job.refresh_from_db()
         if job.status != 'completed':
             print('SCRIPT_E2E_FAILURE=' + json.dumps({'stage': 'result', 'status': job.status,
-                'agent_exit_code': result.returncode}))
+                'agent_exit_code': result.returncode,
+                'error_code': (job.result or {}).get('error_code')}))
         self.assertEqual(job.status, 'completed')
         self.assertEqual(job.result['output']['sha256'], DEMO.sha256)
         self.assertTrue(job.result['output']['diagnostic']['powershell_version'].startswith('5.1'))

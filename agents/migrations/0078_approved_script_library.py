@@ -15,7 +15,7 @@ def seed_reviewed_catalog(apps, schema_editor):
          {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False},
          {'type': 'object', 'properties': {'utc': {'type': 'string', 'title': 'UTC', 'maxLength': 40},
           'powershell_version': {'type': 'string', 'title': 'PowerShell', 'maxLength': 32}},
-          'required': ['utc', 'powershell_version'], 'additionalProperties': False}, 'environment_diagnostic_v1.ps1', 15, 4096),
+          'required': ['utc', 'powershell_version'], 'additionalProperties': False}, 'environment_diagnostic_v1.ps1', 45, 4096),
         ('connectivity_dns', '1b7a6d2653d88ea2df2d76c0e1f4e87bd0e5c30c7ed48d84570a8bfe2b10d757',
          'Conectividade e DNS', 'Consulta DNS para um nome de host informado; não executa comandos remotos.', 'network',
          {'type': 'object', 'properties': {'hostname': {'type': 'string', 'title': 'Hostname', 'minLength': 1,
