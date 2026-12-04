@@ -2002,7 +2002,10 @@ exit " + installerExitCode.ToString(System.Globalization.CultureInfo.InvariantCu
         }) ?? throw new InvalidOperationException("Failed to start repair runner functional test.");
         Task<string> stdoutRead = process.StandardOutput.ReadToEndAsync();
         Task<string> stderrRead = process.StandardError.ReadToEndAsync();
-        if (!WaitForFixtureProcess(process, 15000))
+        // This is a bounded test-harness budget for the real PowerShell repair
+        // runner, including Windows service and scheduled-task inspection. It
+        // is intentionally independent of all production job/operation timeouts.
+        if (!WaitForFixtureProcess(process, RepairRunnerHarnessBudget.TimeoutMilliseconds))
         {
             runnerTimedOut = true;
             runnerExitCode = process.ExitCode;
@@ -2099,7 +2102,16 @@ exit " + installerExitCode.ToString(System.Globalization.CultureInfo.InvariantCu
                 var typeMatch = System.Text.RegularExpressions.Regex.Match(data, "\"exception_type\"\\s*:\\s*\"([A-Za-z0-9_.]{1,128})\"");
                 if (typeMatch.Success) runnerExceptionType = typeMatch.Groups[1].Value;
             }
+            var phaseDurations = new {
+                service_query = RepairStageDurationMs(stages, "service_start", "service_end"),
+                scheduled_task_query = RepairStageDurationMs(stages, "task_start", "task_end"),
+                payload = RepairStageDurationMs(stages, "payload_start", "payload_end"),
+                installer = RepairStageDurationMs(stages, "installer_start", "installer_end"),
+                persistence = RepairStageDurationMs(stages, "persist_start", "persist_end"),
+                state = RepairStageDurationMs(stages, "state_start", "state_end"),
+            };
             Console.WriteLine("REPAIR_TEST_DIAGNOSTIC=" + JsonSerializer.Serialize(new { stage = diagnosticStage, elapsed_ms = scenarioClock.ElapsedMilliseconds,
+                runner_timeout_ms = RepairRunnerHarnessBudget.TimeoutMilliseconds, phase_durations_ms = phaseDurations,
                 runner_exit_code = runnerExitCode, timed_out = runnerTimedOut, expected_installer_exit = installerExitCode, installer_exit_code = installerCode,
                 status, error_code = errorCode, tray_task_status = trayStatus, state_status = stateStatus, external_runner_active = active, stages, stderr_category = stderrCategory, runner_category = runnerCategory, runner_exception_type = runnerExceptionType,
                 installer_entered = File.Exists(Path.Combine(runnerDir, "fixture-installer-entered.txt")),
@@ -2109,6 +2121,21 @@ exit " + installerExitCode.ToString(System.Globalization.CultureInfo.InvariantCu
         catch { Console.WriteLine("REPAIR_TEST_DIAGNOSTIC={\"category\":\"diagnostic_unavailable\"}"); }
         if (diagnosticStage.EndsWith(":failed", StringComparison.Ordinal)) DeleteTempDir(root);
     }
+}
+
+static long? RepairStageDurationMs(string[] stages, string startStage, string endStage)
+{
+    static long? Timestamp(string[] values, string name)
+    {
+        string? row = values.FirstOrDefault(item => item.StartsWith(name + ":", StringComparison.Ordinal));
+        if (row is null) return null;
+        int separator = row.LastIndexOf(':');
+        return long.TryParse(row.AsSpan(separator + 1), out long value) ? value : null;
+    }
+
+    long? start = Timestamp(stages, startStage);
+    long? end = Timestamp(stages, endStage);
+    return start.HasValue && end.HasValue && end.Value >= start.Value ? end.Value - start.Value : null;
 }
 
 static string QuoteArg(string value)
@@ -2222,4 +2249,12 @@ sealed class WinRmContractHttpFactory : IHttpClientFactory
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") };
         }
     }
+}
+
+static class RepairRunnerHarnessBudget
+{
+    // CI evidence shows the real service/scheduled-task inspection can exceed
+    // 15 seconds on hosted Windows runners. Keep the test bounded at 30 seconds;
+    // this does not alter any operational timeout in the agent or repair runner.
+    internal const int TimeoutMilliseconds = 30_000;
 }
