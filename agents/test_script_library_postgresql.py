@@ -12,7 +12,9 @@ from django.utils import timezone
 from rest_framework.test import force_authenticate
 
 from .models import AgentMachine, AgentJob, InventorySnapshot
-from .script_library import ApprovedScriptBatchExecuteView, capability, DEMO
+from .script_library import ApprovedScriptBatchExecuteView, capability, CATALOG
+
+SCRIPT = CATALOG[('connectivity_dns', 2)]
 
 
 @unittest.skipUnless(connection.vendor == 'postgresql', 'Requires isolated PostgreSQL row locks')
@@ -26,9 +28,9 @@ class ApprovedScriptBatchPostgresTests(TransactionTestCase):
         InventorySnapshot.objects.create(machine=self.endpoint, hostname=self.endpoint.hostname,
             collected_at=timezone.now(), raw_payload={'snapshot_source': 'heartbeat',
                 'machine_id': self.endpoint.machine_id, 'agent_version': self.endpoint.agent_version,
-                'agent': {'capabilities': ['jobs_protocol_v2', capability(DEMO)]}})
-        self.body = {'endpoint_ids': [str(self.endpoint.pk)], 'script': {'script_id': DEMO.script_id,
-            'script_version': DEMO.version, 'sha256': DEMO.sha256, 'parameters': {}}}
+                'agent': {'capabilities': ['jobs_protocol_v2', capability(SCRIPT)]}})
+        self.body = {'endpoint_ids': [str(self.endpoint.pk)], 'script': {'script_id': SCRIPT.script_id,
+            'script_version': SCRIPT.version, 'sha256': SCRIPT.sha256, 'parameters': {'hostname': 'localhost'}}}
         self.path = '/api/agent/approved-scripts/execute/'
 
     def execute(self, key, barrier=None):

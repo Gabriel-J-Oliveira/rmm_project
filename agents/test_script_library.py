@@ -19,7 +19,9 @@ from .models import (AgentMachine, AgentJob, AgentJobResultReceipt, ApprovedScri
                      AuditEvent, InventorySnapshot)
 from .operational_actions import create_action_job, validate_payload
 from .native_actions import materialized_action_timeout
-from .script_library import DEMO, capability, resolve
+from .script_library import CATALOG, DEMO, capability, resolve
+
+E2E_SCRIPT = CATALOG[('connectivity_dns', 2)]
 
 
 def payload():
@@ -27,10 +29,10 @@ def payload():
         'script_id': DEMO.script_id, 'script_version': DEMO.version, 'sha256': DEMO.sha256, 'parameters': {}}}
 
 
-def heartbeat(machine):
+def heartbeat(machine, script=DEMO):
     return InventorySnapshot.objects.create(machine=machine, hostname=machine.hostname, collected_at=timezone.now(),
         raw_payload={'snapshot_source': 'heartbeat', 'machine_id': machine.machine_id, 'agent_version': machine.agent_version,
-            'agent': {'capabilities': ['jobs_protocol_v2', 'operational_action:run_approved_script:1', capability(DEMO)]}})
+            'agent': {'capabilities': ['jobs_protocol_v2', 'operational_action:run_approved_script:1', capability(script)]}})
 
 
 @override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True, NIGHTOWL_APPROVED_SCRIPTS_ENABLED=True)
@@ -296,8 +298,11 @@ class ScriptLibraryE2ETests(LiveServerTestCase):
         self.assertTrue(dll.exists(), 'Build affected .NET projects first.')
         machine, token = AgentMachine.create_with_token(hostname='SYNTHETIC-SCRIPT-E2E', machine_id=str(uuid.uuid4()))
         operator = get_user_model().objects.create_superuser('synthetic-script-e2e', password='synthetic-only')
-        heartbeat(machine)
-        job = create_action_job(operator, machine.pk, payload())
+        heartbeat(machine, E2E_SCRIPT)
+        job_payload = {'action_id': 'run_approved_script', 'action_version': 1, 'parameters': {
+            'script_id': E2E_SCRIPT.script_id, 'script_version': E2E_SCRIPT.version,
+            'sha256': E2E_SCRIPT.sha256, 'parameters': {'hostname': 'localhost'}}}
+        job = create_action_job(operator, machine.pk, job_payload)
         result = subprocess.run(['dotnet', str(dll), '--approved-scripts-e2e'], capture_output=True, text=True, timeout=100,
             env={**os.environ, 'NIGHTOWL_TEST_SERVER': self.live_server_url, 'NIGHTOWL_TEST_TOKEN': token,
                 'NIGHTOWL_TEST_MACHINE': machine.machine_id, 'NIGHTOWL_TEST_JOB_COUNT': '1'})
@@ -308,8 +313,10 @@ class ScriptLibraryE2ETests(LiveServerTestCase):
         if job.status != 'completed':
             print('SCRIPT_E2E_FAILURE=' + json.dumps({'stage': 'result', 'status': job.status,
                 'agent_exit_code': result.returncode,
-                'error_code': (job.result or {}).get('error_code')}))
+                'error_code': (job.result or {}).get('error_code'),
+                'error_message': (job.result or {}).get('error_message')}))
         self.assertEqual(job.status, 'completed')
-        self.assertEqual(job.result['output']['sha256'], DEMO.sha256)
-        self.assertTrue(job.result['output']['diagnostic']['powershell_version'].startswith('5.1'))
+        self.assertEqual(job.result['output']['sha256'], E2E_SCRIPT.sha256)
+        self.assertEqual(job.result['output']['diagnostic']['query_status'], 'complete')
+        self.assertIn(job.result['output']['diagnostic']['resolution'], ('resolved', 'no_ip_records'))
         self.assertEqual(AgentJobResultReceipt.objects.filter(job=job).count(), 1)
