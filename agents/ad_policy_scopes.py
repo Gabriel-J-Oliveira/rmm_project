@@ -7,8 +7,9 @@ from collections import Counter
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Count, F, OuterRef, Q, Subquery
+from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Lower, Trim
 from django.utils import timezone
 
@@ -339,11 +340,22 @@ def resolve_scope_spec(scope_spec, now=None, *, snapshot=None):
     endpoint_rows = list(AgentMachine.objects.filter(pk__in=endpoints_by_id).prefetch_related('rollout_groups'))
     endpoints_by_id = {endpoint.pk: endpoint for endpoint in endpoint_rows}
     identities, invalid_identity_ids = _batch_endpoint_identities(endpoint_rows)
-    latest_inventory = InventorySnapshot.objects.filter(
-        machine_id=OuterRef('machine_id'), raw_payload__snapshot_source='heartbeat',
-        raw_payload__machine_id=OuterRef('machine__machine_id'),
-        raw_payload__agent_version=OuterRef('machine__agent_version'),
-    ).order_by('-received_at', '-pk').values('pk')[:1]
+    latest_inventory = InventorySnapshot.objects.filter(machine_id=OuterRef('machine_id'))
+    if connection.vendor == 'postgresql':
+        latest_inventory = latest_inventory.annotate(
+            payload_source=KeyTextTransform('snapshot_source', 'raw_payload'),
+            payload_machine_id=KeyTextTransform('machine_id', 'raw_payload'),
+            payload_agent_version=KeyTextTransform('agent_version', 'raw_payload'),
+        ).filter(payload_source='heartbeat',
+            payload_machine_id=OuterRef('machine__machine_id'),
+            payload_agent_version=OuterRef('machine__agent_version'),
+        )
+    else:
+        latest_inventory = latest_inventory.filter(raw_payload__snapshot_source='heartbeat',
+            raw_payload__machine_id=OuterRef('machine__machine_id'),
+            raw_payload__agent_version=OuterRef('machine__agent_version'),
+        )
+    latest_inventory = latest_inventory.order_by('-received_at', '-pk').values('pk')[:1]
     inventory_rows = InventorySnapshot.objects.filter(machine_id__in=endpoints_by_id).annotate(
         latest_heartbeat_id=Subquery(latest_inventory)).filter(pk=F('latest_heartbeat_id'))
     inventory_by_endpoint = {}
