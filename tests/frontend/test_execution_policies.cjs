@@ -32,6 +32,7 @@ const {chromium} = require('playwright');
         assert.equal(await page.locator('[data-automation-form]').count(), 1, 'Legacy automations remain available');
         await page.waitForFunction(() => document.querySelector('[data-policy-action] option[value="collect_logs"]'));
         await page.waitForFunction(() => document.querySelector('[data-policy-targets] option'));
+        await page.waitForFunction(() => document.querySelector('[data-scope-domains="include"] option[value="isolated.invalid"]'));
         // The shared site shell performs unrelated configuration and CDN requests at boot.
         // Observe browser errors from this feature only after its initial catalog is ready.
         page.on('pageerror', error => errors.push({message: error.message, stack: error.stack?.split('\n').slice(0, 4)}));
@@ -50,6 +51,7 @@ const {chromium} = require('playwright');
         await form.locator('[name="timezone"]').fill('UTC');
         await form.locator('[name="starts_at"]').fill(new Date(Date.now() + 3600000).toISOString().slice(0, 16));
         await form.locator('[name="endpoint_ids"]').selectOption(process.env.NIGHTOWL_E2E_ENDPOINT);
+        await form.locator('[data-scope-domains="include"]').selectOption('isolated.invalid');
         await root.locator('[data-policy-add-condition]').click();
         const rule = root.locator('.policy-condition-row').first();
         await rule.locator('select').nth(0).selectOption('telemetry.cpu_percent');
@@ -64,6 +66,7 @@ const {chromium} = require('playwright');
         await form.locator('button[type="submit"]').click();
         const row = root.locator('[data-policy-list] tr').filter({hasText: policyName});
         await row.waitFor({timeout: 12000});
+        assert((await row.innerText()).includes('escopo dinâmico AD'), 'AD selectors must be represented by the saved policy');
         assert.equal(await root.locator('img').count(), 0, 'Policy names are rendered as text');
         await row.getByRole('button', {name: 'Ver revisões e snapshot'}).click();
         await root.locator('[data-policy-detail-dialog][open]').waitFor();

@@ -47,6 +47,8 @@ Telemetry and inventory signals require fresh evidence tied to the endpoint's cu
 
 The current native automation actions are diagnostic/collection actions. Future mutable actions must add agent-side/local condition revalidation before they are eligible for policy execution; server-side dispatch checks alone are not a substitute for that contract.
 
+RC49-04F adds optional computer scopes from Active Directory. The immutable policy revision stores the AD selectors while each occurrence records the complete, valid scope resolution used at materialization. Explicit GUID/SID-to-endpoint bindings and current-snapshot revalidation are required; details, LDAP limits, incomplete-sync behavior and the read-only catalogue APIs are documented in [RC49-04F — Active Directory policy scopes](rc49-04f-active-directory-policy-scopes.md).
+
 ## Interfaces
 
 The existing `/jobs/?tab=automations` screen retains the conventional automation form and history. A separate **Políticas inteligentes** workspace on that screen consumes the 04A native catalog for action parameters and the policy signal API for condition choices. It supports recurring/manual definitions, bounded endpoint search/selection, preview-only eligibility, save as a new revision, revision snapshots, paginated policies and occurrences, and pause/resume/cancel/manual run controls. Preview is read-only and does not create `AgentJob` rows. Actions are identified by policy/revision; the UI does not expose retry, campaign creation, or direct jobs.

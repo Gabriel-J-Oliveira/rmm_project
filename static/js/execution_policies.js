@@ -13,6 +13,9 @@
     const actions = new Map();
     const signals = new Map();
     const targets = new Map();
+    let scopeCatalog = null;
+    const scopeSelectors = ['include-domains', 'include-ous', 'include-groups',
+        'exclude-domains', 'exclude-ous', 'exclude-groups'];
     let selected = new Set();
     let policyPage = 1;
     let historyPage = 1;
@@ -90,7 +93,80 @@
             option.selected = selected.has(id);
             select.append(option);
         });
-        root.querySelector('[data-policy-selected]').textContent = selected.size + ' / 50';
+        root.querySelector('[data-policy-selected]').textContent = selected.size + ' / 5000';
+    }
+    function selectedValues(select) { return Array.from(select.selectedOptions, option => option.value); }
+    function readScopeSelector(side) {
+        const groups = selectedValues(root.querySelector('[data-scope-groups="' + side + '"]')).map(value => {
+            const [object_guid, object_sid] = value.split('|'); return {object_guid, object_sid};
+        });
+        return {domains: selectedValues(root.querySelector('[data-scope-domains="' + side + '"]')),
+            ous: selectedValues(root.querySelector('[data-scope-ous="' + side + '"]')), groups,
+            endpoint_ids: side === 'include' ? Array.from(selected) :
+                selectedValues(root.querySelector('[data-scope-endpoint-exclusions]'))};
+    }
+    function writeScopeSelector(side, value) {
+        const source = value || {domains: [], ous: [], groups: [], endpoint_ids: []};
+        const groups = (source.groups || []).map(item => item.object_guid + '|' + item.object_sid);
+        [[root.querySelector('[data-scope-domains="' + side + '"]'), source.domains || []],
+         [root.querySelector('[data-scope-ous="' + side + '"]'), source.ous || []],
+         [root.querySelector('[data-scope-groups="' + side + '"]'), groups]]
+            .forEach(([select, values]) => {
+                values.forEach(item => {
+                    if (!Array.from(select.options).some(option => option.value === item)) appendOption(select, item, item);
+                });
+                Array.from(select.options).forEach(option => { option.selected = values.includes(option.value); });
+            });
+        if (side === 'exclude') {
+            const excluded = new Set(source.endpoint_ids || []);
+            const select = root.querySelector('[data-scope-endpoint-exclusions]');
+            excluded.forEach(id => {
+                if (!Array.from(select.options).some(option => option.value === id)) appendOption(select, id, id);
+            });
+            Array.from(select.options).forEach(option => { option.selected = excluded.has(option.value); });
+        }
+    }
+    function populateScopeCatalog(data) {
+        scopeCatalog = data;
+        const fill = (selector, items, valueOf, labelOf) => {
+            const select = root.querySelector(selector); select.replaceChildren();
+            items.forEach(item => appendOption(select, valueOf(item), labelOf(item)));
+            select.disabled = false;
+        };
+        scopeSelectors.forEach(key => {
+            const [side, kind] = key.split('-');
+            const selector = kind === 'domains' ? '[data-scope-domains="' + side + '"]' :
+                kind === 'ous' ? '[data-scope-ous="' + side + '"]' : '[data-scope-groups="' + side + '"]';
+            const items = kind === 'domains' ? data.domains : kind === 'ous' ? data.ous : data.groups;
+            fill(selector, items || [], item => kind === 'groups' ? item.object_guid + '|' + item.object_sid : item,
+                item => kind === 'groups' ? item.object_guid + ' · ' + item.object_sid : item);
+        });
+        const exclusions = root.querySelector('[data-scope-endpoint-exclusions]'); exclusions.replaceChildren();
+        targets.forEach(item => appendOption(exclusions, item.id, item.hostname + (item.domain ? ' / ' + item.domain : '')));
+        exclusions.disabled = false;
+        const computers = root.querySelector('[data-scope-binding-computer]'); computers.replaceChildren();
+        data.computers.forEach(item => appendOption(computers, item.object_guid + '|' + item.object_sid,
+            (item.fqdn || item.hostname || item.object_guid) + ' · ' + item.object_sid + (item.endpoint_id ? ' · vinculado' : ' · sem vínculo')));
+        const endpointSelect = root.querySelector('[data-scope-binding-endpoint]'); endpointSelect.replaceChildren();
+        targets.forEach(item => appendOption(endpointSelect, item.id, item.hostname + ' / ' + item.machine_id));
+        root.querySelector('[data-scope-bind]').disabled = !data.can_manage_bindings;
+        root.querySelector('[data-scope-unbind]').disabled = !data.can_manage_bindings;
+        root.querySelector('.ad-scope-binding').hidden = !data.can_manage_bindings;
+        root.querySelector('[data-ad-scope-status]').textContent = 'Snapshot completo ' + prettyDate(data.synchronized_at) +
+            ' · válido até ' + prettyDate(data.expires_at) + ' · ' + data.computers.length + ' computadores.';
+    }
+    async function refreshScopeCatalog() {
+        try { populateScopeCatalog(await request(root.dataset.scopeCatalogUrl)); }
+        catch (error) {
+            root.querySelector('[data-ad-scope-status]').textContent = 'Escopo AD indisponível: ' + error.message +
+                '. Inclusões e exclusões AD ficam bloqueadas até existir snapshot completo e válido; sincronização pelo comando oficial.';
+            root.querySelector('.ad-scope-binding').hidden = true;
+            scopeSelectors.forEach(key => {
+                const [side, kind] = key.split('-');
+                root.querySelector(kind === 'domains' ? '[data-scope-domains="' + side + '"]' :
+                    kind === 'ous' ? '[data-scope-ous="' + side + '"]' : '[data-scope-groups="' + side + '"]').disabled = true;
+            });
+        }
     }
     async function searchTargets() {
         const query = root.querySelector('[data-policy-search]').value.trim();
@@ -189,7 +265,13 @@
     function makePayload() {
         const action = actions.get(actionSelect.value);
         if (!action) throw new Error('Selecione uma ação disponível.');
-        if (selected.size < 1 || selected.size > 50) throw new Error('Selecione entre 1 e 50 endpoints.');
+        const include = readScopeSelector('include');
+        const exclude = readScopeSelector('exclude');
+        const hasAdSelectors = ['domains', 'ous', 'groups'].some(key => include[key].length || exclude[key].length);
+        const useScopeSpec = hasAdSelectors || exclude.endpoint_ids.length > 0;
+        if ((!selected.size && !include.domains.length && !include.ous.length && !include.groups.length) || selected.size > 5000) {
+            throw new Error('Selecione endpoints manuais ou ao menos um seletor de inclusão AD.');
+        }
         const parameters = nativeForm.read(actionFields, action.parameter_schema);
         const trigger = field('trigger').value;
         const data = {
@@ -200,6 +282,7 @@
             concurrency_limit: Number(field('concurrency_limit').value), offline_policy: field('offline_policy').value,
             condition_handling: field('condition_handling').value, conditions: readConditions()
         };
+        if (useScopeSpec) data.scope_spec = {include, exclude};
         if (trigger === 'recurring') {
             const kind = field('schedule_kind').value;
             data.schedule = {kind};
@@ -231,7 +314,8 @@
             const row = el('tr');
             const title = el('td'); title.append(el('strong', policy.name + ' / r' + policy.revision), el('small', (actions.get(policy.action_id)?.name || policy.action_id) + ' v' + policy.action_version));
             const state = el('td', stateLabels[policy.state] || policy.state);
-            const scope = el('td', (policy.trigger === 'manual' ? 'Manual' : 'Recorrente') + ' / ' + policy.endpoint_ids.length + ' endpoint(s)');
+            const scope = el('td', (policy.trigger === 'manual' ? 'Manual' : 'Recorrente') + ' / ' +
+                (policy.scope_spec ? 'escopo dinâmico AD; ' : '') + policy.endpoint_ids.length + ' endpoint(s) no snapshot');
             const next = el('td', prettyDate(policy.next_due_at, policy.timezone));
             const hash = el('td'); hash.append(el('code', policy.snapshot_sha256.slice(0, 12)), el('small', 'Revisão ' + policy.revision));
             const controls = el('td'); controls.className = 'automation-row-actions';
@@ -330,7 +414,11 @@
             field('offline_policy').value = item.offline_policy; field('condition_handling').value = item.condition_handling;
             field('condition_operator').value = item.conditions.operator;
             root.querySelector('[data-policy-conditions]').replaceChildren(); item.conditions.rules.forEach(addCondition);
-            selected = new Set(item.endpoint_ids); syncScopeOptions(); toggleSchedule();
+            selected = new Set(item.scope_spec ? item.scope_spec.include.endpoint_ids : item.endpoint_ids);
+            syncScopeOptions();
+            writeScopeSelector('include', item.scope_spec && item.scope_spec.include);
+            writeScopeSelector('exclude', item.scope_spec && item.scope_spec.exclude);
+            toggleSchedule();
             root.querySelector('[data-policy-save-label]').textContent = 'Salvar nova revisão';
             form.scrollIntoView({behavior: 'smooth', block: 'start'});
         });
@@ -385,6 +473,7 @@
     function reset() {
         form.reset(); field('id').value = ''; field('revision').value = '';
         selected.clear(); root.querySelector('[data-policy-conditions]').replaceChildren();
+        writeScopeSelector('include', null); writeScopeSelector('exclude', null);
         root.querySelector('[data-policy-preview-panel]').hidden = true;
         root.querySelector('[data-policy-save-label]').textContent = 'Criar política';
         if (actions.size) { actionSelect.value = actions.keys().next().value; renderAction(actionSelect.value); }
@@ -404,6 +493,29 @@
         targetSearchTimer = setTimeout(searchTargets, 250);
     });
     field('endpoint_ids').addEventListener('change', () => { selected = new Set(Array.from(field('endpoint_ids').selectedOptions, option => option.value)); syncScopeOptions(); });
+    root.querySelector('[data-scope-bind]').addEventListener('click', () => perform(async () => {
+        const selectedComputer = root.querySelector('[data-scope-binding-computer]').value.split('|');
+        const endpointId = root.querySelector('[data-scope-binding-endpoint]').value;
+        const endpoint = targets.get(endpointId);
+        if (selectedComputer.length !== 2 || !endpoint || !endpoint.machine_id) throw new Error('Selecione as duas identidades válidas.');
+        const reason = root.querySelector('[data-scope-binding-reason]').value.trim();
+        if (reason.length < 8) throw new Error('Informe um motivo de pelo menos 8 caracteres.');
+        await request(root.dataset.scopeBindingsUrl, {action: 'bind', endpoint_id: endpointId,
+            machine_id: endpoint.machine_id, object_guid: selectedComputer[0], object_sid: selectedComputer[1], reason});
+        root.querySelector('[data-scope-binding-reason]').value = '';
+        await refreshScopeCatalog();
+    }));
+    root.querySelector('[data-scope-unbind]').addEventListener('click', () => perform(async () => {
+        const selectedComputer = root.querySelector('[data-scope-binding-computer]').value;
+        const record = scopeCatalog && scopeCatalog.computers.find(item =>
+            item.object_guid + '|' + item.object_sid === selectedComputer);
+        const reason = root.querySelector('[data-scope-binding-reason]').value.trim();
+        if (!record || !record.binding_id) throw new Error('O computador selecionado não possui vínculo ativo.');
+        if (reason.length < 8) throw new Error('Informe o motivo da remoção com pelo menos 8 caracteres.');
+        await request(root.dataset.scopeBindingsUrl, {action: 'unbind', binding_id: record.binding_id, reason});
+        root.querySelector('[data-scope-binding-reason]').value = '';
+        await refreshScopeCatalog();
+    }));
     root.querySelector('[data-policy-prev]').addEventListener('click', () => { if (latestPage > 1) { policyPage = latestPage - 1; refresh(); } });
     root.querySelector('[data-policy-next]').addEventListener('click', () => { policyPage = latestPage + 1; refresh(); });
     root.querySelector('[data-policy-history-prev]').addEventListener('click', () => { if (latestHistoryPage > 1) { historyPage = latestHistoryPage - 1; refresh(); } });
@@ -432,6 +544,7 @@
             actions.forEach(action => appendOption(actionSelect, action.id, action.name + ' v' + action.version));
             if (actions.size) { actionSelect.value = actions.keys().next().value; renderAction(actionSelect.value); }
             syncScopeOptions(); toggleSchedule();
+            await refreshScopeCatalog();
             await refresh();
         } catch (error) { say(error.message); }
     }

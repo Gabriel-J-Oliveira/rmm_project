@@ -240,7 +240,7 @@ def _normalize_policy_data(user, data, now, *, editing=False):
         raise ValueError('invalid_policy')
     allowed = {'name', 'description', 'action_id', 'action_version', 'parameters', 'endpoint_ids',
                'trigger', 'schedule', 'timezone', 'starts_at', 'ends_at', 'window_seconds',
-               'conditions', 'concurrency_limit', 'offline_policy', 'condition_handling'}
+               'conditions', 'concurrency_limit', 'offline_policy', 'condition_handling', 'scope_spec'}
     if set(data) - allowed:
         raise ValueError('invalid_policy')
     authorize(user, 'add_agentjob')
@@ -291,15 +291,29 @@ def _normalize_policy_data(user, data, now, *, editing=False):
     if handling not in ('wait', 'ignore'):
         raise ValueError('invalid_condition_handling')
     conditions = validate_conditions(data.get('conditions'))
+    from .ad_policy_scopes import normalize_scope_spec, resolve_scope_spec
+    scope_spec = normalize_scope_spec(data.get('scope_spec'))
+    resolved_scope = None
     ids = data.get('endpoint_ids')
-    if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_TARGETS:
+    if not isinstance(ids, list):
         raise ValueError('invalid_targets')
     try:
-        parsed_ids = [str(UUID(str(item))) for item in ids]
+        manual_ids = [str(UUID(str(item))) for item in ids]
     except (ValueError, TypeError, AttributeError):
         raise ValueError('invalid_targets') from None
-    if len(set(parsed_ids)) != len(parsed_ids):
+    if len(set(manual_ids)) != len(manual_ids):
         raise ValueError('duplicate_targets')
+    if scope_spec is None:
+        if not 1 <= len(manual_ids) <= MAX_TARGETS:
+            raise ValueError('invalid_targets')
+        parsed_ids = manual_ids
+    else:
+        if set(manual_ids) != set(scope_spec['include']['endpoint_ids']):
+            raise ValueError('ad_scope_manual_targets_mismatch')
+        resolved_scope = resolve_scope_spec(scope_spec, now)
+        parsed_ids = [row['target']['id'] for row in resolved_scope['targets']]
+        if len(parsed_ids) > 5000:
+            raise ValueError('ad_scope_target_limit_exceeded')
     definition_data = {
         'name': name.strip(), 'job_type': action_id, 'payload': parameters,
         'endpoint_ids': parsed_ids, 'schedule': schedule,
@@ -312,12 +326,15 @@ def _normalize_policy_data(user, data, now, *, editing=False):
             'timezone': timezone_name, 'starts_at': starts_at, 'ends_at': ends_at,
             'window_seconds': window, 'conditions': conditions, 'concurrency_limit': concurrency,
             'offline_policy': offline_policy, 'condition_handling': handling,
+            'scope_spec': scope_spec,
+            'resolved_scope': resolved_scope,
             'definition_data': definition_data}
 
 
 def _validated_values(user, normalized, now):
     from .automation import clean_definition
-    return clean_definition(normalized['definition_data'], user, now)
+    return clean_definition(normalized['definition_data'], user, now,
+                            allow_empty_targets=normalized['scope_spec'] is not None)
 
 
 @transaction.atomic
@@ -328,7 +345,7 @@ def preview_execution_policy(user, data, now=None):
     normalized = _normalize_policy_data(user, data, now)
     values = _validated_values(user, normalized, now)
     endpoints = {str(item.pk): item for item in AgentMachine.objects.filter(
-        pk__in=normalized['endpoint_ids'])}
+        pk__in=[target['id'] for target in values['targets']])}
     rows = []
     for target in values['targets']:
         endpoint = endpoints.get(target['id'])
@@ -362,6 +379,11 @@ def preview_execution_policy(user, data, now=None):
                      'state': state, 'reason': reason, 'condition': condition})
     return {'preview_only': True, 'evaluated_at': now.isoformat(), 'action_id': normalized['action_id'],
             'action_version': normalized['action_version'], 'trigger': normalized['trigger'],
+            'scope_snapshot_id': (normalized['resolved_scope'].get('snapshot_id')
+                                  if normalized['resolved_scope'] else None),
+            'unbound_ad_computers': (normalized['resolved_scope'].get('unbound_count', 0)
+                                     if normalized['resolved_scope'] else 0),
+            'scope_count': len(values['targets']),
             'condition_handling': normalized['condition_handling'], 'endpoints': rows,
             'summary': {state: sum(row['state'] == state for row in rows)
                         for state in ('eligible', 'waiting_condition', 'waiting_online', 'ignored', 'excluded', 'blocked')}}
@@ -375,6 +397,7 @@ def _revision_snapshot(normalized, definition):
         'action_version': normalized['action_version'],
         'parameters': normalized['parameters'],
         'scope': definition.targets,
+        'scope_spec': normalized['scope_spec'] or {},
         'trigger': normalized['trigger'],
         'schedule': definition.schedule,
         'timezone': definition.timezone_name,
@@ -394,6 +417,7 @@ def serialize_policy_revision(revision):
         'revision': revision.revision, 'action_id': revision.action_id,
         'action_version': revision.action_version, 'parameters': revision.parameters,
         'scope': revision.scope_snapshot, 'trigger': revision.trigger,
+        'scope_spec': revision.scope_spec,
         'schedule': revision.schedule_snapshot, 'timezone': revision.timezone_name,
         'starts_at': revision.starts_at.isoformat(),
         'ends_at': revision.ends_at.isoformat() if revision.ends_at else None,
@@ -489,12 +513,14 @@ def save_execution_policy(user, data, policy_id=None, expected_revision=None, no
             policy=policy, revision=definition.revision).first()
         previous_owner_id = definition.owner_id
         definition = save_definition(user, normalized['definition_data'], definition.pk,
-                                    expected_revision=expected_revision, now=now)
+                                    expected_revision=expected_revision, now=now,
+                                    allow_empty_targets=normalized['scope_spec'] is not None)
         policy.description = normalized['description']
         policy.save(update_fields=['description', 'updated_at'])
         event = 'updated'
     else:
-        definition = save_definition(user, normalized['definition_data'], now=now)
+        definition = save_definition(user, normalized['definition_data'], now=now,
+                                     allow_empty_targets=normalized['scope_spec'] is not None)
         policy = IntelligentExecutionPolicy.objects.create(automation_definition=definition,
                                                             description=normalized['description'])
         event = 'created'
@@ -508,6 +534,7 @@ def save_execution_policy(user, data, policy_id=None, expected_revision=None, no
         description_snapshot=normalized['description'], action_id=normalized['action_id'],
         action_version=normalized['action_version'], parameters=normalized['parameters'],
         scope_snapshot=definition.targets, trigger=normalized['trigger'],
+        scope_spec=normalized['scope_spec'] or {},
         schedule_snapshot=definition.schedule, timezone_name=definition.timezone_name,
         starts_at=definition.starts_at, ends_at=definition.ends_at,
         window_seconds=normalized['window_seconds'],
@@ -570,12 +597,10 @@ def run_execution_policy(user, policy_id, expected_revision, request_id, now=Non
         invocation_key = str(UUID(str(request_id)))
     except (ValueError, TypeError, AttributeError):
         raise ValueError('request_id_required') from None
-    materialize(definition, now, now, invocation_key=invocation_key, operator=user)
+    occurrences = materialize(definition, now, now, invocation_key=invocation_key, operator=user) or []
     rows = []
-    for target in definition.targets:
-        import uuid
-        occurrence_id = uuid.uuid5(definition.pk, invocation_key + target['id'])
-        occurrence = AutomationOccurrence.objects.select_related('job', 'endpoint').get(pk=occurrence_id)
+    for occurrence in AutomationOccurrence.objects.select_related('job', 'endpoint').filter(
+            pk__in=[item.pk for item in occurrences]):
         rows.append({'id': str(occurrence.pk), 'endpoint_id': str(occurrence.endpoint_id),
                      'hostname': occurrence.endpoint.hostname,
                      'status': occurrence.job.status if occurrence.job_id else occurrence.status,
@@ -641,7 +666,12 @@ def revalidate_policy_dispatch(job, occurrence):
         policy=policy).order_by('-revision').first()
     current_scope = {item.get('id') for item in current_revision.scope_snapshot
                      if isinstance(item, dict) and item.get('id')} if current_revision else set()
-    if not current_revision or str(job.endpoint_id) not in current_scope:
+    scope_allowed = bool(current_revision and str(job.endpoint_id) in current_scope)
+    if current_revision and current_revision.scope_spec:
+        from .ad_policy_scopes import endpoint_scope_authorized
+        scope_allowed = endpoint_scope_authorized(
+            current_revision, job.endpoint, snapshot.get('ad_scope_identity'))
+    if not current_revision or not scope_allowed:
         raise ValueError('execution_policy_scope_changed')
     if (current_revision.action_id != revision.action_id
             or current_revision.action_version != revision.action_version):

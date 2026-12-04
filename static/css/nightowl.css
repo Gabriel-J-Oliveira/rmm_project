@@ -34411,6 +34411,11 @@ body.page-endpoint-detail .endpoint-actions-card .endpoint-actions-danger { bord
 .policy-list-panel td small, .policy-history-panel td small { display: block; margin-top: .25rem; color: var(--text-secondary); }
 .policy-pagination { display: flex; justify-content: flex-end; align-items: center; gap: .75rem; padding: .8rem 0; }
 .policy-pagination button, .execution-policy-actions button { min-height: 38px; }
+.ad-policy-scope { margin-top: .5rem; }
+.ad-scope-binding { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; align-items: end; margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+.ad-scope-binding h4 { grid-column: 1 / -1; margin: 0; }
+.ad-scope-binding label { display: grid; gap: .4rem; min-width: 0; font-size: 13px; }
+.ad-scope-binding button { min-height: 38px; }
 .policy-history-dialog { width: min(760px, calc(100vw - 2rem)); max-height: min(80vh, 800px); overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text-primary); padding: 1.25rem; }
 .policy-history-dialog::backdrop { background: rgb(0 0 0 / .55); }
 .policy-condition-row :focus-visible, .execution-policy-form :focus-visible { outline: 2px solid var(--soft-purple); outline-offset: 2px; }
@@ -34423,4 +34428,6 @@ body.page-endpoint-detail .endpoint-actions-card .endpoint-actions-danger { bord
     .policy-condition-row > button { grid-column: 3; grid-row: 1 / 3; }
     .execution-policy-actions { align-items: stretch; }
     .execution-policy-actions button { flex: 1 1 100%; }
+    .ad-scope-binding { grid-template-columns: minmax(0, 1fr); }
+    .ad-scope-binding h4 { grid-column: 1; }
 }

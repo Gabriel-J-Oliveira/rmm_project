@@ -152,7 +152,7 @@ def audit(definition, action, user=None, **metadata):
         metadata=json.loads(json.dumps({'definition_id':str(definition.pk), 'revision':definition.revision, **metadata},cls=DjangoJSONEncoder)))
 
 
-def clean_definition(data, user, now):
+def clean_definition(data, user, now, *, allow_empty_targets=False):
     authorize(user, 'add_agentjob')
     if not isinstance(data, dict) or set(data)-{'name','job_type','payload','endpoint_ids','schedule','timezone','starts_at','ends_at','validity_seconds','offline_policy'}:
         raise ValueError('invalid_definition')
@@ -190,7 +190,8 @@ def clean_definition(data, user, now):
     if policy not in ('wait','skip','expire'):
         raise ValueError('invalid_offline_policy')
     ids = data.get('endpoint_ids')
-    if not isinstance(ids,list) or not 1<=len(ids)<=50:
+    maximum_targets = 5000 if allow_empty_targets else 50
+    if not isinstance(ids, list) or (not allow_empty_targets and not 1 <= len(ids)) or len(ids) > maximum_targets:
         raise ValueError('invalid_targets')
     try:
         ids = sorted({uuid.UUID(x) for x in ids})
@@ -207,7 +208,7 @@ def clean_definition(data, user, now):
 
 
 @transaction.atomic
-def save_definition(user, data, definition_id=None, expected_revision=None, now=None):
+def save_definition(user, data, definition_id=None, expected_revision=None, now=None, *, allow_empty_targets=False):
     database_budget()
     now = now or timezone.now()
     authorize(user, 'change_automationdefinition' if definition_id else 'add_automationdefinition')
@@ -217,7 +218,7 @@ def save_definition(user, data, definition_id=None, expected_revision=None, now=
             raise ValueError('revision_conflict')
         if definition.state in ('cancelled','finished'):
             raise ValueError('definition_closed')
-    values = clean_definition(data,user,now)
+    values = clean_definition(data,user,now,allow_empty_targets=allow_empty_targets)
     immediate=values['schedule']['kind']=='immediate'
     if immediate:
         authorize(user,'execute_automation')
@@ -270,6 +271,8 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
     from .models import IntelligentExecutionPolicyRevision
 
     existing = None
+    ad_scope_identity_by_endpoint = {}
+    ad_scope_snapshot_id = None
     if occurrence_id:
         existing = AutomationOccurrence.objects.filter(
             pk=occurrence_id, definition=definition).first()
@@ -295,12 +298,20 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
         policy_revision = policy_revision_for_definition(definition)
         expires = due + timedelta(seconds=policy_revision.window_seconds if policy_revision else definition.validity_seconds)
         targets = definition.targets
+        if policy_revision and policy_revision.scope_spec:
+            from .ad_policy_scopes import resolve_scope_spec
+            resolved_scope = resolve_scope_spec(policy_revision.scope_spec, now)
+            targets = [row['target'] for row in resolved_scope['targets']]
+            ad_scope_identity_by_endpoint = {row['target']['id']: row['ad_identity']
+                                              for row in resolved_scope['targets'] if row['ad_identity']}
+            ad_scope_snapshot_id = resolved_scope['snapshot_id']
         if target_ids is not None:
             requested = {str(value) for value in target_ids}
             targets = [target for target in targets if target.get('id') in requested]
             if len(targets) != len(requested):
                 raise ValueError('endpoint_not_assigned')
 
+    materialized_occurrences = []
     for target in sorted(targets, key=lambda item: item['id']):
         endpoint = AgentMachine.objects.select_for_update().get(pk=target['id'])
         action_id = policy_revision.action_id if policy_revision else definition.job_type
@@ -336,6 +347,10 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                 'policy_conditions': policy_revision.conditions,
                 'policy_concurrency_limit': policy_revision.concurrency_limit,
             })
+            ad_identity = ad_scope_identity_by_endpoint.get(str(endpoint.pk))
+            if ad_identity:
+                snapshot_defaults['ad_scope_identity'] = ad_identity
+                snapshot_defaults['ad_scope_snapshot_id'] = ad_scope_snapshot_id
         if existing:
             occurrence = AutomationOccurrence.objects.select_for_update().get(pk=existing.pk)
             existing = occurrence
@@ -346,6 +361,7 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                 defaults={'definition': definition, 'revision': policy_revision.revision if policy_revision else definition.revision,
                           'scheduled_for': due, 'endpoint': endpoint, 'invocation_key': invocation_key,
                           'expires_at': expires, 'status': 'pending', 'snapshot': snapshot_defaults})
+        materialized_occurrences.append(occurrence)
         if not created and (not policy_revision or occurrence.status not in ('waiting_condition', 'waiting_online')):
             continue
         snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
@@ -364,11 +380,17 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                     policy_id=occurrence_policy_revision.policy_id).order_by('-revision').first()
                 current_scope = {row.get('id') for row in current_revision.scope_snapshot
                                  if isinstance(row, dict)} if current_revision else set()
+                scope_allowed = str(endpoint.pk) in current_scope
+                if current_revision and current_revision.scope_spec:
+                    from .ad_policy_scopes import endpoint_scope_authorized
+                    scope_allowed = endpoint_scope_authorized(
+                        current_revision, endpoint,
+                        (occurrence.snapshot or {}).get('ad_scope_identity'))
                 action_reason = (_policy_action_reason(actor, endpoint, action)
                                  if actor and action else 'execution_policy_authorization_or_action_changed')
                 if (not actor or not actor.is_active or not actor.has_perm('agents.add_automationdefinition')
                         or not actor.has_perm('agents.execute_policy') or action is None
-                        or current_revision is None or str(endpoint.pk) not in current_scope
+                        or current_revision is None or not scope_allowed
                         or current_revision.action_id != occurrence_policy_revision.action_id
                         or current_revision.action_version != occurrence_policy_revision.action_version
                         or action.action_id != occurrence_policy_revision.action_id
@@ -489,6 +511,7 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
         audit(definition, 'occurrence', actor, occurrence_id=str(occurrence.pk),
               endpoint_id=str(endpoint.pk), action_id=action_id, action_version=action_version,
               parameters=snapshot.get('payload', {}), status=occurrence.status, reason=occurrence.reason)
+    return materialized_occurrences
 
 
 def _cancel_queued_policy_job(occurrence, error_code):
@@ -659,6 +682,14 @@ def scheduler_round(now=None, limit=20, analysis_dry_run=False):
             now=now, limit=min(limit, TELEMETRY_ANALYSIS_MAX_PER_ROUND))
         return {'processed': analysis['processed'], 'failed': analysis['failed'],
                 'telemetry_analysis': analysis}
+    ad_scope_sync = {'status': 'not_configured'}
+    try:
+        from .ad_policy_scopes import synchronize_if_due
+        ad_scope_sync = synchronize_if_due(now)
+    except Exception:
+        # AD discovery is fail-closed for policy materialization, but must not
+        # prevent unrelated automation and telemetry work from progressing.
+        ad_scope_sync = {'status': 'failed', 'error_code': 'ad_scope_sync_failed'}
     health,_=AutomationSchedulerHealth.objects.get_or_create(key='jobs')
     health.last_started_at=now
     health.save(update_fields=['last_started_at'])
@@ -727,6 +758,20 @@ def scheduler_round(now=None, limit=20, analysis_dry_run=False):
                 definition.save()
                 audit(definition,'retry',attempt=definition.retry_count,reason=definition.last_error,state=definition.state)
             failed+=1
+        except ValueError as error:
+            code = str(error)
+            if not code.startswith('ad_scope_'):
+                raise
+            with transaction.atomic():
+                database_budget()
+                definition = AutomationDefinition.objects.select_for_update().get(pk=pk)
+                if definition.state != 'active' or not definition.next_due_at or definition.next_due_at > now:
+                    continue
+                definition.retry_at = now + timedelta(minutes=5)
+                definition.last_error = code[:120]
+                definition.save(update_fields=['retry_at', 'last_error', 'updated_at'])
+                audit(definition, 'scope_wait', reason=code)
+            failed += 1
     from .restart_management import process_pending_restart_intents
     restart_intents = process_pending_restart_intents(now=now, limit=min(100, limit * 5))
     from .execution_policies import reevaluate_waiting_policy_occurrences
@@ -736,6 +781,7 @@ def scheduler_round(now=None, limit=20, analysis_dry_run=False):
         changes['last_success_at']=now
     AutomationSchedulerHealth.objects.filter(key='jobs').update(**changes)
     result={'processed':processed,'failed':failed,
+            'ad_scope_sync': ad_scope_sync,
             'policy_occurrences_rechecked':waiting_policy_occurrences,
             'restart_intents': restart_intents}
     if analysis_enabled or analysis_dry_run:

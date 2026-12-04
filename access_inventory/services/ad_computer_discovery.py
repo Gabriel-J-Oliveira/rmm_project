@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import time
 
 from ldap3.utils.dn import parse_dn
 from ldap3.core.exceptions import LDAPInvalidDnError
@@ -13,7 +14,7 @@ MAX_LIMIT = 5000
 ATTRIBUTES = (
     'name', 'dNSHostName', 'distinguishedName', 'operatingSystem',
     'operatingSystemVersion', 'userAccountControl', 'lastLogonTimestamp',
-    'objectSid',
+    'objectSid', 'objectGUID', 'memberOf',
 )
 FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
 
@@ -22,6 +23,12 @@ def _single_ldap_value(value):
     if isinstance(value, (list, tuple)):
         return value[0] if value else None
     return value
+
+
+def _values(value):
+    if isinstance(value, (list, tuple, set)):
+        return value
+    return [] if value is None else [value]
 
 
 def _text(value):
@@ -66,6 +73,33 @@ def _filetime_iso(value):
         return None
 
 
+def _guid(value):
+    value = _single_ldap_value(value)
+    try:
+        if isinstance(value, bytes) and len(value) == 16:
+            import uuid
+            return str(uuid.UUID(bytes_le=value))
+        text = _text(value).strip('{}').lower()
+        import uuid
+        return str(uuid.UUID(text))
+    except (ValueError, TypeError, AttributeError):
+        return ''
+
+
+def _sid(value):
+    value = _single_ldap_value(value)
+    if isinstance(value, bytes) and len(value) >= 8:
+        revision, count = value[0], value[1]
+        if len(value) != 8 + count * 4:
+            return ''
+        authority = int.from_bytes(value[2:8], 'big')
+        subauthorities = [int.from_bytes(value[8 + offset * 4:12 + offset * 4], 'little')
+                          for offset in range(count)]
+        return 'S-%s-%s%s' % (revision, authority,
+                              ''.join('-%s' % item for item in subauthorities))
+    return _text(value)
+
+
 def _computer(entry):
     attrs = entry.entry_attributes_as_dict
     distinguished_name = _text(attrs.get('distinguishedName')) or _text(entry.entry_dn)
@@ -79,15 +113,18 @@ def _computer(entry):
     return {
         'hostname': hostname, 'fqdn': fqdn, 'distinguished_name': distinguished_name,
         'ou_name': ou_name, 'ou_dn': ou_dn,
+        'object_guid': _guid(attrs.get('objectGUID')),
+        'member_of_dns': sorted({_text(item).casefold() for item in _values(attrs.get('memberOf'))
+                                 if _text(item)}),
         'operating_system': _text(attrs.get('operatingSystem')),
         'operating_system_version': _text(attrs.get('operatingSystemVersion')),
         'enabled': None if uac is None else not bool(uac & 2),
         'last_logon_at': _filetime_iso(attrs.get('lastLogonTimestamp')),
-        'sid': _text(attrs.get('objectSid')),
+        'sid': _sid(attrs.get('objectSid')),
     }
 
 
-def discover_ad_computers():
+def discover_ad_computers(*, require_complete=False):
     config = ad_ldap.ad_config()
     if not config.get('COMPUTER_DISCOVERY_ENABLED'):
         raise ad_ldap.ActiveDirectoryConfigError('Descoberta de computadores AD desabilitada.')
@@ -134,6 +171,9 @@ def discover_ad_computers():
             for entry in page_entries:
                 computers.append(_computer(entry))
                 if len(computers) >= limit:
+                    if require_complete and next_cookie:
+                        raise ad_ldap.ActiveDirectoryUnavailable(
+                            'Limite de computadores AD excedido antes do fim da paginacao.')
                     return computers
             if not next_cookie:
                 return computers
@@ -144,6 +184,73 @@ def discover_ad_computers():
         raise ad_ldap.ActiveDirectoryUnavailable('Limite de paginas AD excedido.')
     except Exception:
         raise ad_ldap.ActiveDirectoryUnavailable('Busca de computadores AD falhou.') from None
+    finally:
+        try:
+            conn.unbind()
+        except Exception:
+            pass
+
+
+def expand_computer_group_memberships(computers, *, max_group_reads=10000, max_duration_seconds=480):
+    """Resolve computer group ancestry by stable GUID/SID; cycles fail closed."""
+    from ldap3 import BASE
+    from config.ad_ldap import ActiveDirectoryUnavailable
+
+    if not computers:
+        return computers
+    conn = ad_ldap.service_connection()
+    cache = {}
+    queries = 0
+    deadline = time.monotonic() + max_duration_seconds
+    try:
+        def read_group(dn):
+            nonlocal queries
+            key = str(dn or '').strip().casefold()
+            if key in cache:
+                return cache[key]
+            queries += 1
+            remaining = deadline - time.monotonic()
+            if not key or queries > max_group_reads or remaining <= 0:
+                raise ActiveDirectoryUnavailable('Limite de grupos AD excedido.')
+            found = conn.search(search_base=dn, search_filter='(objectClass=group)',
+                                search_scope=BASE,
+                                attributes=['distinguishedName', 'objectGUID', 'objectSid', 'memberOf'],
+                                size_limit=2, time_limit=max(1, min(
+                                    int(ad_ldap.ad_config().get('TIMEOUT') or 8), int(remaining))))
+            if not found or (conn.result or {}).get('result') != 0 or len(conn.entries) != 1:
+                raise ActiveDirectoryUnavailable('Consulta de grupo AD incompleta.')
+            attrs = conn.entries[0].entry_attributes_as_dict
+            identity = {'object_guid': _guid(attrs.get('objectGUID')),
+                        'object_sid': _sid(attrs.get('objectSid'))}
+            if not identity['object_guid'] or not identity['object_sid']:
+                raise ActiveDirectoryUnavailable('Identidade estavel de grupo AD ausente.')
+            parents = sorted({_text(item).casefold() for item in _values(attrs.get('memberOf')) if _text(item)})
+            value = (identity, parents)
+            cache[key] = value
+            return value
+
+        for computer in computers:
+            queue = [(dn, frozenset()) for dn in computer.get('member_of_dns', [])]
+            visited = set()
+            identities = {}
+            while queue:
+                dn, ancestry = queue.pop(0)
+                key = str(dn).casefold()
+                if key in ancestry:
+                    raise ActiveDirectoryUnavailable('Ciclo na hierarquia de grupos AD.')
+                if key in visited:
+                    continue
+                visited.add(key)
+                identity, parents = read_group(dn)
+                identities[identity['object_guid']] = identity
+                queue.extend((parent, ancestry | {key}) for parent in parents)
+            computer['group_identities'] = sorted(identities.values(), key=lambda item: item['object_guid'])
+            computer.pop('member_of_dns', None)
+        return computers
+    except ActiveDirectoryUnavailable:
+        raise
+    except Exception:
+        raise ActiveDirectoryUnavailable('Expansao de grupos AD incompleta.') from None
     finally:
         try:
             conn.unbind()

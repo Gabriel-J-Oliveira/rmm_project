@@ -2422,6 +2422,7 @@ class IntelligentExecutionPolicyRevision(models.Model):
     action_version = models.PositiveIntegerField()
     parameters = models.JSONField(default=dict)
     scope_snapshot = models.JSONField(default=list)
+    scope_spec = models.JSONField(default=dict)
     trigger = models.CharField(max_length=16, choices=TRIGGER_CHOICES)
     schedule_snapshot = models.JSONField(default=dict)
     timezone_name = models.CharField(max_length=80)
@@ -2456,6 +2457,85 @@ class IntelligentExecutionPolicyRevision(models.Model):
 
     def delete(self, *args, **kwargs):
         raise ValueError('execution_policy_revision_immutable')
+
+
+class ADComputerScopeSnapshot(models.Model):
+    STATUS_COMPLETE = 'complete'
+    STATUS_INCOMPLETE = 'incomplete'
+    STATUS_CHOICES = [(STATUS_COMPLETE, 'Complete'), (STATUS_INCOMPLETE, 'Incomplete')]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, db_index=True)
+    started_at = models.DateTimeField()
+    completed_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    configuration_sha256 = models.CharField(max_length=64)
+    content_sha256 = models.CharField(max_length=64, blank=True)
+    computers = models.JSONField(default=list)
+    warnings = models.JSONField(default=list)
+    error_code = models.CharField(max_length=80, blank=True)
+    active = models.BooleanField(default=False, db_index=True)
+
+    class Meta:
+        ordering = ['-started_at']
+        constraints = [models.UniqueConstraint(fields=['active'], condition=models.Q(active=True),
+                                                name='ad_scope_one_active_snapshot')]
+
+    def save(self, *args, **kwargs):
+        if self.pk and type(self).objects.filter(pk=self.pk).exists():
+            previous = type(self).objects.only('status', 'started_at', 'completed_at', 'expires_at',
+                'configuration_sha256', 'content_sha256', 'computers', 'warnings', 'error_code').get(pk=self.pk)
+            immutable_fields = ('status', 'started_at', 'completed_at', 'expires_at',
+                'configuration_sha256', 'content_sha256', 'computers', 'warnings', 'error_code')
+            if any(getattr(previous, field) != getattr(self, field) for field in immutable_fields):
+                raise ValueError('ad_scope_snapshot_immutable')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError('ad_scope_snapshot_immutable')
+
+
+class ADComputerScopeState(models.Model):
+    SCOPE_COMPUTERS = 'computers'
+    scope_key = models.CharField(max_length=24, primary_key=True, default=SCOPE_COMPUTERS)
+    current_snapshot = models.ForeignKey(ADComputerScopeSnapshot, null=True, blank=True,
+                                         on_delete=models.SET_NULL, related_name='current_for_states')
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+    last_status = models.CharField(max_length=16, blank=True)
+    last_error_code = models.CharField(max_length=80, blank=True)
+    lease_token = models.UUIDField(null=True, blank=True)
+    lease_expires_at = models.DateTimeField(null=True, blank=True)
+
+
+class ADComputerEndpointBinding(models.Model):
+    """Explicit, audited association between an AD object and an agent identity."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    object_guid = models.CharField(max_length=36, db_index=True)
+    object_sid = models.CharField(max_length=184)
+    domain_dns = models.CharField(max_length=255)
+    endpoint = models.ForeignKey(AgentMachine, on_delete=models.PROTECT,
+                                 related_name='ad_scope_bindings')
+    endpoint_uuid_snapshot = models.UUIDField()
+    machine_id_snapshot = models.CharField(max_length=255)
+    active = models.BooleanField(default=True, db_index=True)
+    verified_at = models.DateTimeField()
+    verified_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL,
+                                    related_name='verified_ad_computer_bindings')
+    verification_reason = models.CharField(max_length=500)
+
+    class Meta:
+        ordering = ['domain_dns', 'object_guid']
+        permissions = [('manage_adcomputerscopebinding', 'Manage audited AD computer identity bindings')]
+        constraints = [
+            models.UniqueConstraint(fields=['object_guid'], condition=models.Q(active=True),
+                                    name='ad_scope_active_object_unique'),
+            models.UniqueConstraint(fields=['object_sid'], condition=models.Q(active=True),
+                                    name='ad_scope_active_sid_unique'),
+            models.UniqueConstraint(fields=['endpoint'], condition=models.Q(active=True),
+                                    name='ad_scope_active_endpoint_unique'),
+        ]
+        indexes = [models.Index(fields=['object_sid', 'active'], name='ad_scope_sid_active_idx')]
 
 
 class AgentRemovalAudit(models.Model):

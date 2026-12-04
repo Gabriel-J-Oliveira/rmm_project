@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
+import uuid
 
 from django.test import SimpleTestCase, override_settings
 
@@ -8,6 +9,7 @@ from config import ad_ldap
 from access_inventory.services.ad_computer_discovery import (
     COMPUTER_FILTER, PAGED_RESULTS_OID, discover_ad_computers,
     normalize_fqdn, normalize_hostname, project_ou,
+    expand_computer_group_memberships,
 )
 
 
@@ -78,10 +80,12 @@ class ADComputerDiscoveryTests(SimpleTestCase):
         self.assertEqual(len(conn.search_calls), 1)
 
     def test_computer_fields_enabled_ou_and_valid_filetime(self):
+        object_guid = uuid.uuid4()
         ticks = 132537600000000000
         result, _ = self.discover([([computer(
             name='LAB-01', dNSHostName='LAB-01.EXAMPLE.TEST.',
             lastLogonTimestamp=ticks, objectSid='S-1-5-21-SYNTHETIC',
+            objectGUID=object_guid.bytes_le, memberOf=['CN=Workstations,OU=Groups,DC=example,DC=test'],
         )], b'', 0)])
         item = result[0]
         self.assertEqual(item['hostname'], 'lab-01')
@@ -93,7 +97,62 @@ class ADComputerDiscoveryTests(SimpleTestCase):
         self.assertTrue(item['enabled'])
         self.assertEqual(item['last_logon_at'], '2020-12-30T00:00:00+00:00')
         self.assertEqual(item['sid'], 'S-1-5-21-SYNTHETIC')
+        self.assertEqual(item['object_guid'], str(object_guid))
+        self.assertEqual(item['member_of_dns'], ['cn=workstations,ou=groups,dc=example,dc=test'])
         self.assertNotIn('raw_attributes', item)
+
+    def test_nested_computer_groups_are_resolved_by_guid_and_sid(self):
+        group_a, group_b = uuid.uuid4(), uuid.uuid4()
+        computer_dn = 'CN=HOST,OU=Computers,DC=example,DC=test'
+        groups = {
+            'cn=workstations,ou=groups,dc=example,dc=test': {
+                'objectGUID': group_a.bytes_le, 'objectSid': 'S-1-5-21-100-10',
+                'memberOf': ['CN=Managed,OU=Groups,DC=example,DC=test']},
+            'cn=managed,ou=groups,dc=example,dc=test': {
+                'objectGUID': group_b.bytes_le, 'objectSid': 'S-1-5-21-100-11', 'memberOf': []},
+        }
+
+        class GroupConnection:
+            entries = []
+            result = {'result': 0}
+            def search(self, search_base, **kwargs):
+                attrs = groups.get(search_base.casefold())
+                self.entries = [SimpleNamespace(entry_attributes_as_dict=attrs)] if attrs else []
+                return bool(attrs)
+            def unbind(self): self.unbound = True
+
+        connection = GroupConnection()
+        computers = [{'distinguished_name': computer_dn,
+                      'member_of_dns': ['CN=Workstations,OU=Groups,DC=example,DC=test']}]
+        with mock.patch.object(ad_ldap, 'service_connection', return_value=connection):
+            result = expand_computer_group_memberships(computers)
+        self.assertEqual({item['object_guid'] for item in result[0]['group_identities']},
+                         {str(group_a), str(group_b)})
+        self.assertNotIn('member_of_dns', result[0])
+        self.assertTrue(connection.unbound)
+
+    def test_group_cycle_fails_the_scope_expansion_closed(self):
+        from config.ad_ldap import ActiveDirectoryUnavailable
+        group_a, group_b = uuid.uuid4(), uuid.uuid4()
+        groups = {
+            'cn=a,ou=groups,dc=example,dc=test': {'objectGUID': group_a.bytes_le,
+                'objectSid': 'S-1-5-21-100-10', 'memberOf': ['CN=B,OU=Groups,DC=example,DC=test']},
+            'cn=b,ou=groups,dc=example,dc=test': {'objectGUID': group_b.bytes_le,
+                'objectSid': 'S-1-5-21-100-11', 'memberOf': ['CN=A,OU=Groups,DC=example,DC=test']},
+        }
+
+        class GroupConnection:
+            entries = []
+            result = {'result': 0}
+            def search(self, search_base, **kwargs):
+                attrs = groups.get(search_base.casefold())
+                self.entries = [SimpleNamespace(entry_attributes_as_dict=attrs)] if attrs else []
+                return bool(attrs)
+            def unbind(self): pass
+
+        with mock.patch.object(ad_ldap, 'service_connection', return_value=GroupConnection()):
+            with self.assertRaises(ActiveDirectoryUnavailable):
+                expand_computer_group_memberships([{'member_of_dns': ['CN=A,OU=Groups,DC=example,DC=test']}])
 
     def test_disabled_and_missing_or_invalid_logon(self):
         entries = [computer('DISABLED', userAccountControl=4098, lastLogonTimestamp='bad'),
@@ -113,6 +172,14 @@ class ADComputerDiscoveryTests(SimpleTestCase):
         self.assertEqual([item['hostname'] for item in result], ['one', 'two', 'three'])
         self.assertEqual([call['paged_cookie'] for call in conn.search_calls], [None, b'next'])
         self.assertEqual([call['paged_size'] for call in conn.search_calls], [3, 2])
+        self.assertTrue(conn.unbound)
+
+    def test_scope_discovery_rejects_truncation_at_configured_limit(self):
+        conn = FakeConnection([([computer('ONE'), computer('TWO')], b'more', 0)])
+        with override_settings(AD_AUTH_CONFIG={**CONFIG, 'COMPUTER_DISCOVERY_LIMIT': 2}):
+            with mock.patch.object(ad_ldap, 'service_connection', return_value=conn):
+                with self.assertRaises(ad_ldap.ActiveDirectoryUnavailable):
+                    discover_ad_computers(require_complete=True)
         self.assertTrue(conn.unbound)
 
     def test_server_without_confirmed_pagination_fails_closed(self):
