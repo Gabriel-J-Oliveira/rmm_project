@@ -48,9 +48,57 @@ def seed_reviewed_catalog(apps, schema_editor):
            'free_bytes': {'type': 'integer', 'minimum': 0}, 'total_bytes': {'type': 'integer', 'minimum': 0}},
            'required': ['drive', 'filesystem', 'free_bytes', 'total_bytes'], 'additionalProperties': False}}},
           'required': ['volumes'], 'additionalProperties': False}, 'storage_diagnostic_v1.ps1', 60, 16384),
+        ('connectivity_dns', '857cb587cd3ac5d5c01554e7e6ce82ed18dc8873cc3d9bcb00159354e8608031',
+         'Conectividade e DNS', 'Consulta DNS com distinção entre ausência confirmada e falha de consulta.', 'network',
+         {'type': 'object', 'properties': {'hostname': {'type': 'string', 'title': 'Hostname', 'minLength': 1,
+          'maxLength': 253, 'pattern': r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$'}},
+          'required': ['hostname'], 'additionalProperties': False},
+         {'type': 'object', 'properties': {'hostname': {'type': 'string', 'title': 'Hostname', 'maxLength': 253},
+          'query_status': {'type': 'string', 'enum': ['complete', 'failed']},
+          'resolution': {'type': 'string', 'enum': ['resolved', 'no_ip_records', 'indeterminate']},
+          'addresses': {'type': 'array', 'maxItems': 8, 'items': {'type': 'string', 'title': 'Address', 'maxLength': 64}}},
+          'required': ['hostname', 'query_status', 'resolution', 'addresses'], 'additionalProperties': False},
+         'connectivity_dns_v2.ps1', 60, 8192),
+        ('domain_secure_channel', 'd79eacedbedbb56e77392c2bb30fdef0de69d1290be383d6bf7cb13c497957bf',
+         'Domínio e canal seguro', 'Consulta com distinção explícita entre ausência, falha e resultado indeterminado.', 'identity',
+         {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False},
+         {'type': 'object', 'properties': {'computer_name': {'type': 'string', 'title': 'Computador', 'maxLength': 128},
+          'query_status': {'type': 'string', 'enum': ['complete', 'partial', 'failed']},
+          'domain_membership': {'type': 'string', 'enum': ['joined', 'not_joined', 'indeterminate']},
+          'domain': {'type': ['string', 'null'], 'maxLength': 255},
+          'secure_channel': {'type': 'string', 'enum': ['secure', 'not_secure', 'not_applicable', 'indeterminate']}},
+          'required': ['computer_name', 'query_status', 'domain_membership', 'domain', 'secure_channel'], 'additionalProperties': False},
+         'domain_secure_channel_v2.ps1', 60, 4096),
+        ('printer_spooler', '5496f39c28d75f37e5d61cac00546d3379846f6c199c0387e82e63ed88de4398',
+         'Impressão e Spooler', 'Consulta do Spooler e filas com falhas de coleta explícitas.', 'printing',
+         {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False},
+         {'type': 'object', 'properties': {'collection_status': {'type': 'string', 'enum': ['complete', 'partial', 'failed']},
+          'service_query_status': {'type': 'string', 'enum': ['complete', 'failed']},
+          'spooler_state': {'type': 'string', 'enum': ['Running', 'Stopped', 'Other', 'Unknown']},
+          'startup_query_status': {'type': 'string', 'enum': ['complete', 'failed']},
+          'startup_type': {'type': 'string', 'enum': ['Automatic', 'Manual', 'Disabled', 'Other', 'Unknown']},
+          'queue_query_status': {'type': 'string', 'enum': ['complete', 'failed']},
+          'queue_count': {'type': ['integer', 'null'], 'minimum': 0, 'maximum': 10000}},
+          'required': ['collection_status', 'service_query_status', 'spooler_state', 'startup_query_status',
+           'startup_type', 'queue_query_status', 'queue_count'], 'additionalProperties': False},
+         'printer_spooler_v2.ps1', 60, 4096),
+        ('storage_diagnostic', '222a0e78f0c3a914b412d6dffd881d520140f52bc33e8f099f07650e8355bf91',
+         'Armazenamento', 'Consulta de volumes com distinção entre lista vazia confirmada e falha.', 'storage',
+         {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False},
+         {'type': 'object', 'properties': {'query_status': {'type': 'string', 'enum': ['complete', 'failed']},
+          'volumes': {'type': ['array', 'null'], 'maxItems': 32, 'items': {'type': 'object', 'properties': {
+           'drive': {'type': 'string', 'title': 'Unidade', 'minLength': 2, 'maxLength': 2, 'pattern': r'^[A-Z]:$'},
+           'filesystem': {'type': 'string', 'title': 'Sistema de arquivos', 'maxLength': 32},
+           'free_bytes': {'type': 'integer', 'minimum': 0}, 'total_bytes': {'type': 'integer', 'minimum': 0}},
+           'required': ['drive', 'filesystem', 'free_bytes', 'total_bytes'], 'additionalProperties': False}}},
+          'required': ['query_status', 'volumes'], 'additionalProperties': False},
+         'storage_diagnostic_v2.ps1', 60, 16384),
     ]
     for script_id, digest, name, description, category, params, result, path, timeout, output_limit in records:
-        row, created = Version.objects.get_or_create(script_id=script_id, version=1, defaults={
+        version = 2 if path.endswith('_v2.ps1') else 1
+        superseded_diagnostic = version == 1 and script_id in {
+            'connectivity_dns', 'domain_secure_channel', 'printer_spooler', 'storage_diagnostic'}
+        row, created = Version.objects.get_or_create(script_id=script_id, version=version, defaults={
             'name': name, 'description': description, 'category': category, 'sha256': digest,
             'content_path': path, 'provenance': f'agents/approved_scripts/{path}',
             'trust_binding': 'signed_agent_release_bundle', 'runtime': 'windows_powershell_5_1',
@@ -58,12 +106,23 @@ def seed_reviewed_catalog(apps, schema_editor):
             'parameter_schema': params,
             'result_schema': result, 'risk': 'low', 'effect': 'read_only',
             'timeout_seconds': timeout, 'max_output_bytes': output_limit, 'automation_approved': True,
-            'status': 'approved', 'approved_by_snapshot': 'approved_catalog_rc49_04g', 'approved_at': timezone.now(),
+            'status': 'revoked' if superseded_diagnostic else 'approved',
+            'approved_by_snapshot': '' if superseded_diagnostic else 'approved_catalog_rc49_04g',
+            'approved_at': None if superseded_diagnostic else timezone.now(),
+            'revoked_by_snapshot': 'diagnostic_v2_supersedes_v1' if superseded_diagnostic else '',
+            'revoked_at': timezone.now() if superseded_diagnostic else None,
         })
         if created:
-            Audit.objects.create(event_type='approved_script.catalog_seeded', title=f'Script inicial aprovado: {script_id} v1',
+            Audit.objects.create(event_type='approved_script.catalog_seeded', title=f'Script inicial registrado: {script_id} v{version}',
                 description='Versão nativa, revisada no código-fonte e embarcada no agente.', actor_type='system',
-                actor_name='catalog_seed_rc49_04g', metadata={'script_id': script_id, 'version': 1, 'sha256': digest})
+                actor_name='catalog_seed_rc49_04g', metadata={'script_id': script_id, 'version': version, 'sha256': digest})
+            if superseded_diagnostic:
+                Audit.objects.create(event_type='approved_script.version_revoked',
+                    title=f'Diagnóstico supersedido: {script_id} v{version}',
+                    description='Resultado de coleta substituído por versão que diferencia falha e ausência comprovada.',
+                    actor_type='system', actor_name='catalog_seed_rc49_04g',
+                    metadata={'script_id': script_id, 'version': version, 'sha256': digest,
+                              'replacement_version': 2, 'reason': 'diagnostic_result_certainty'})
 
 
 def reverse_seed(apps, schema_editor):

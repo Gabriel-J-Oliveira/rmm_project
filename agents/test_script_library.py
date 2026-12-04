@@ -194,6 +194,69 @@ class ScriptLibraryTests(TestCase):
             'action': 'revoke', 'script_id': DEMO.script_id, 'version': 1, 'reason': 'revisão de segurança solicitada'
         }, content_type='application/json').status_code, 403 if not self.operator.has_perm('agents.revoke_approvedscriptversion') else 200)
 
+    def test_diagnostic_v2_distinguishes_confirmed_absence_from_collection_failure(self):
+        from .script_library import CATALOG, _validate_result
+        dns = CATALOG[('connectivity_dns', 2)]
+        _validate_result(dns, {'hostname': 'no-record.example', 'query_status': 'complete',
+            'resolution': 'no_ip_records', 'addresses': []})
+        _validate_result(dns, {'hostname': 'no-record.example', 'query_status': 'failed',
+            'resolution': 'indeterminate', 'addresses': []})
+        with self.assertRaisesMessage(ValueError, 'invalid_script_result'):
+            _validate_result(dns, {'hostname': 'no-record.example', 'query_status': 'failed',
+                'resolution': 'no_ip_records', 'addresses': []})
+
+        domain = CATALOG[('domain_secure_channel', 2)]
+        _validate_result(domain, {'computer_name': 'TEST', 'query_status': 'complete',
+            'domain_membership': 'not_joined', 'domain': None, 'secure_channel': 'not_applicable'})
+        _validate_result(domain, {'computer_name': 'TEST', 'query_status': 'failed',
+            'domain_membership': 'indeterminate', 'domain': None, 'secure_channel': 'indeterminate'})
+        with self.assertRaisesMessage(ValueError, 'invalid_script_result'):
+            _validate_result(domain, {'computer_name': 'TEST', 'query_status': 'failed',
+                'domain_membership': 'not_joined', 'domain': None, 'secure_channel': 'not_applicable'})
+
+        printer = CATALOG[('printer_spooler', 2)]
+        failed_queue = {'collection_status': 'partial', 'service_query_status': 'complete',
+            'spooler_state': 'Running', 'startup_query_status': 'complete', 'startup_type': 'Automatic',
+            'queue_query_status': 'failed', 'queue_count': None}
+        _validate_result(printer, failed_queue)
+        with self.assertRaisesMessage(ValueError, 'invalid_script_result'):
+            _validate_result(printer, {**failed_queue, 'queue_count': 0})
+        _validate_result(printer, {'collection_status': 'complete', 'service_query_status': 'complete',
+            'spooler_state': 'Stopped', 'startup_query_status': 'complete', 'startup_type': 'Disabled',
+            'queue_query_status': 'complete', 'queue_count': 0})
+
+        storage = CATALOG[('storage_diagnostic', 2)]
+        _validate_result(storage, {'query_status': 'complete', 'volumes': []})
+        _validate_result(storage, {'query_status': 'failed', 'volumes': None})
+        with self.assertRaisesMessage(ValueError, 'invalid_script_result'):
+            _validate_result(storage, {'query_status': 'failed', 'volumes': []})
+
+    def test_v2_registry_migration_seed_and_embedded_source_are_consistent(self):
+        import hashlib
+        from .script_library import CATALOG
+        for script_id in ('connectivity_dns', 'domain_secure_channel', 'printer_spooler', 'storage_diagnostic'):
+            script = CATALOG[(script_id, 2)]
+            self.assertEqual(hashlib.sha256((Path(settings.BASE_DIR) / 'agents/approved_scripts' /
+                script.content_file).read_bytes()).hexdigest(), script.sha256)
+            row = ApprovedScriptVersion.objects.get(script_id=script_id, version=2)
+            self.assertEqual(row.sha256, script.sha256)
+            self.assertEqual(row.result_schema, script.result_schema)
+            self.assertEqual(ApprovedScriptVersion.objects.get(script_id=script_id, version=1).status,
+                             ApprovedScriptVersion.STATUS_REVOKED)
+
+    @override_settings(NIGHTOWL_REVOKED_SCRIPT_VERSIONS=['connectivity_dns:2'])
+    def test_catalog_reflects_configuration_revocation(self):
+        from .script_library import CATALOG
+        response = self.client.get(reverse('approved-script-catalog'))
+        self.assertEqual(response.status_code, 200)
+        item = next(value for value in response.json()['scripts']
+                    if value['script_id'] == 'connectivity_dns' and value['version'] == 2)
+        self.assertEqual(item['status'], ApprovedScriptVersion.STATUS_REVOKED)
+        self.assertTrue(item['revoked'])
+        self.assertFalse(item['approved'])
+        with self.assertRaisesMessage(ValueError, 'script_revoked'):
+            resolve('connectivity_dns', 2)
+
     def test_batch_execution_is_atomic_and_idempotent(self):
         second, _ = AgentMachine.create_with_token(hostname='SYNTHETIC-SCRIPT-SECOND', machine_id=str(uuid.uuid4()))
         heartbeat(second)

@@ -36,6 +36,14 @@ public static class ApprovedScripts
             "printer_spooler_v1.ps1", [], 4096, 60),
         new("storage_diagnostic", 1, "b10f0a5569e88e91b9f19c74ff8c7196443d529678f0043c0c73ca48c09a2e6c",
             "storage_diagnostic_v1.ps1", [], 16384, 60),
+        new("connectivity_dns", 2, "857cb587cd3ac5d5c01554e7e6ce82ed18dc8873cc3d9bcb00159354e8608031",
+            "connectivity_dns_v2.ps1", ["hostname"], 8192, 60),
+        new("domain_secure_channel", 2, "d79eacedbedbb56e77392c2bb30fdef0de69d1290be383d6bf7cb13c497957bf",
+            "domain_secure_channel_v2.ps1", [], 4096, 60),
+        new("printer_spooler", 2, "5496f39c28d75f37e5d61cac00546d3379846f6c199c0387e82e63ed88de4398",
+            "printer_spooler_v2.ps1", [], 4096, 60),
+        new("storage_diagnostic", 2, "222a0e78f0c3a914b412d6dffd881d520140f52bc33e8f099f07650e8355bf91",
+            "storage_diagnostic_v2.ps1", [], 16384, 60),
     ];
 
     public static string Capability => CapabilityFor(Definitions[0]);
@@ -137,7 +145,7 @@ public static class ApprovedScripts
         {
             using JsonDocument document = JsonDocument.Parse(capture.Stdout);
             JsonElement diagnostic = document.RootElement;
-            ValidateDiagnostic(definition.Id, diagnostic);
+            ValidateDiagnostic(definition.Id, definition.Version, diagnostic);
             object safe = JsonSerializer.Deserialize<object>(diagnostic.GetRawText())!;
             return new(new { schema_version = 1, action_id = "run_approved_script", action_version = 1,
                 success = true, script_id = definition.Id, script_version = definition.Version,
@@ -148,21 +156,25 @@ public static class ApprovedScripts
         catch (Exception) { throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", capture.ExitCode); }
     }
 
-    private static void ValidateDiagnostic(string id, JsonElement value)
+    internal static void ValidateDiagnostic(string id, int version, JsonElement value)
     {
         if (value.ValueKind != JsonValueKind.Object) throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", 0);
         string[] fields = value.EnumerateObject().Select(x => x.Name).Order(StringComparer.Ordinal).ToArray();
-        string[] expected = id switch
+        string[] expected = (id, version) switch
         {
-            "environment_diagnostic" => ["powershell_version", "utc"],
-            "connectivity_dns" => ["addresses", "hostname", "resolution"],
-            "domain_secure_channel" => ["computer_name", "domain", "secure_channel"],
-            "printer_spooler" => ["queue_count", "spooler_state", "startup_type"],
-            "storage_diagnostic" => ["volumes"],
+            ("environment_diagnostic", 1) => ["powershell_version", "utc"],
+            ("connectivity_dns", 1) => ["addresses", "hostname", "resolution"],
+            ("domain_secure_channel", 1) => ["computer_name", "domain", "secure_channel"],
+            ("printer_spooler", 1) => ["queue_count", "spooler_state", "startup_type"],
+            ("storage_diagnostic", 1) => ["volumes"],
+            ("connectivity_dns", 2) => ["addresses", "hostname", "query_status", "resolution"],
+            ("domain_secure_channel", 2) => ["computer_name", "domain", "domain_membership", "query_status", "secure_channel"],
+            ("printer_spooler", 2) => ["collection_status", "queue_count", "queue_query_status", "service_query_status", "spooler_state", "startup_query_status", "startup_type"],
+            ("storage_diagnostic", 2) => ["query_status", "volumes"],
             _ => []
         };
         if (!fields.SequenceEqual(expected)) throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", 0);
-        if (id == "environment_diagnostic")
+        if (id == "environment_diagnostic" && version == 1)
         {
             string utc = value.GetProperty("utc").GetString() ?? "";
             string ps = value.GetProperty("powershell_version").GetString() ?? "";
@@ -170,7 +182,7 @@ public static class ApprovedScripts
                 !DateTimeOffset.TryParse(utc, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out _) ||
                 !Regex.IsMatch(ps, @"\A5\.1(?:\.\d{1,10}){0,2}\z")) throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", 0);
         }
-        else if (id == "connectivity_dns")
+        else if (id == "connectivity_dns" && version == 1)
         {
             if (value.GetProperty("hostname").ValueKind != JsonValueKind.String ||
                 value.GetProperty("resolution").GetString() is not ("resolved" or "not_resolved") ||
@@ -178,14 +190,14 @@ public static class ApprovedScripts
                 value.GetProperty("addresses").EnumerateArray().Any(x => x.ValueKind != JsonValueKind.String ||
                     !IPAddress.TryParse(x.GetString(), out _))) throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", 0);
         }
-        else if (id == "domain_secure_channel")
+        else if (id == "domain_secure_channel" && version == 1)
         {
             if (value.GetProperty("computer_name").ValueKind != JsonValueKind.String || value.GetProperty("computer_name").GetString()!.Length > 128 ||
                 value.GetProperty("domain").ValueKind != JsonValueKind.String || value.GetProperty("domain").GetString()!.Length > 255 ||
                 value.GetProperty("secure_channel").GetString() is not ("secure" or "not_secure" or "unknown"))
                 throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", 0);
         }
-        else if (id == "printer_spooler")
+        else if (id == "printer_spooler" && version == 1)
         {
             JsonElement count = value.GetProperty("queue_count");
             if (value.GetProperty("spooler_state").GetString() is not ("Running" or "Stopped" or "Other" or "Unknown") ||
@@ -195,6 +207,10 @@ public static class ApprovedScripts
         else if (id == "storage_diagnostic")
         {
             JsonElement volumes = value.GetProperty("volumes");
+            if (version == 2 && value.GetProperty("query_status").GetString() is string status &&
+                ((status == "failed") != (volumes.ValueKind == JsonValueKind.Null) || status is not ("complete" or "failed")))
+                throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", 0);
+            if (volumes.ValueKind == JsonValueKind.Null && version == 2) return;
             if (volumes.ValueKind != JsonValueKind.Array || volumes.GetArrayLength() > 32) throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", 0);
             foreach (JsonElement volume in volumes.EnumerateArray())
                 if (volume.ValueKind != JsonValueKind.Object || volume.EnumerateObject().Count() != 4 ||
@@ -203,6 +219,58 @@ public static class ApprovedScripts
                     !volume.GetProperty("free_bytes").TryGetInt64(out long free) || free < 0 ||
                     !volume.GetProperty("total_bytes").TryGetInt64(out long total) || total < free)
                     throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", 0);
+        }
+        if (version == 2 && id == "connectivity_dns")
+        {
+            string status = value.GetProperty("query_status").GetString() ?? "";
+            string resolution = value.GetProperty("resolution").GetString() ?? "";
+            JsonElement addresses = value.GetProperty("addresses");
+            if (status is not ("complete" or "failed") || resolution is not ("resolved" or "no_ip_records" or "indeterminate") ||
+                addresses.ValueKind != JsonValueKind.Array || addresses.GetArrayLength() > 8 ||
+                addresses.EnumerateArray().Any(x => x.ValueKind != JsonValueKind.String || !IPAddress.TryParse(x.GetString(), out _)) ||
+                status == "failed" && (resolution != "indeterminate" || addresses.GetArrayLength() != 0) ||
+                status == "complete" && resolution == "indeterminate" ||
+                resolution == "resolved" && addresses.GetArrayLength() == 0 ||
+                resolution == "no_ip_records" && addresses.GetArrayLength() != 0)
+                throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", 0);
+        }
+        else if (version == 2 && id == "domain_secure_channel")
+        {
+            string query = value.GetProperty("query_status").GetString() ?? "";
+            string membership = value.GetProperty("domain_membership").GetString() ?? "";
+            JsonElement domain = value.GetProperty("domain");
+            string secure = value.GetProperty("secure_channel").GetString() ?? "";
+            if (query is not ("complete" or "partial" or "failed") ||
+                membership is not ("joined" or "not_joined" or "indeterminate") ||
+                domain.ValueKind is not (JsonValueKind.String or JsonValueKind.Null) ||
+                domain.ValueKind == JsonValueKind.String && domain.GetString()!.Length > 255 ||
+                secure is not ("secure" or "not_secure" or "not_applicable" or "indeterminate") ||
+                query == "failed" && (membership != "indeterminate" || domain.ValueKind != JsonValueKind.Null || secure != "indeterminate") ||
+                membership == "not_joined" && (domain.ValueKind != JsonValueKind.Null || secure != "not_applicable") ||
+                membership == "joined" && (domain.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(domain.GetString()) || secure == "not_applicable") ||
+                query == "complete" && secure == "indeterminate")
+                throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", 0);
+        }
+        else if (version == 2 && id == "printer_spooler")
+        {
+            string collection = value.GetProperty("collection_status").GetString() ?? "";
+            string serviceStatus = value.GetProperty("service_query_status").GetString() ?? "";
+            string startupStatus = value.GetProperty("startup_query_status").GetString() ?? "";
+            string queueStatus = value.GetProperty("queue_query_status").GetString() ?? "";
+            string spooler = value.GetProperty("spooler_state").GetString() ?? "";
+            string startup = value.GetProperty("startup_type").GetString() ?? "";
+            JsonElement count = value.GetProperty("queue_count");
+            bool allFailed = serviceStatus == "failed" && startupStatus == "failed" && queueStatus == "failed";
+            bool someFailed = serviceStatus == "failed" || startupStatus == "failed" || queueStatus == "failed";
+            if (serviceStatus is not ("complete" or "failed") || startupStatus is not ("complete" or "failed") ||
+                queueStatus is not ("complete" or "failed") || collection != (allFailed ? "failed" : someFailed ? "partial" : "complete") ||
+                (serviceStatus == "failed") != (spooler == "Unknown") ||
+                spooler is not ("Running" or "Stopped" or "Other" or "Unknown") ||
+                (startupStatus == "failed") != (startup == "Unknown") ||
+                startup is not ("Automatic" or "Manual" or "Disabled" or "Other" or "Unknown") ||
+                (queueStatus == "failed") != (count.ValueKind == JsonValueKind.Null) ||
+                count.ValueKind != JsonValueKind.Null && (!count.TryGetInt32(out int queueCount) || queueCount is < 0 or > 10000))
+                throw new ScriptExecutionFailure("SCRIPT_OUTPUT_INVALID", 0);
         }
     }
 }

@@ -107,6 +107,49 @@ _DEFINITIONS = (
             'total_bytes': {'type': 'integer', 'minimum': 0}},
             ('drive', 'filesystem', 'free_bytes', 'total_bytes'))}}, ('volumes',)),
         'storage_diagnostic_v1.ps1', timeout_seconds=60, max_output_bytes=16384),
+    ScriptVersion('connectivity_dns', 2, '857cb587cd3ac5d5c01554e7e6ce82ed18dc8873cc3d9bcb00159354e8608031',
+        'Conectividade e DNS', 'Consulta DNS com distinção entre ausência confirmada e falha de consulta.',
+        'network', _object({'hostname': _string('Hostname', minLength=1, maxLength=253,
+                 pattern=r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$')},
+                 ('hostname',)),
+        _object({'hostname': _string('Hostname', maxLength=253),
+                 'query_status': {'type': 'string', 'enum': ['complete', 'failed']},
+                 'resolution': {'type': 'string', 'enum': ['resolved', 'no_ip_records', 'indeterminate']},
+                 'addresses': {'type': 'array', 'maxItems': 8, 'items': _string('Address', maxLength=64)}},
+                 ('hostname', 'query_status', 'resolution', 'addresses')),
+        'connectivity_dns_v2.ps1', timeout_seconds=60, max_output_bytes=8192),
+    ScriptVersion('domain_secure_channel', 2, 'd79eacedbedbb56e77392c2bb30fdef0de69d1290be383d6bf7cb13c497957bf',
+        'Domínio e canal seguro', 'Consulta com distinção explícita entre ausência, falha e resultado indeterminado.',
+        'identity', _object({}),
+        _object({'computer_name': _string('Computador', maxLength=128),
+                 'query_status': {'type': 'string', 'enum': ['complete', 'partial', 'failed']},
+                 'domain_membership': {'type': 'string', 'enum': ['joined', 'not_joined', 'indeterminate']},
+                 'domain': {'type': ['string', 'null'], 'maxLength': 255},
+                 'secure_channel': {'type': 'string', 'enum': ['secure', 'not_secure', 'not_applicable', 'indeterminate']}},
+                 ('computer_name', 'query_status', 'domain_membership', 'domain', 'secure_channel')),
+        'domain_secure_channel_v2.ps1', timeout_seconds=60, max_output_bytes=4096),
+    ScriptVersion('printer_spooler', 2, '5496f39c28d75f37e5d61cac00546d3379846f6c199c0387e82e63ed88de4398',
+        'Impressão e Spooler', 'Consulta do Spooler e filas com falhas de coleta explícitas.', 'printing', _object({}),
+        _object({'collection_status': {'type': 'string', 'enum': ['complete', 'partial', 'failed']},
+                 'service_query_status': {'type': 'string', 'enum': ['complete', 'failed']},
+                 'spooler_state': {'type': 'string', 'enum': ['Running', 'Stopped', 'Other', 'Unknown']},
+                 'startup_query_status': {'type': 'string', 'enum': ['complete', 'failed']},
+                 'startup_type': {'type': 'string', 'enum': ['Automatic', 'Manual', 'Disabled', 'Other', 'Unknown']},
+                 'queue_query_status': {'type': 'string', 'enum': ['complete', 'failed']},
+                 'queue_count': {'type': ['integer', 'null'], 'minimum': 0, 'maximum': 10000}},
+                 ('collection_status', 'service_query_status', 'spooler_state', 'startup_query_status',
+                  'startup_type', 'queue_query_status', 'queue_count')),
+        'printer_spooler_v2.ps1', timeout_seconds=60, max_output_bytes=4096),
+    ScriptVersion('storage_diagnostic', 2, '222a0e78f0c3a914b412d6dffd881d520140f52bc33e8f099f07650e8355bf91',
+        'Armazenamento', 'Consulta de volumes com distinção entre lista vazia confirmada e falha.', 'storage', _object({}),
+        _object({'query_status': {'type': 'string', 'enum': ['complete', 'failed']},
+                 'volumes': {'type': ['array', 'null'], 'maxItems': 32, 'items': _object({
+                     'drive': _string('Unidade', minLength=2, maxLength=2, pattern=r'^[A-Z]:$'),
+                     'filesystem': _string('Sistema de arquivos', maxLength=32),
+                     'free_bytes': {'type': 'integer', 'minimum': 0},
+                     'total_bytes': {'type': 'integer', 'minimum': 0}},
+                     ('drive', 'filesystem', 'free_bytes', 'total_bytes'))}}, ('query_status', 'volumes')),
+        'storage_diagnostic_v2.ps1', timeout_seconds=60, max_output_bytes=16384),
 )
 
 CATALOG = MappingProxyType({(item.script_id, item.version): item for item in _DEFINITIONS})
@@ -116,9 +159,12 @@ SCRIPT_ROOT = Path(__file__).parent / 'approved_scripts'
 
 def _status(script):
     try:
-        return ApprovedScriptVersion.objects.get(script_id=script.script_id, version=script.version).status
+        status = ApprovedScriptVersion.objects.get(script_id=script.script_id, version=script.version).status
     except ApprovedScriptVersion.DoesNotExist:
-        return ApprovedScriptVersion.STATUS_PENDING
+        status = ApprovedScriptVersion.STATUS_PENDING
+    if f'{script.script_id}:{script.version}' in getattr(settings, 'NIGHTOWL_REVOKED_SCRIPT_VERSIONS', ()):
+        return ApprovedScriptVersion.STATUS_REVOKED
+    return status
 
 
 def _record(script):
@@ -132,11 +178,9 @@ def resolve(script_id, version, *, require_approved=True):
     if script is None:
         raise ValueError('unknown_script_version')
     record = _record(script)
-    status = record.status if record else ApprovedScriptVersion.STATUS_PENDING
+    status = _status(script)
     if require_approved and status != ApprovedScriptVersion.STATUS_APPROVED:
         raise ValueError('script_revoked' if status == ApprovedScriptVersion.STATUS_REVOKED else 'script_not_approved')
-    if require_approved and f'{script_id}:{version}' in getattr(settings, 'NIGHTOWL_REVOKED_SCRIPT_VERSIONS', ()):
-        raise ValueError('script_revoked')
     try:
         digest = hashlib.sha256((SCRIPT_ROOT / script.content_file).read_bytes()).hexdigest()
     except OSError:
@@ -221,6 +265,12 @@ def capability(script):
 def _validate_result(script, diagnostic):
     def valid(field, value):
         kind = field.get('type')
+        if isinstance(kind, list):
+            if value is None:
+                return 'null' in kind
+            return any(valid({**field, 'type': option}, value) for option in kind if option != 'null')
+        if kind == 'null':
+            return value is None
         if kind == 'object':
             props = field.get('properties', {})
             return (isinstance(value, dict) and set(value) == set(props) and
@@ -243,8 +293,38 @@ def _validate_result(script, diagnostic):
             or not re.fullmatch(r'5\.1(?:\.\d{1,10}){0,2}', diagnostic['powershell_version'])):
         raise ValueError('invalid_script_result')
     if script.script_id == 'storage_diagnostic' and any(
-            volume['free_bytes'] > volume['total_bytes'] for volume in diagnostic['volumes']):
+            volume['free_bytes'] > volume['total_bytes'] for volume in (diagnostic['volumes'] or [])):
         raise ValueError('invalid_script_result')
+    if script.version == 2 and script.script_id == 'connectivity_dns':
+        complete = diagnostic['query_status'] == 'complete'
+        resolution = diagnostic['resolution']
+        addresses = diagnostic['addresses']
+        if (complete and resolution == 'indeterminate'
+                or not complete and (resolution != 'indeterminate' or addresses)
+                or resolution == 'resolved' and not addresses
+                or resolution == 'no_ip_records' and addresses):
+            raise ValueError('invalid_script_result')
+    if script.version == 2 and script.script_id == 'domain_secure_channel':
+        membership = diagnostic['domain_membership']
+        if (diagnostic['query_status'] == 'failed' and (membership != 'indeterminate'
+                or diagnostic['domain'] is not None or diagnostic['secure_channel'] != 'indeterminate')
+                or membership == 'not_joined' and (diagnostic['domain'] is not None
+                or diagnostic['secure_channel'] != 'not_applicable')
+                or membership == 'joined' and (not diagnostic['domain']
+                or diagnostic['secure_channel'] == 'not_applicable')
+                or diagnostic['query_status'] == 'complete' and diagnostic['secure_channel'] == 'indeterminate'):
+            raise ValueError('invalid_script_result')
+    if script.version == 2 and script.script_id == 'printer_spooler':
+        statuses = (diagnostic['service_query_status'], diagnostic['startup_query_status'], diagnostic['queue_query_status'])
+        expected = 'failed' if all(item == 'failed' for item in statuses) else ('partial' if 'failed' in statuses else 'complete')
+        if (diagnostic['collection_status'] != expected
+                or (diagnostic['service_query_status'] == 'failed') != (diagnostic['spooler_state'] == 'Unknown')
+                or (diagnostic['startup_query_status'] == 'failed') != (diagnostic['startup_type'] == 'Unknown')
+                or (diagnostic['queue_query_status'] == 'failed') != (diagnostic['queue_count'] is None)):
+            raise ValueError('invalid_script_result')
+    if script.version == 2 and script.script_id == 'storage_diagnostic':
+        if (diagnostic['query_status'] == 'failed') != (diagnostic['volumes'] is None):
+            raise ValueError('invalid_script_result')
     return diagnostic
 
 
@@ -276,7 +356,9 @@ def _serialize(script, record):
     data.pop('content_file')
     data['provenance'] = script.provenance
     data['trust_binding'] = script.trust_binding
-    data['status'] = record.status if record else ApprovedScriptVersion.STATUS_PENDING
+    data['status'] = (ApprovedScriptVersion.STATUS_REVOKED
+                      if f'{script.script_id}:{script.version}' in getattr(settings, 'NIGHTOWL_REVOKED_SCRIPT_VERSIONS', ())
+                      else record.status if record else ApprovedScriptVersion.STATUS_PENDING)
     data['approved'] = data['status'] == ApprovedScriptVersion.STATUS_APPROVED
     data['revoked'] = data['status'] == ApprovedScriptVersion.STATUS_REVOKED
     return data

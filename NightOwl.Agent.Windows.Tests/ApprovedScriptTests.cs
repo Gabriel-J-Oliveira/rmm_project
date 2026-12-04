@@ -65,26 +65,34 @@ internal static class ApprovedScriptTests
                 "Execution provenance lost");
             Check(result.DurationSeconds >= 0 && policy.Store.Load(job.Id)!.Status == "completed", "Result not persisted");
             Check((await executor.ExecuteAsync(config, job, CancellationToken.None)).Status == "duplicate", "Duplicate script executed");
-            var diagnostics = new (string Id, string Hash, object Parameters, string ExpectedField)[]
+            var diagnostics = new (string Id, int Version, string Hash, object Parameters, string ExpectedField)[]
             {
-                ("connectivity_dns", "1b7a6d2653d88ea2df2d76c0e1f4e87bd0e5c30c7ed48d84570a8bfe2b10d757",
+                ("connectivity_dns", 1, "1b7a6d2653d88ea2df2d76c0e1f4e87bd0e5c30c7ed48d84570a8bfe2b10d757",
                     new { hostname = "localhost" }, "resolution"),
-                ("domain_secure_channel", "d2e5b9e96e15a17a5046694afe5381ac0b60da7b61df32549ebc33b36024d75f",
+                ("domain_secure_channel", 1, "d2e5b9e96e15a17a5046694afe5381ac0b60da7b61df32549ebc33b36024d75f",
                     new { }, "secure_channel"),
-                ("printer_spooler", "15a7f939bbe761ce21108cb986966767c67c4080fa6460657f30580b15dd270d",
+                ("printer_spooler", 1, "15a7f939bbe761ce21108cb986966767c67c4080fa6460657f30580b15dd270d",
                     new { }, "spooler_state"),
-                ("storage_diagnostic", "b10f0a5569e88e91b9f19c74ff8c7196443d529678f0043c0c73ca48c09a2e6c",
-                    new { }, "volumes")
+                ("storage_diagnostic", 1, "b10f0a5569e88e91b9f19c74ff8c7196443d529678f0043c0c73ca48c09a2e6c",
+                    new { }, "volumes"),
+                ("connectivity_dns", 2, "857cb587cd3ac5d5c01554e7e6ce82ed18dc8873cc3d9bcb00159354e8608031",
+                    new { hostname = "localhost" }, "query_status"),
+                ("domain_secure_channel", 2, "d79eacedbedbb56e77392c2bb30fdef0de69d1290be383d6bf7cb13c497957bf",
+                    new { }, "domain_membership"),
+                ("printer_spooler", 2, "5496f39c28d75f37e5d61cac00546d3379846f6c199c0387e82e63ed88de4398",
+                    new { }, "collection_status"),
+                ("storage_diagnostic", 2, "222a0e78f0c3a914b412d6dffd881d520140f52bc33e8f099f07650e8355bf91",
+                    new { }, "query_status")
             };
             foreach (var diagnostic in diagnostics)
             {
-                config.AllowedScriptVersions.Add(diagnostic.Id + ":1");
+                config.AllowedScriptVersions.Add(diagnostic.Id + ":" + diagnostic.Version);
                 var parameters = JsonSerializer.SerializeToElement(diagnostic.Parameters);
-                var reference = JsonSerializer.SerializeToElement(new { script_id = diagnostic.Id, script_version = 1,
+                var reference = JsonSerializer.SerializeToElement(new { script_id = diagnostic.Id, script_version = diagnostic.Version,
                     sha256 = diagnostic.Hash, parameters });
                 var request = new AgentJobRequest { Id = Guid.NewGuid().ToString(), Type = "operational_action",
                     TimeoutSeconds = ApprovedScripts.TimeoutSeconds(new AgentJobRequest { Payload = new()
-                        { ["parameters"] = new Dictionary<string, object?> { ["script_id"] = diagnostic.Id, ["script_version"] = 1 } } }),
+                        { ["parameters"] = new Dictionary<string, object?> { ["script_id"] = diagnostic.Id, ["script_version"] = diagnostic.Version } } }),
                     Payload = new() { ["action_id"] = "run_approved_script", ["action_version"] = 1,
                         ["parameters"] = reference } };
                 var execution = await ApprovedScripts.ExecuteAsync(config, request, CancellationToken.None);
@@ -93,11 +101,36 @@ internal static class ApprovedScriptTests
                     diagnosticOutput.RootElement.GetProperty("diagnostic").TryGetProperty(diagnostic.ExpectedField, out _),
                     "Approved diagnostic did not return its typed result: " + diagnostic.Id);
             }
+            ValidateDiagnosticContracts();
             config.AllowedScriptVersions.Clear();
             Check(!policy.Prepare(config, Job()).ShouldExecute && !OperationalActions.Capabilities(config).Any(), "Local revocation ignored");
-            Console.WriteLine("PASS approved scripts: all five embedded diagnostics executed in Windows PowerShell 5.1; pinned bytes, gates/schema, persistence/duplicate, revocation, cancellation/timeout, bounded output and child denial.");
+            Console.WriteLine("PASS approved scripts: embedded v1/v2 diagnostics executed in Windows PowerShell 5.1; pinned bytes, result certainty, gates/schema, persistence/duplicate, revocation, cancellation/timeout, bounded output and child denial.");
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    private static void ValidateDiagnosticContracts()
+    {
+        static void Accept(string id, string json)
+        {
+            using JsonDocument document = JsonDocument.Parse(json);
+            ApprovedScripts.ValidateDiagnostic(id, 2, document.RootElement);
+        }
+        static void Reject(string id, string json)
+        {
+            try { Accept(id, json); throw new Exception("Inconsistent diagnostic result accepted: " + id); }
+            catch (ScriptExecutionFailure) { }
+        }
+        Accept("connectivity_dns", """{"hostname":"absent.example","query_status":"complete","resolution":"no_ip_records","addresses":[]}""");
+        Accept("connectivity_dns", """{"hostname":"absent.example","query_status":"failed","resolution":"indeterminate","addresses":[]}""");
+        Reject("connectivity_dns", """{"hostname":"absent.example","query_status":"failed","resolution":"no_ip_records","addresses":[]}""");
+        Accept("domain_secure_channel", """{"computer_name":"TEST","query_status":"failed","domain_membership":"indeterminate","domain":null,"secure_channel":"indeterminate"}""");
+        Reject("domain_secure_channel", """{"computer_name":"TEST","query_status":"failed","domain_membership":"not_joined","domain":null,"secure_channel":"not_applicable"}""");
+        Accept("printer_spooler", """{"collection_status":"partial","service_query_status":"complete","spooler_state":"Running","startup_query_status":"complete","startup_type":"Automatic","queue_query_status":"failed","queue_count":null}""");
+        Reject("printer_spooler", """{"collection_status":"partial","service_query_status":"complete","spooler_state":"Running","startup_query_status":"complete","startup_type":"Automatic","queue_query_status":"failed","queue_count":0}""");
+        Accept("storage_diagnostic", """{"query_status":"complete","volumes":[]}""");
+        Accept("storage_diagnostic", """{"query_status":"failed","volumes":null}""");
+        Reject("storage_diagnostic", """{"query_status":"failed","volumes":[]}""");
     }
 
     private static async Task ProcessLimits()

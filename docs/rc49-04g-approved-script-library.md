@@ -8,13 +8,19 @@ O gate `NIGHTOWL_APPROVED_SCRIPTS_ENABLED` permanece falso por padrão. O agente
 
 ## Catálogo inicial
 
-| ID v1 | Conteúdo | Parâmetros | Efeito |
+| ID / versão | Conteúdo | Parâmetros | Efeito |
 | --- | --- | --- | --- |
 | `environment_diagnostic` | Versão do PowerShell e horário UTC | Nenhum | Somente leitura |
-| `connectivity_dns` | Resolução DNS consultiva | Hostname validado | Somente leitura |
-| `domain_secure_channel` | Domínio e canal seguro observado | Nenhum | Somente leitura |
-| `printer_spooler` | Estado do Spooler, inicialização e contagem de filas | Nenhum | Somente leitura |
-| `storage_diagnostic` | Volumes fixos e espaço livre | Nenhum | Somente leitura |
+| `connectivity_dns` v2 | Resolução DNS consultiva, com falha/indeterminação separadas de ausência confirmada | Hostname validado | Somente leitura |
+| `domain_secure_channel` v2 | Associação ao domínio e canal seguro com status de coleta | Nenhum | Somente leitura |
+| `printer_spooler` v2 | Estado do Spooler, inicialização e filas com status por consulta | Nenhum | Somente leitura |
+| `storage_diagnostic` v2 | Volumes fixos com falha distinta de resultado vazio confirmado | Nenhum | Somente leitura |
+
+As versões v1 desses quatro diagnósticos permanecem no catálogo histórico com seus bytes e hashes originais, mas são semeadas como revogadas: elas não distinguiam de forma confiável uma coleta malsucedida de ausência/zero. `environment_diagnostic` continua em v1. As versões v2 são recursos novos, imutáveis e embarcados; a aprovação de catálogo não habilita por si só a execução no agente.
+
+Em todas as versões v2, o resultado inclui estado explícito de consulta. O backend e o agente validam a coerência entre esse estado e os valores: por exemplo, uma falha na contagem de filas retorna `queue_count: null`, enquanto `queue_count: 0` só é válido quando a consulta de filas concluiu. Falhas não são convertidas em resultados negativos conclusivos.
+
+`NIGHTOWL_REVOKED_SCRIPT_VERSIONS` também é refletida no catálogo efetivo como `status=revoked`, `revoked=true` e `approved=false`, além de bloquear novas resoluções e execuções. Recibos históricos continuam usando a validação da versão congelada para não descartar resultados legítimos após a revogação.
 
 As quatro definições adicionais são diagnósticos que não substituem as ações nativas já existentes. O DNS não recebe comandos, servidores remotos ou opções arbitrárias. Scripts posteriores exigem nova versão imutável e revisão explícita. Uma alteração de bytes muda o SHA-256 e invalida a referência anterior.
 
