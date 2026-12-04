@@ -200,6 +200,47 @@ class PrinterCampaignServiceTests(TestCase):
         self.assertEqual(target.dispatched_count, 0)
         self.assertTrue(printer_campaign_retry_dispatch_authorized(attempts[1]))
 
+    def test_transient_policy_condition_cancel_rematerializes_without_execution_retry(self):
+        from agents.printer_campaigns import _pre_dispatch_cancellation_is_transient
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
+            campaign, _ = self.create_campaign()
+            process_printer_campaigns(dry_run=False)
+            target = campaign.targets.get()
+            first_attempt = target.attempts.get()
+            first_job = target.current_job
+            first_job.status = AgentJob.STATUS_CANCELLED
+            first_job.error_code = 'PRINTER_POLICY_CONDITION_NOT_MET'
+            first_job.finished_at = timezone.now()
+            first_job.save(update_fields=['status', 'error_code', 'finished_at'])
+            first_attempt.outcome = 'cancelled'
+            first_attempt.reason_code = 'condition_not_met'
+            first_attempt.reconciled_at = first_job.finished_at
+            first_attempt.save(update_fields=['outcome', 'reason_code', 'reconciled_at'])
+            target.current_job = None
+            target.state = PrinterOperationCampaignTarget.STATE_WAITING_CONDITION
+            target.reason_code = 'condition_not_met'
+            target.save(update_fields=['current_job', 'state', 'reason_code', 'updated_at'])
+            self.assertTrue(_pre_dispatch_cancellation_is_transient(first_attempt))
+            result = process_printer_campaigns(dry_run=False)
+            target.refresh_from_db()
+            attempt = target.attempts.order_by('-ordinal').first()
+            self.assertTrue(attempt.result_snapshot['rematerialization'])
+            self.assertEqual(attempt.result_snapshot['previous_job_id'], str(first_job.pk))
+            self.assertEqual(target.retry_count, 0)
+            self.assertEqual(target.materialized_count, 2)
+            self.assertEqual(result['admitted'], 1)
+
+    def test_operator_cancellation_is_not_eligible_for_pre_dispatch_rematerialization(self):
+        from agents.printer_campaigns import _pre_dispatch_cancellation_is_transient
+        with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
+            campaign, _ = self.create_campaign()
+            process_printer_campaigns(dry_run=False)
+            attempt = campaign.targets.get().attempts.get()
+            attempt.outcome = 'cancelled'
+            attempt.reason_code = 'campaign_cancelled_before_dispatch'
+            attempt.save(update_fields=['outcome', 'reason_code'])
+        self.assertFalse(_pre_dispatch_cancellation_is_transient(attempt))
+
     def test_cancel_keeps_sent_job_under_observation(self):
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
             campaign, _ = self.create_campaign()

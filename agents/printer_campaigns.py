@@ -23,6 +23,10 @@ from .printer_operations import (_authorized_operator, _endpoint_allowed, _snaps
 MAX_TARGETS = 1000
 ACTIVE_JOB_STATES = (AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING)
 MUTATING_OPERATIONS = {'install', 'update', 'repair', 'remove'}
+PRE_DISPATCH_REMATERIALIZATION_REASONS = {
+    'campaign_paused_before_dispatch', 'execution_policy_paused',
+    'condition_not_met', 'condition_indeterminate',
+}
 RETRY_BACKOFF = (900, 3600, 14400)
 PREFLIGHTABLE_STATES = {PrinterOperationCampaignTarget.STATE_READY,
     PrinterOperationCampaignTarget.STATE_WAITING_ONLINE,
@@ -102,26 +106,33 @@ def sync_policy_printer_campaign(occurrence, revision, actor, *, target_state, r
     if operation not in MUTATING_OPERATIONS:
         raise PrinterCampaignError('printer_policy_operation_invalid')
     profile_snapshot = _profile_snapshot(profile_id, profile_revision)
-    try:
-        from .execution_policies import resolve_policy_target_scope
-        resolved_scope = resolve_policy_target_scope(revision)
-    except ValueError:
-        raise PrinterCampaignError('printer_policy_scope_invalid') from None
-    endpoint_ids = [item['id'] for item in resolved_scope['targets']]
     limits = printer_campaign_limits()
     window_start = occurrence.scheduled_for
     deterministic_request = uuid.uuid5(revision.pk, 'printer-policy-window:' + window_start.isoformat())
-    source_snapshot = {'policy_id': str(revision.policy_id), 'policy_revision_id': str(revision.pk),
-        'revision': revision.revision, 'snapshot_sha256': revision.snapshot_sha256,
-        'window_start': window_start.isoformat(), 'occurrence_expires_at': occurrence.expires_at.isoformat(),
-        'conditions': revision.conditions, 'scope_sha256': hashlib.sha256(json.dumps(
-            revision.scope_snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
-    request_hash = hashlib.sha256(json.dumps({'request_id': str(deterministic_request),
-        'source': source_snapshot, 'profile': profile_snapshot, 'operation': operation},
-        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     campaign = PrinterOperationCampaign.objects.select_for_update().filter(
         source_policy_revision=revision, source_window_start=window_start).first()
     if campaign is None:
+        # All occurrences for a scheduled window are materialized atomically.
+        # Resolve the cohort once and freeze both its endpoint and optional AD
+        # identity proofs into the campaign; later occurrences can only bind to
+        # an existing target and can never expand this selection.
+        window_occurrences = AutomationOccurrence.objects.filter(definition_id=revision.policy.automation_definition_id,
+            revision=revision.revision, scheduled_for=window_start).only('endpoint_id', 'snapshot')
+        try:
+            from .execution_policies import resolve_policy_target_scope
+            resolved_scope = resolve_policy_target_scope(revision, occurrences=window_occurrences)
+        except ValueError:
+            raise PrinterCampaignError('printer_policy_scope_invalid') from None
+        endpoint_ids = [item['id'] for item in resolved_scope['targets']]
+        source_snapshot = {'policy_id': str(revision.policy_id), 'policy_revision_id': str(revision.pk),
+            'revision': revision.revision, 'snapshot_sha256': revision.snapshot_sha256,
+            'window_start': window_start.isoformat(), 'occurrence_expires_at': occurrence.expires_at.isoformat(),
+            'conditions': revision.conditions, 'scope_sha256': resolved_scope['cohort_sha256'],
+            'resolved_scope_source': resolved_scope['source'],
+            'resolved_scope_snapshot_id': resolved_scope.get('snapshot_id')}
+        request_hash = hashlib.sha256(json.dumps({'request_id': str(deterministic_request),
+            'source': source_snapshot, 'profile': profile_snapshot, 'operation': operation},
+            sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         preview = preview_printer_campaign(actor, profile_id=profile_id, revision=profile_revision,
             operation=operation, endpoint_ids=endpoint_ids, scheduled_at='immediate',
             timezone_name=revision.timezone_name,
@@ -150,6 +161,7 @@ def sync_policy_printer_campaign(occurrence, revision, actor, *, target_state, r
             admission_limit=limits['admission_per_round'], max_additional_retries=limits['max_retries'],
             retry_delays_seconds=limits['retry_delays_seconds'], source_policy_revision=revision,
             source_window_start=window_start, source_policy_snapshot=source_snapshot)
+        resolved_by_id = {item['id']: item for item in resolved_scope['targets']}
         endpoint_map = {str(row.pk): row for row in AgentMachine.objects.filter(
             pk__in=[item['endpoint_uuid'] for item in preview['targets']])}
         target_rows = []
@@ -158,11 +170,16 @@ def sync_policy_printer_campaign(occurrence, revision, actor, *, target_state, r
             initial = item['state']
             if initial == PrinterOperationCampaignTarget.STATE_READY:
                 initial = PrinterOperationCampaignTarget.STATE_WAITING_CONDITION
+            frozen_scope_identity = resolved_by_id.get(item['endpoint_uuid'], {})
+            identity_snapshot = {'endpoint_uuid': item['endpoint_uuid'],
+                'machine_id': item['machine_id'], 'hostname': item['hostname'],
+                'domain': frozen_scope_identity.get('domain', ''),
+                'agent_version': item['agent_version']}
+            if frozen_scope_identity.get('ad_identity') is not None:
+                identity_snapshot['ad_identity'] = frozen_scope_identity['ad_identity']
             target_rows.append(PrinterOperationCampaignTarget(campaign=campaign, endpoint=endpoint,
                 endpoint_uuid_snapshot=item['endpoint_uuid'], machine_id_snapshot=item['machine_id'],
-                hostname_snapshot=item['hostname'], identity_snapshot={'endpoint_uuid': item['endpoint_uuid'],
-                    'machine_id': item['machine_id'], 'hostname': item['hostname'],
-                    'agent_version': item['agent_version']},
+                hostname_snapshot=item['hostname'], identity_snapshot=identity_snapshot,
                 eligibility_snapshot={'policy_revision': revision.revision,
                     'policy_snapshot_sha256': revision.snapshot_sha256,
                     'state_at_campaign_creation': item['state'], 'reason_code': item['reason_code'],
@@ -591,6 +608,22 @@ def _campaign_authorized(campaign, target, endpoint):
     return True
 
 
+def _campaign_verification_authorized(campaign, target, endpoint):
+    """Authorize a read-only historical verification without mutation grants."""
+    if not _target_identity_current(target, endpoint) or not _profile_is_current(campaign):
+        return False
+    allowed, _reason = _static_endpoint_gate(endpoint)
+    if not allowed or endpoint.status != AgentMachine.STATUS_ONLINE:
+        return False
+    if not endpoint.last_seen_at or endpoint.last_seen_at < timezone.now() - timedelta(minutes=15):
+        return False
+    from .internal_jobs import internal_capability
+    from .printer_operations import ACTION_ID, ACTION_VERSION
+    return bool(internal_capability(endpoint, f'operational_action:{ACTION_ID}:{ACTION_VERSION}')
+        and (internal_capability(endpoint, 'jobs_protocol_v2')
+            or internal_capability(endpoint, 'job_protocol_v2')))
+
+
 def _policy_campaign_gate(campaign, target, endpoint, now=None):
     """Revalidate a policy occurrence without trusting its prior eligibility."""
     revision = campaign.source_policy_revision
@@ -626,16 +659,24 @@ def _policy_campaign_gate(campaign, target, endpoint, now=None):
     if (occurrence.scheduled_for != campaign.source_window_start
             or not expected_window or occurrence.scheduled_for.isoformat() != expected_window):
         return 'blocked', 'execution_policy_occurrence_window_changed'
-    from .execution_policies import resolve_policy_target_scope
     try:
-        resolved_scope = resolve_policy_target_scope(revision)
-    except ValueError:
-        return 'blocked', 'execution_policy_scope_invalid'
-    scope = next((row for row in resolved_scope['targets'] if row['id'] == str(endpoint.pk)), None)
-    try:
-        if scope is None:
+        frozen_identity = target.identity_snapshot if isinstance(target.identity_snapshot, dict) else {}
+        if frozen_identity.get('endpoint_uuid') != str(endpoint.pk):
             return 'blocked', 'execution_policy_scope_changed'
-        endpoint_identity(endpoint, scope)
+        expected_identity = {'id': frozen_identity.get('endpoint_uuid'),
+            'machine_id': frozen_identity.get('machine_id'),
+            'hostname': frozen_identity.get('hostname'),
+            'domain': frozen_identity.get('domain', '')}
+        endpoint_identity(endpoint, expected_identity)
+        occurrence_snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
+        occurrence_ad = occurrence_snapshot.get('ad_scope_identity')
+        frozen_ad = frozen_identity.get('ad_identity')
+        if occurrence_ad != frozen_ad:
+            return 'blocked', 'execution_policy_ad_identity_changed'
+        frozen_scope_snapshot_id = source.get('resolved_scope_snapshot_id')
+        if (frozen_scope_snapshot_id is not None
+                and occurrence_snapshot.get('ad_scope_snapshot_id') != frozen_scope_snapshot_id):
+            return 'blocked', 'execution_policy_ad_scope_snapshot_changed'
     except ValueError:
         return 'blocked', 'endpoint_identity_changed'
     from .restart_management import has_active_restart
@@ -798,8 +839,7 @@ def printer_campaign_retry_dispatch_authorized(attempt, now=None):
     previous = target.attempts.filter(ordinal=attempt.ordinal - 1).first()
     if previous and previous.outcome == 'retry_scheduled' and previous.retry_after:
         return previous.retry_after <= now and _retry_proof_valid(attempt)
-    if (previous and previous.outcome == 'cancelled'
-            and previous.reason_code == 'campaign_paused_before_dispatch'
+    if (previous and _pre_dispatch_cancellation_is_transient(previous)
             and (attempt.result_snapshot or {}).get('rematerialization') is True):
         job = previous.job
         return bool(job and str(job.pk) == str(previous.job_uuid_snapshot)
@@ -808,6 +848,17 @@ def printer_campaign_retry_dispatch_authorized(attempt, now=None):
             and not AgentJobResultReceipt.objects.filter(job=job).exists()
             and (attempt.result_snapshot or {}).get('previous_job_id') == str(job.pk))
     return False
+
+
+def _pre_dispatch_cancellation_is_transient(attempt):
+    if (not attempt or attempt.outcome != 'cancelled'
+            or attempt.reason_code not in PRE_DISPATCH_REMATERIALIZATION_REASONS):
+        return False
+    job = attempt.job
+    return bool(job and str(job.pk) == str(attempt.job_uuid_snapshot)
+        and job.status == AgentJob.STATUS_CANCELLED and not job.dispatched_at and not job.started_at
+        and not attempt.dispatched_at
+        and not AgentJobResultReceipt.objects.filter(job=job).exists())
 
 
 def validate_printer_campaign_job_for_dispatch(job, now=None):
@@ -820,13 +871,15 @@ def validate_printer_campaign_job_for_dispatch(job, now=None):
     read_only_verify = params.get('operation') == 'verify'
     if (campaign.state != PrinterOperationCampaign.STATE_RUNNING
             and not (read_only_verify and target.state in {PrinterOperationCampaignTarget.STATE_PENDING_INSTALL,
-                PrinterOperationCampaignTarget.STATE_PENDING_REMOVE, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE})):
+                PrinterOperationCampaignTarget.STATE_PENDING_REMOVE, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE,
+                PrinterOperationCampaignTarget.STATE_EXPIRED})):
         raise ValueError('printer_campaign_not_dispatchable')
     if not printer_campaign_dispatch_enabled():
         raise ValueError('printer_campaign_dispatch_disabled')
-    if not _campaign_authorized(campaign, target, job.endpoint):
+    if not (_campaign_verification_authorized(campaign, target, job.endpoint) if read_only_verify
+            else _campaign_authorized(campaign, target, job.endpoint)):
         raise ValueError('printer_campaign_authorization_revoked')
-    if campaign.source_policy_revision_id:
+    if campaign.source_policy_revision_id and not read_only_verify:
         gate, reason = _policy_campaign_gate(campaign, target, job.endpoint, now)
         if gate != 'ready':
             # The scheduler and pull share the same fleet lock. Close an
@@ -1256,11 +1309,7 @@ def process_printer_campaigns(*, limit=None, now=None, dry_run=None):
                 ordinal = (target.attempts.order_by('-ordinal').values_list('ordinal', flat=True).first() or 0) + 1
                 prior = target.attempts.filter(outcome='retry_scheduled').order_by('-ordinal').first() if ordinal > 1 else None
                 previous_attempt = target.attempts.order_by('-ordinal').first() if ordinal > 1 else None
-                rematerializing = bool(previous_attempt and previous_attempt.outcome == 'cancelled'
-                    and previous_attempt.reason_code == 'campaign_paused_before_dispatch'
-                    and previous_attempt.job and previous_attempt.job.status == AgentJob.STATUS_CANCELLED
-                    and not previous_attempt.job.dispatched_at and not previous_attempt.job.started_at
-                    and not AgentJobResultReceipt.objects.filter(job=previous_attempt.job).exists())
+                rematerializing = _pre_dispatch_cancellation_is_transient(previous_attempt)
                 attempt = PrinterOperationCampaignAttempt.objects.create(target=target, ordinal=ordinal,
                     request_id=request_uuid, job=job, job_uuid_snapshot=job.pk, outcome='materialized',
                     retry_proof=(prior.retry_proof if prior else {}),
@@ -1352,8 +1401,8 @@ def control_printer_campaign(actor, campaign_id, action, reason):
 
 @transaction.atomic
 def queue_campaign_verification(actor, campaign_id, target_id, request_id):
-    if not _actor_can_campaign(actor):
-        raise PermissionDenied('agents.execute_printeroperationcampaign')
+    if not _actor_can_campaign(actor, read=True):
+        raise PermissionDenied('agents.view_printerprofile')
     request_uuid = _uuid(request_id, 'printer_campaign_request_id_invalid')
     lock_printer_scheduler_state()
     campaign = PrinterOperationCampaign.objects.select_for_update().filter(pk=campaign_id).first()
@@ -1387,15 +1436,17 @@ def queue_campaign_verification(actor, campaign_id, target_id, request_id):
             raise PrinterCampaignError('printer_campaign_request_id_conflict', 409)
         return existing
     if not target or target.state not in {PrinterOperationCampaignTarget.STATE_PENDING_INSTALL,
-            PrinterOperationCampaignTarget.STATE_PENDING_REMOVE, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE}:
+            PrinterOperationCampaignTarget.STATE_PENDING_REMOVE, PrinterOperationCampaignTarget.STATE_INCONCLUSIVE,
+            PrinterOperationCampaignTarget.STATE_EXPIRED}:
         raise PrinterCampaignError('printer_campaign_verification_not_available', 409)
     endpoint = AgentMachine.objects.select_for_update().filter(pk=target.endpoint_uuid_snapshot).first()
-    if not _campaign_authorized(campaign, target, endpoint):
+    if not _campaign_verification_authorized(campaign, target, endpoint):
         raise PrinterCampaignError('printer_campaign_authorization_revoked', 409)
     if endpoint.jobs.filter(status__in=ACTIVE_JOB_STATES).exists():
         raise PrinterCampaignError('endpoint_job_conflict', 409)
     job = create_printer_operation_job(actor, endpoint.pk, campaign.profile_id,
-        campaign.profile_revision.revision, 'verify', str(request_uuid), str(endpoint.pk))
+        campaign.profile_revision.revision, 'verify', str(request_uuid), str(endpoint.pk),
+        read_only_campaign_verification=True)
     ordinal = (target.attempts.order_by('-ordinal').values_list('ordinal', flat=True).first() or 0) + 1
     attempt = PrinterOperationCampaignAttempt.objects.create(target=target, ordinal=ordinal,
         request_id=request_uuid, job=job, job_uuid_snapshot=job.pk, outcome='materialized',

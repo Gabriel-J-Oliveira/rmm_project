@@ -620,7 +620,7 @@ def policy_revision_for_definition(definition):
     return IntelligentExecutionPolicyRevision.objects.filter(policy=policy, revision=definition.revision).first()
 
 
-def resolve_policy_target_scope(revision):
+def resolve_policy_target_scope(revision, *, occurrences=None):
     """Resolve the revision's frozen endpoint cohort through a stable contract.
 
     RC49-04F can replace this source with its typed dynamic-scope resolver while
@@ -628,29 +628,89 @@ def resolve_policy_target_scope(revision):
     intentionally performs no hostname or AD lookup.
     """
     from .printer_campaigns import MAX_TARGETS
-    rows = revision.scope_snapshot
-    if (revision.action_id != 'printer_operation_campaign' or not isinstance(rows, list)
-            or not rows or len(rows) > MAX_TARGETS):
+    if revision.action_id != 'printer_operation_campaign':
+        raise ValueError('execution_policy_scope_invalid')
+    occurrence_rows = list(occurrences or ())
+    scope_spec = getattr(revision, 'scope_spec', None)
+    dynamic_scope = isinstance(scope_spec, dict) and bool(scope_spec)
+    if dynamic_scope:
+        # RC49-04F materializes each window from its resolved AD cohort and
+        # records that window's endpoint and AD proof on each occurrence. Use
+        # those immutable rows as the cohort; the policy's earlier preview-time
+        # target list is not authoritative for this execution window.
+        rows = []
+        for occurrence in occurrence_rows:
+            snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
+            target = snapshot.get('target')
+            if not isinstance(target, dict):
+                raise ValueError('execution_policy_scope_invalid')
+            row = {'target': target}
+            if snapshot.get('ad_scope_identity') is not None:
+                row['ad_identity'] = snapshot['ad_scope_identity']
+            rows.append(row)
+    else:
+        rows = revision.scope_snapshot
+    if not isinstance(rows, list) or not rows or len(rows) > MAX_TARGETS:
+        raise ValueError('execution_policy_scope_invalid')
+    occurrence_ad_identity = {}
+    occurrence_snapshot_ids = set()
+    for occurrence in occurrence_rows:
+        snapshot = occurrence.snapshot if isinstance(occurrence.snapshot, dict) else {}
+        ad_identity = snapshot.get('ad_scope_identity')
+        if ad_identity is not None:
+            occurrence_ad_identity[str(occurrence.endpoint_id)] = ad_identity
+        ad_snapshot_id = snapshot.get('ad_scope_snapshot_id')
+        if ad_snapshot_id:
+            occurrence_snapshot_ids.add(str(ad_snapshot_id))
+    if len(occurrence_snapshot_ids) > 1:
         raise ValueError('execution_policy_scope_invalid')
     resolved, seen = [], set()
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError('execution_policy_scope_invalid')
+        target = row.get('target') if isinstance(row.get('target'), dict) else row
         try:
-            endpoint_id = str(UUID(str(row.get('id'))))
+            endpoint_id = str(UUID(str(target.get('id'))))
         except (ValueError, TypeError, AttributeError):
             raise ValueError('execution_policy_scope_invalid') from None
-        machine_id = row.get('machine_id')
-        hostname = row.get('hostname')
-        domain = row.get('domain')
+        machine_id = target.get('machine_id')
+        hostname = target.get('hostname')
+        domain = target.get('domain')
         if (endpoint_id in seen or not isinstance(machine_id, str) or not machine_id.strip()
                 or not isinstance(hostname, str) or not hostname.strip()
                 or not isinstance(domain, str)):
             raise ValueError('execution_policy_scope_invalid')
         seen.add(endpoint_id)
-        resolved.append({'id': endpoint_id, 'machine_id': machine_id,
-                         'hostname': hostname, 'domain': domain})
-    return {'source': 'frozen_endpoint_identity', 'targets': resolved}
+        normalized = {'id': endpoint_id, 'machine_id': machine_id,
+                      'hostname': hostname, 'domain': domain}
+        ad_identity = row.get('ad_identity') or occurrence_ad_identity.get(endpoint_id)
+        if ad_identity is not None:
+            # RC49-04F may supply an AD object proof. Preserve the complete
+            # typed identity in the frozen cohort instead of reducing it to a
+            # hostname or re-resolving AD on every occurrence.
+            if (not isinstance(ad_identity, dict)
+                    or set(ad_identity) != {'object_guid', 'object_sid', 'domain_dns', 'snapshot_id'}
+                    or not isinstance(ad_identity.get('object_sid'), str)
+                    or not re.fullmatch(r'S-1-[0-9]+(?:-[0-9]+){1,15}', ad_identity['object_sid'].strip(), re.IGNORECASE)
+                    or not isinstance(ad_identity.get('domain_dns'), str)
+                    or not ad_identity['domain_dns'].strip()):
+                raise ValueError('execution_policy_scope_invalid')
+            try:
+                ad_identity = {**ad_identity,
+                    'object_guid': str(UUID(str(ad_identity['object_guid']))).lower(),
+                    'snapshot_id': str(UUID(str(ad_identity['snapshot_id'])))}
+            except (ValueError, TypeError, AttributeError):
+                raise ValueError('execution_policy_scope_invalid') from None
+            normalized['ad_identity'] = ad_identity
+        resolved.append(normalized)
+    if set(occurrence_ad_identity) - seen:
+        raise ValueError('execution_policy_scope_invalid')
+    snapshot_id = next(iter(occurrence_snapshot_ids), None)
+    source = 'resolved_policy_window' if dynamic_scope else 'frozen_endpoint_identity'
+    cohort_material = {'source': source, 'snapshot_id': snapshot_id,
+                       'targets': resolved}
+    canonical = json.dumps(cohort_material, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+    return {**cohort_material, 'cohort_sha256': hashlib.sha256(canonical.encode()).hexdigest()}
 
 
 def record_occurrence_evaluation(occurrence, revision, evaluation, decision, reason, actor=None):

@@ -221,7 +221,7 @@ def printer_campaign_action_view(request, campaign_id, action):
 @require_POST
 @never_cache
 def printer_campaign_target_verify_view(request, campaign_id, target_id):
-    if not _actor_can_campaign(request.user):
+    if not _actor_can_campaign(request.user, read=True):
         return _denied()
     try:
         data = _body(request)

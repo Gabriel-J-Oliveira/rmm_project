@@ -177,7 +177,7 @@
             }
             var rows = data.items.map(function (target) {
                 var attempts = target.history.map(function (a) { return '<li>' + esc(a.ordinal) + ': ' + esc(statusLabel(a.outcome)) + ' · ' + esc(a.reason_code ? statusLabel(a.reason_code) : 'sem motivo') + ' · ' + esc(a.created_at) + (a.result ? '<pre>' + esc(JSON.stringify(a.result, null, 2)) + '</pre>' : '') + '</li>'; }).join('');
-                var verify = page.dataset.canRunPrinterCampaigns === 'true' && ['pending_install', 'pending_remove', 'inconclusive'].indexOf(target.state) >= 0
+                var verify = page.dataset.canVerifyPrinterCampaigns === 'true' && ['pending_install', 'pending_remove', 'inconclusive', 'expired'].indexOf(target.state) >= 0
                     ? '<button class="refresh-button" data-campaign-verify="' + esc(target.id) + '" data-campaign-id="' + esc(c.id) + '">Verificar (somente leitura)</button>' : '';
                 return '<tr><td data-label="Endpoint">' + esc(target.hostname) + '<small>' + esc(target.machine_id) + '</small></td><td data-label="Estado e motivo">' + esc(statusLabel(target.state)) + '<small>' + esc(statusLabel(target.reason_code)) + '</small></td><td data-label="Execução">' + esc(target.materialized_count || target.attempts) + ' jobs · ' + esc(target.dispatched_attempts) + ' despachados · ' + esc(target.retry_count) + ' novas tentativas</td><td data-label="Histórico"><details><summary>Tentativas</summary><ol>' + (attempts || '<li>Sem tentativas.</li>') + '</ol>' + verify + '</details></td></tr>';
             }).join('');

@@ -55,6 +55,7 @@
       data-printer-campaign-action-base="{% url 'printer-campaign-action' campaign_id='00000000-0000-0000-0000-000000000000' action='pause' %}"
       data-printer-campaign-verify-base="{% url 'printer-campaign-target-verify' campaign_id='00000000-0000-0000-0000-000000000000' target_id='11111111-1111-1111-1111-111111111111' %}"
       data-can-run-printer-campaigns="{{ can_run_printer_campaigns|yesno:'true,false' }}"
+      data-can-verify-printer-campaigns="{{ can_verify_printer_campaigns|yesno:'true,false' }}"
       data-printer-campaigns-enabled="{{ printer_campaigns_enabled|yesno:'true,false' }}"
       data-printer-campaign-dispatch-enabled="{{ printer_campaign_dispatch_enabled|yesno:'true,false' }}"
       data-printer-campaign-dry-run="{{ printer_campaign_dry_run|yesno:'true,false' }}"
