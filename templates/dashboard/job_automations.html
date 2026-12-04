@@ -36,6 +36,8 @@
         data-signals-url="{% url 'job-intelligent-policy-signals' %}"
         data-preview-url="{% url 'job-intelligent-policy-preview' %}"
         data-targets-url="{% url 'job-automation-targets' %}"
+        data-printer-profiles-url="{% url 'printer-profiles' %}"
+        data-printer-campaign-url="/software/?tab=printer-profiles"
         data-catalog-url="{% url 'native-action-catalog' %}?mode=automation">
         <header class="section-heading execution-policy-heading">
             <div><h2>Políticas inteligentes</h2><p>Condições atuais e verificáveis são reavaliadas antes da autorização do job.</p></div>
@@ -65,7 +67,7 @@
                 <label>Endpoint offline<select name="offline_policy"><option value="wait">Aguardar dentro da janela</option><option value="skip">Ignorar ocorrência</option><option value="expire">Expirar</option></select></label>
                 <label>Condição não atendida/indeterminada<select name="condition_handling"><option value="wait">Aguardar nova avaliação</option><option value="ignore">Ignorar esta ocorrência</option></select></label>
                 <label class="policy-wide">Buscar endpoint<input type="search" data-policy-search></label>
-                <label class="policy-wide">Escopo <span data-policy-selected>0 / 50</span><select name="endpoint_ids" data-policy-targets multiple size="7" required></select></label>
+                <label class="policy-wide">Escopo <span data-policy-selected>0 / 50</span><select name="endpoint_ids" data-policy-targets multiple size="7" required></select><small>Políticas comuns: até 50 endpoints. Políticas de impressão: até 1.000 alvos congelados.</small></label>
             </div></fieldset>
             <fieldset class="policy-conditions"><legend>Condições confiáveis</legend>
                 <div class="policy-condition-toolbar"><label>Combinar<select name="condition_operator"><option value="all">Todas (E)</option><option value="any">Qualquer (OU)</option></select></label><button type="button" class="secondary-button" data-policy-add-condition><i data-lucide="plus"></i>Adicionar condição</button></div>

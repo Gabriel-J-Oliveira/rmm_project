@@ -158,11 +158,14 @@ def validate_printer_dispatch(job, *, creating=False):
     if params.get('endpoint_machine_id') != endpoint.machine_id:
         raise ValueError('printer_identity_changed')
     operator = get_user_model().objects.filter(username=job.created_by).first()
-    if (not _authorized_operator(operator)
+    read_only_verify = params.get('operation') == 'verify'
+    if (not _authorized_operator(operator, read=read_only_verify)
             or params.get('operator_snapshot') != job.created_by):
         raise ValueError('printer_operator_authorization_revoked')
     if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
         raise ValueError('operational_actions_disabled')
+    # Scoped-only deployments still bind read-only verification to the same
+    # endpoint/operator/action tuple; the operation value remains `verify`.
     from .operational_actions import authorize_scope
     authorize_scope(operator, endpoint, ACTION_ID, params)
     allowed, reason = _endpoint_allowed(endpoint)
@@ -179,8 +182,10 @@ def validate_printer_dispatch(job, *, creating=False):
 
 @transaction.atomic
 def create_printer_operation_job(operator, endpoint_id, profile_id, revision, operation,
-                                 request_id, confirmed_endpoint_id):
-    if not _authorized_operator(operator):
+                                 request_id, confirmed_endpoint_id, *, read_only_campaign_verification=False):
+    read_only_verify = bool(read_only_campaign_verification and operation == 'verify')
+    if (read_only_verify and not _authorized_operator(operator, read=True)) or (
+            not read_only_verify and not _authorized_operator(operator)):
         raise PermissionError('printer_operation_forbidden')
     try:
         request_uuid = uuid.UUID(str(request_id))

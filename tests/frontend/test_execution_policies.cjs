@@ -73,6 +73,18 @@ const {chromium} = require('playwright');
         await page.waitForFunction(() => document.querySelector('[data-policy-list]').textContent.includes('Pausada'));
         await row.getByRole('button', {name: 'Retomar política'}).click();
         await page.waitForFunction(() => !document.querySelector('[data-policy-list]').textContent.includes('Pausada'));
+        const actionSelect = root.locator('[data-policy-action]');
+        await page.waitForFunction(() => document.querySelector('[data-policy-action] option[value="printer_operation_campaign"]'));
+        await actionSelect.selectOption('printer_operation_campaign');
+        await root.locator('[name="printer_profile_id"]').waitFor({state: 'visible'});
+        assert.equal(await root.locator('[name="printer_operation"]').locator('option').count(), 4,
+            'Print policy exposes the four typed operations');
+        assert((await root.locator('[data-policy-selected]').innerText()).includes('/ 1000'),
+            'Print policy uses its bounded 1,000-endpoint cohort limit');
+        assert((await form.innerText()).includes('Não há revisões de perfil aprovadas disponíveis.') ||
+            await root.locator('[name="printer_profile_id"] option').count() > 1,
+            'Only approved printer profile revisions are offered');
+        await actionSelect.selectOption('collect_logs');
         assert.deepEqual(errors, [], 'No uncaught browser errors; failed=' + JSON.stringify(failedRequests) + '; HTTP=' + JSON.stringify(badResponses));
 
         const output = process.env.RUNNER_TEMP || process.env.TEMP || require('node:os').tmpdir();

@@ -53,6 +53,10 @@ def software_center(request):
         'can_approve_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.approve_printerprofile'),
         'can_revoke_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.revoke_printerprofile'),
         'can_run_printer_campaigns': request.user.is_superuser or request.user.has_perm('agents.execute_printeroperationcampaign'),
+        'can_verify_printer_campaigns': (request.user.is_superuser or (
+            request.user.has_perm('agents.view_agentmachine')
+            and request.user.has_perm('agents.view_agentjob')
+            and request.user.has_perm('agents.view_printerprofile'))),
         'printer_campaigns_enabled': bool(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_ENABLED', False)),
         'printer_campaign_dispatch_enabled': bool(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_DISPATCH_ENABLED', False)
             and getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ENABLED', False)

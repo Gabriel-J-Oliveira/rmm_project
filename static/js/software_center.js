@@ -808,5 +808,10 @@
     drawerBackdrop.addEventListener("click", closeDrawer);
     document.addEventListener("keydown", function (event) { if (event.key === "Escape" && !drawer.hidden) closeDrawer(); });
 
+    var requestedTab = new URLSearchParams(window.location.search).get('tab');
+    if (requestedTab) {
+        var requestedButton = root.querySelector('[data-software-tab="' + CSS.escape(requestedTab) + '"]');
+        if (requestedButton) requestedButton.click();
+    }
     loadInventory();
 })();

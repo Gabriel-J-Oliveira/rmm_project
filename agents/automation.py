@@ -125,6 +125,15 @@ def validate_payload(kind, payload, version=None):
         if kind == 'disk_cleanup':
             from .disk_cleanup import validate_policy_parameters
             return validate_policy_parameters(payload)
+        if kind == 'printer_operation_campaign':
+            if not isinstance(payload, dict) or set(payload) != {'profile_id', 'profile_revision', 'operation'}:
+                raise ValueError('invalid_printer_policy_parameters')
+            profile_id = str(uuid.UUID(str(payload['profile_id']))).lower()
+            revision = payload['profile_revision']
+            operation = payload['operation']
+            if type(revision) is not int or revision < 1 or operation not in {'install', 'update', 'repair', 'remove'}:
+                raise ValueError('invalid_printer_policy_parameters')
+            return {'profile_id': profile_id, 'profile_revision': revision, 'operation': operation}
         return validate_schema(action.parameter_schema, payload,
             error_code=('invalid_log_limit' if action.validator == 'log_limit' else
                         'invalid_ping_count' if action.validator == 'ping_count' else 'unexpected_parameters'))
@@ -377,7 +386,9 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
             elif action is None or action.action_id != definition.job_type:
                 raise ValueError('automation_action_version_unavailable')
             payload = validate_payload(action_id, snapshot.get('payload', {}), version=action_version)
-            if not known_v2(endpoint):
+            printer_waiting_offline = (action_id == 'printer_operation_campaign'
+                and not online(endpoint, now))
+            if not known_v2(endpoint) and not printer_waiting_offline:
                 raise ValueError('jobs_v2_capability_unconfirmed')
         except (PermissionError, ValueError) as error:
             occurrence.status, occurrence.reason = 'blocked', str(error)
@@ -394,6 +405,10 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                 if occurrence_policy_revision.offline_policy == 'wait':
                     occurrence.status, occurrence.reason = 'waiting_online', 'endpoint_offline'
                     occurrence.save(update_fields=['status', 'reason'])
+                    if occurrence_policy_revision.action_id == 'printer_operation_campaign':
+                        from .printer_campaigns import sync_policy_printer_campaign
+                        sync_policy_printer_campaign(occurrence, occurrence_policy_revision, actor,
+                            target_state='waiting_online', reason='endpoint_offline', now=now)
                 else:
                     final = 'skipped' if occurrence_policy_revision.offline_policy == 'skip' else 'expired'
                     _finish_waiting_occurrence(occurrence, final, 'endpoint_offline', actor)
@@ -403,6 +418,11 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                 decision = ('waiting_condition' if occurrence_policy_revision.condition_handling == 'wait' else 'skipped')
                 _set_policy_wait_state(occurrence, occurrence_policy_revision, evaluation,
                                        decision, 'condition_' + evaluation['state'], actor)
+                if occurrence_policy_revision.action_id == 'printer_operation_campaign':
+                    from .printer_campaigns import sync_policy_printer_campaign
+                    sync_policy_printer_campaign(occurrence, occurrence_policy_revision, actor,
+                        target_state=('waiting_condition' if decision == 'waiting_condition' else 'excluded'),
+                        reason='condition_' + evaluation['state'], now=now)
                 if decision == 'skipped':
                     _cancel_queued_policy_job(occurrence, 'POLICY_CONDITION_NOT_MET')
                 continue
@@ -411,6 +431,10 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
             if active_policy_jobs >= occurrence_policy_revision.concurrency_limit:
                 _set_policy_wait_state(occurrence, occurrence_policy_revision, evaluation,
                                        'waiting_condition', 'concurrency_limit', actor)
+                if occurrence_policy_revision.action_id == 'printer_operation_campaign':
+                    from .printer_campaigns import sync_policy_printer_campaign
+                    sync_policy_printer_campaign(occurrence, occurrence_policy_revision, actor,
+                        target_state='waiting_condition', reason='concurrency_limit', now=now)
                 continue
             record_occurrence_evaluation(occurrence, occurrence_policy_revision, evaluation, 'eligible', '', actor)
 
@@ -467,6 +491,10 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                     occurrence.status, occurrence.reason = 'blocked', 'policy_pending_job_contract_changed'
                 else:
                     occurrence.status, occurrence.reason = 'enqueued', ''
+            elif policy_revision and action_id == 'printer_operation_campaign':
+                # No AgentJob is created here. The scheduler joins this policy
+                # occurrence to a frozen 08D campaign after policy checks pass.
+                occurrence.status, occurrence.reason = 'enqueued', ''
             else:
                 if action_id == 'windows_restart' and policy_revision:
                     from .restart_management import create_restart_intent
@@ -485,6 +513,19 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                     metadata={'job_id': str(job.pk), 'occurrence_id': str(occurrence.pk),
                         'definition_id': str(definition.pk), 'action_id': action.action_id,
                         'action_version': action.version, 'parameters': snapshot.get('payload', {})})
+        if policy_revision and action_id == 'printer_operation_campaign':
+            from .printer_campaigns import sync_policy_printer_campaign
+            if occurrence.status == 'enqueued':
+                # A policy occurrence is the authorization record; the 08D
+                # campaign scheduler remains the only AgentJob materializer.
+                sync_policy_printer_campaign(occurrence, occurrence_policy_revision, actor,
+                    target_state=('ready' if not occurrence.reason else 'waiting_conflict'),
+                    reason=occurrence.reason, now=now)
+            elif occurrence.status in ('skipped', 'expired', 'blocked'):
+                state = ('expired' if occurrence.status == 'expired' else
+                         'blocked' if occurrence.status == 'blocked' else 'excluded')
+                sync_policy_printer_campaign(occurrence, occurrence_policy_revision, actor,
+                    target_state=state, reason=occurrence.reason, now=now)
         occurrence.save()
         audit(definition, 'occurrence', actor, occurrence_id=str(occurrence.pk),
               endpoint_id=str(endpoint.pk), action_id=action_id, action_version=action_version,
