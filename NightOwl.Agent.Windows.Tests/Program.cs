@@ -2253,8 +2253,9 @@ sealed class WinRmContractHttpFactory : IHttpClientFactory
 
 static class RepairRunnerHarnessBudget
 {
-    // CI evidence shows the real service/scheduled-task inspection can exceed
-    // 15 seconds on hosted Windows runners. Keep the test bounded at 30 seconds;
-    // this does not alter any operational timeout in the agent or repair runner.
-    internal const int TimeoutMilliseconds = 30_000;
+    // Hosted-runner evidence: Get-Service took 8.8s, Get-ScheduledTask had only
+    // begun at 18.2s, and the fixture was still waiting at 30s. Keep this real
+    // PowerShell integration test bounded while allowing those host inspections
+    // to finish. This does not alter an operational timeout in the agent/runner.
+    internal const int TimeoutMilliseconds = 60_000;
 }
