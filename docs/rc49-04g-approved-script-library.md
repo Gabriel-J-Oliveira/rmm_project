@@ -18,7 +18,9 @@ O gate `NIGHTOWL_APPROVED_SCRIPTS_ENABLED` permanece falso por padrão. O agente
 
 As quatro definições adicionais são diagnósticos que não substituem as ações nativas já existentes. O DNS não recebe comandos, servidores remotos ou opções arbitrárias. Scripts posteriores exigem nova versão imutável e revisão explícita. Uma alteração de bytes muda o SHA-256 e invalida a referência anterior.
 
-Cada execução é limitada pelo timeout e tamanho máximo do respectivo item. O agente executa PowerShell 5.1 sem perfil, com ambiente do processo reduzido, sem herança de variáveis de ambiente do processo pai, sem processos filhos e com saída estruturada validada. O envelope de parâmetros é serializado e codificado como dados; nenhum valor é interpolado como comando. Conteúdo de stdout/stderr bruto não é devolvido ao painel.
+Cada execução é limitada pelo timeout e tamanho máximo do respectivo item (até 120 s para o diagnóstico de ambiente; até 60 s para os demais). O agente executa PowerShell 5.1 sem perfil, com ambiente do processo reduzido, sem herança de variáveis de ambiente do processo pai, sem processos filhos e com saída estruturada validada. O envelope de parâmetros é serializado e codificado como dados; nenhum valor é interpolado como comando. Conteúdo de stdout/stderr bruto não é devolvido ao painel.
+
+O formulário aplica uma validação HTML compatível com o padrão `pattern` do navegador para impedir entradas DNS obviamente inválidas. A validação estrita por rótulos DNS continua obrigatória no backend e no agente; a checagem do navegador é somente uma ajuda de UX.
 
 ## Confiança e governança
 

@@ -27,15 +27,15 @@ public static class ApprovedScripts
 
     private static readonly Definition[] Definitions =
     [
-        new(Id, Version, Sha256, "environment_diagnostic_v1.ps1", [], 4096, 60),
+        new(Id, Version, Sha256, "environment_diagnostic_v1.ps1", [], 4096, 120),
         new("connectivity_dns", 1, "1b7a6d2653d88ea2df2d76c0e1f4e87bd0e5c30c7ed48d84570a8bfe2b10d757",
-            "connectivity_dns_v1.ps1", ["hostname"], 8192, 20),
+            "connectivity_dns_v1.ps1", ["hostname"], 8192, 60),
         new("domain_secure_channel", 1, "d2e5b9e96e15a17a5046694afe5381ac0b60da7b61df32549ebc33b36024d75f",
-            "domain_secure_channel_v1.ps1", [], 4096, 25),
+            "domain_secure_channel_v1.ps1", [], 4096, 60),
         new("printer_spooler", 1, "15a7f939bbe761ce21108cb986966767c67c4080fa6460657f30580b15dd270d",
-            "printer_spooler_v1.ps1", [], 4096, 25),
+            "printer_spooler_v1.ps1", [], 4096, 60),
         new("storage_diagnostic", 1, "b10f0a5569e88e91b9f19c74ff8c7196443d529678f0043c0c73ca48c09a2e6c",
-            "storage_diagnostic_v1.ps1", [], 16384, 30),
+            "storage_diagnostic_v1.ps1", [], 16384, 60),
     ];
 
     public static string Capability => CapabilityFor(Definitions[0]);

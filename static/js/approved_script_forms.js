@@ -19,7 +19,11 @@
                 input = make('input'); input.type = field.type === 'string' ? 'text' : 'number';
                 if (field.maxLength) input.maxLength = field.maxLength;
                 if (field.minLength) input.minLength = field.minLength;
-                if (field.pattern) input.pattern = field.pattern;
+                if (field.pattern) {
+                    // HTML pattern has its own regex grammar; the server still applies
+                    // the full closed-schema validation for DNS labels.
+                    input.pattern = name === 'hostname' ? '[A-Za-z0-9.\\-]+' : field.pattern;
+                }
                 if (field.minimum != null) input.min = field.minimum;
                 if (field.maximum != null) input.max = field.maximum;
                 if (field.type === 'integer') input.step = '1';

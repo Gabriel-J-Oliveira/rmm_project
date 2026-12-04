@@ -2114,7 +2114,7 @@ class ApprovedScriptVersion(models.Model):
         constraints = [
             models.UniqueConstraint(fields=['script_id', 'version'], name='approved_script_identity_uniq'),
             models.CheckConstraint(condition=models.Q(version__gte=1), name='approved_script_version_positive'),
-            models.CheckConstraint(condition=models.Q(timeout_seconds__gte=1, timeout_seconds__lte=60),
+            models.CheckConstraint(condition=models.Q(timeout_seconds__gte=1, timeout_seconds__lte=120),
                                    name='approved_script_timeout_bounded'),
             models.CheckConstraint(condition=models.Q(max_output_bytes__gte=256, max_output_bytes__lte=32768),
                                    name='approved_script_output_bounded'),

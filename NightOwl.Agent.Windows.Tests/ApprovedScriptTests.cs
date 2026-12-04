@@ -83,8 +83,9 @@ internal static class ApprovedScriptTests
                 var reference = JsonSerializer.SerializeToElement(new { script_id = diagnostic.Id, script_version = 1,
                     sha256 = diagnostic.Hash, parameters });
                 var request = new AgentJobRequest { Id = Guid.NewGuid().ToString(), Type = "operational_action",
-                    TimeoutSeconds = diagnostic.Id switch { "connectivity_dns" => 20, "domain_secure_channel" => 25,
-                        "printer_spooler" => 25, _ => 30 }, Payload = new() { ["action_id"] = "run_approved_script", ["action_version"] = 1,
+                    TimeoutSeconds = ApprovedScripts.TimeoutSeconds(new AgentJobRequest { Payload = new()
+                        { ["parameters"] = new Dictionary<string, object?> { ["script_id"] = diagnostic.Id, ["script_version"] = 1 } } }),
+                    Payload = new() { ["action_id"] = "run_approved_script", ["action_version"] = 1,
                         ["parameters"] = reference } };
                 var execution = await ApprovedScripts.ExecuteAsync(config, request, CancellationToken.None);
                 using var diagnosticOutput = JsonDocument.Parse(JsonSerializer.Serialize(execution.Output));
