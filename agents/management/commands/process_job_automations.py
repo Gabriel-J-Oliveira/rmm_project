@@ -1,6 +1,6 @@
 import json
 from django.core.management.base import BaseCommand, CommandError
-from agents.automation import scheduler_round
+from agents.automation import automation_scheduler_enabled, scheduler_round
 
 
 class Command(BaseCommand):
@@ -12,6 +12,17 @@ class Command(BaseCommand):
                             help='Preview due persisted telemetry analysis work without writes.')
 
     def handle(self,*args,**options):
+        if type(options['limit']) is not int or not 1 <= options['limit'] <= 100:
+            raise CommandError('invalid_batch_limit')
+        if not options['analysis_dry_run'] and not automation_scheduler_enabled():
+            # A provisioned recurring unit remains healthy while every
+            # operational scheduler gate is off. This is an intentional no-op,
+            # not an error and not a general automation dry-run.
+            self.stdout.write(json.dumps({
+                'mode': 'disabled', 'reason': 'scheduler_flags_disabled',
+                'processed': 0, 'failed': 0,
+            }, sort_keys=True))
+            return
         try:
             result=scheduler_round(limit=options['limit'], analysis_dry_run=options['analysis_dry_run'])
         except ValueError as error:
