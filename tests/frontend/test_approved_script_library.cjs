@@ -68,7 +68,14 @@ const {chromium} = require('playwright');
         await page.screenshot({path: path.join(screenshotDirectory, 'approved-scripts-desktop.png'), fullPage: true});
         await page.setViewportSize({width: 400, height: 844});
         const dimensions = await page.evaluate(() => ({viewport: innerWidth, document: document.documentElement.scrollWidth,
-            content: document.querySelector('[data-approved-library]').getBoundingClientRect().width}));
+            content: document.querySelector('[data-approved-library]').getBoundingClientRect().width,
+            shell: document.querySelector('.app-shell')?.getBoundingClientRect().toJSON(),
+            overflow: [...document.querySelectorAll('body *')].map(element => ({
+                tag: element.tagName, className: String(element.className || '').slice(0, 100),
+                left: Math.round(element.getBoundingClientRect().left), right: Math.round(element.getBoundingClientRect().right),
+                width: Math.round(element.getBoundingClientRect().width)
+            })).filter(item => item.right > innerWidth + 1 || item.left < -1)
+                .sort((a, b) => b.right - a.right).slice(0, 8)}));
         assert.ok(dimensions.content <= dimensions.viewport && dimensions.document <= dimensions.viewport,
             `Mobile horizontal overflow: ${JSON.stringify(dimensions)}`);
         await page.screenshot({path: path.join(screenshotDirectory, 'approved-scripts-mobile.png'), fullPage: true});
