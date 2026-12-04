@@ -74,7 +74,7 @@ _DEFINITIONS = (
     ScriptVersion('connectivity_dns', 1, '1b7a6d2653d88ea2df2d76c0e1f4e87bd0e5c30c7ed48d84570a8bfe2b10d757',
         'Conectividade e DNS', 'Consulta DNS para um nome de host informado; não executa comandos remotos.',
         'network', _object({'hostname': _string('Hostname', minLength=1, maxLength=253,
-                 pattern=r'^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$')},
+                 pattern=r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$')},
                  ('hostname',)),
         _object({'hostname': _string('Hostname', maxLength=253),
                  'resolution': {'type': 'string', 'enum': ['resolved', 'not_resolved']},

@@ -19,7 +19,7 @@ def seed_reviewed_catalog(apps, schema_editor):
         ('connectivity_dns', '1b7a6d2653d88ea2df2d76c0e1f4e87bd0e5c30c7ed48d84570a8bfe2b10d757',
          'Conectividade e DNS', 'Consulta DNS para um nome de host informado; não executa comandos remotos.', 'network',
          {'type': 'object', 'properties': {'hostname': {'type': 'string', 'title': 'Hostname', 'minLength': 1,
-          'maxLength': 253, 'pattern': r'^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$'}},
+          'maxLength': 253, 'pattern': r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$'}},
           'required': ['hostname'], 'additionalProperties': False},
          {'type': 'object', 'properties': {'hostname': {'type': 'string', 'title': 'Hostname', 'maxLength': 253},
           'resolution': {'type': 'string', 'enum': ['resolved', 'not_resolved']}, 'addresses': {'type': 'array', 'maxItems': 8,
