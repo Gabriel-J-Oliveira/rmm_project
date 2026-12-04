@@ -45,3 +45,7 @@
     .approved-script-entry-actions { justify-content: flex-start; }
     .approved-script-runner form, .approved-script-toolbar, .approved-script-parameters, .approved-script-endpoints { grid-template-columns: minmax(0, 1fr); }
 }
+@media (max-width: 980px) {
+    body.page-approved-scripts .app-shell.has-sidebar { grid-template-columns: minmax(0, 1fr); }
+    body.page-approved-scripts .main-area, body.page-approved-scripts .content { min-width: 0; }
+}
