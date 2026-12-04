@@ -4,7 +4,7 @@
 
 Este incremento adiciona escopos de computadores AD às Políticas Inteligentes da 04B. O caminho de execução continua sendo o `process_job_automations` existente, com `AutomationDefinition`, `AutomationOccurrence` e `AgentJob`. Não cria scheduler, fila nem executor paralelo. A biblioteca de scripts não faz parte deste incremento.
 
-A descoberta AD permanece desabilitada por padrão (`AD_COMPUTER_DISCOVERY_ENABLED=False`). Nenhuma política ou ação é ativada por esta mudança. A migration da feature é `agents.0077_rc49_ad_computer_policy_scopes`; a `0076` está reservada a outra frente e a dependência precisa ser revalidada se ela for integrada antes desta PR.
+A descoberta AD permanece desabilitada por padrão (`AD_COMPUTER_DISCOVERY_ENABLED=False`). Nenhuma política ou ação é ativada por esta mudança. A migration `agents.0077_rc49_ad_computer_policy_scopes` depende de `agents.0076_rc49_printer_policy_campaigns`.
 
 ## Seletores
 
@@ -48,6 +48,8 @@ python manage.py sync_ad_computer_scopes --apply
 A prévia usa o mesmo resolvedor que cria ocorrências e informa o ID/horário/expiração do snapshot, número de alvos e computadores AD sem vínculo. Ela não cria ocorrências nem jobs.
 
 Na criação da ocorrência, o snapshot contém a revisão, seletores, ação/versão, parâmetros, janela, operador e identidade AD vinculada observada. A campanha não congela uma lista AD como autorização permanente: a ocorrência usa o snapshot completo válido do momento, mas o pull revalida o escopo atual, o mesmo objeto GUID/SID, a identidade do endpoint, permissões originais, ação/capability e demais contratos da 04B. Perda de vínculo, membro removido ou identidade divergente bloqueia o despacho. Um escopo AD incompleto não permite fallback silencioso para a última leitura.
+
+As campanhas de impressão 08E usam o mesmo resolvedor: a coorte, identidade AD e snapshot completos são congelados na janela da ocorrência e vinculados à campanha 08D, mas o gate do pull revalida o GUID/SID, o vínculo ativo e o UUID/Machine ID antes de autorizar a criação/entrega do `AgentJob`. A integração reutiliza o executor e as auditorias de campanha existentes; não cria caminho de despacho paralelo.
 
 Políticas recorrentes com escopo inicialmente sem alvos continuam agendadas. Quando o runner observar membros vinculados e elegíveis numa avaliação posterior, materializa as ocorrências pela definição existente. Idempotência e unicidade seguem as chaves de ocorrência já usadas pelo runner. Endpoints offline e condições não atendidas continuam sujeitos à janela e às configurações da política.
 

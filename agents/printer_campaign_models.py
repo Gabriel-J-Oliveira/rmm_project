@@ -24,6 +24,12 @@ class PrinterOperationCampaign(models.Model):
     profile = models.ForeignKey('PrinterProfile', on_delete=models.PROTECT, related_name='operation_campaigns')
     profile_revision = models.ForeignKey('PrinterProfileRevision', on_delete=models.PROTECT,
                                          related_name='operation_campaigns')
+    # Policy-origin campaigns share the 08D lifecycle and executor. The policy
+    # revision/window binding makes campaign creation idempotent across workers.
+    source_policy_revision = models.ForeignKey('IntelligentExecutionPolicyRevision', null=True, blank=True,
+        on_delete=models.PROTECT, related_name='printer_campaigns')
+    source_window_start = models.DateTimeField(null=True, blank=True)
+    source_policy_snapshot = models.JSONField(default=dict, blank=True)
     profile_snapshot = models.JSONField(default=dict)
     operation = models.CharField(max_length=16, choices=[(value, value) for value in
         ('install', 'update', 'repair', 'remove')])
@@ -62,12 +68,16 @@ class PrinterOperationCampaign(models.Model):
                                    name='printer_campaign_admission_valid'),
             models.CheckConstraint(condition=models.Q(max_additional_retries__lte=3),
                                    name='printer_campaign_retry_limit_valid'),
+            models.UniqueConstraint(fields=['source_policy_revision', 'source_window_start'],
+                condition=models.Q(source_policy_revision__isnull=False, source_window_start__isnull=False),
+                name='printer_policy_campaign_window_unique'),
         ]
 
     IMMUTABLE_FIELDS = ('request_id', 'request_sha256', 'profile_id', 'profile_revision_id', 'profile_snapshot', 'operation',
         'operator_id', 'operator_snapshot', 'authorization', 'target_selection_sha256', 'preflight_summary',
         'scheduled_at', 'offline_deadline_at', 'timezone_name', 'concurrency_limit', 'admission_limit',
-        'max_additional_retries', 'retry_delays_seconds')
+        'max_additional_retries', 'retry_delays_seconds', 'source_policy_revision_id', 'source_window_start',
+        'source_policy_snapshot')
 
     def save(self, *args, **kwargs):
         if self.pk:
@@ -82,6 +92,7 @@ class PrinterOperationCampaignTarget(models.Model):
     STATE_READY = 'ready'
     STATE_WAITING_ONLINE = 'waiting_online'
     STATE_WAITING_CONFLICT = 'waiting_conflict'
+    STATE_WAITING_CONDITION = 'waiting_condition'
     STATE_QUEUED = 'queued'
     STATE_SENT = 'sent'
     STATE_RUNNING = 'running'
@@ -94,10 +105,11 @@ class PrinterOperationCampaignTarget(models.Model):
     STATE_BLOCKED = 'blocked'
     STATE_CANCELLED = 'cancelled'
     STATE_EXPIRED = 'expired'
-    STATES = (STATE_EXCLUDED, STATE_READY, STATE_WAITING_ONLINE, STATE_WAITING_CONFLICT, STATE_QUEUED,
+    STATES = (STATE_EXCLUDED, STATE_READY, STATE_WAITING_ONLINE, STATE_WAITING_CONFLICT,
+        STATE_WAITING_CONDITION, STATE_QUEUED,
         STATE_SENT, STATE_RUNNING, STATE_RETRY_WAIT, STATE_PENDING_INSTALL, STATE_PENDING_REMOVE,
         STATE_SUCCEEDED, STATE_FAILED, STATE_INCONCLUSIVE, STATE_BLOCKED, STATE_CANCELLED, STATE_EXPIRED)
-    ACTIVE_STATES = (STATE_READY, STATE_WAITING_ONLINE, STATE_WAITING_CONFLICT, STATE_QUEUED,
+    ACTIVE_STATES = (STATE_READY, STATE_WAITING_ONLINE, STATE_WAITING_CONFLICT, STATE_WAITING_CONDITION, STATE_QUEUED,
                      STATE_SENT, STATE_RUNNING, STATE_RETRY_WAIT)
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -109,6 +121,8 @@ class PrinterOperationCampaignTarget(models.Model):
     hostname_snapshot = models.CharField(max_length=255, blank=True)
     identity_snapshot = models.JSONField(default=dict)
     eligibility_snapshot = models.JSONField(default=dict)
+    automation_occurrence = models.OneToOneField('AutomationOccurrence', null=True, blank=True,
+        on_delete=models.PROTECT, related_name='printer_campaign_target')
     state = models.CharField(max_length=24, choices=[(value, value) for value in STATES])
     reason_code = models.CharField(max_length=80, blank=True)
     reason_message = models.CharField(max_length=300, blank=True)
@@ -131,7 +145,7 @@ class PrinterOperationCampaignTarget(models.Model):
         constraints = [
             models.UniqueConstraint(fields=['campaign', 'endpoint_uuid_snapshot'], name='printer_campaign_target_endpoint_unique'),
             models.CheckConstraint(condition=models.Q(state__in=['excluded', 'ready', 'waiting_online',
-                'waiting_conflict', 'queued', 'sent', 'running', 'retry_wait', 'pending_install',
+                'waiting_conflict', 'waiting_condition', 'queued', 'sent', 'running', 'retry_wait', 'pending_install',
                 'pending_remove', 'succeeded', 'failed', 'inconclusive', 'blocked', 'cancelled', 'expired']),
                 name='printer_campaign_target_state_valid'),
             models.CheckConstraint(condition=models.Q(retry_count__lte=3), name='printer_campaign_target_retry_valid'),

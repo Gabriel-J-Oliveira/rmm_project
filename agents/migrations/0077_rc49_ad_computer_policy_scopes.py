@@ -9,7 +9,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('agents', '0075_rc49_endpoint_restart_intents'),
+        ('agents', '0076_rc49_printer_policy_campaigns'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 

@@ -197,9 +197,10 @@ def _matches_ad(record, selector):
     return False
 
 
-def _protected_scope_reason(endpoint, record=None, groups_by_endpoint=None, inventory_by_endpoint=None):
+def _protected_scope_reason(endpoint, record=None, groups_by_endpoint=None, inventory_by_endpoint=None, now=None):
     from .automation import QUARANTINE
     from .stable_rollout import EXCLUDED_GROUPS
+    now = now or timezone.now()
     if (not endpoint.is_active or endpoint.has_terminal_lifecycle or not endpoint.machine_id
             or endpoint.is_pilot_endpoint or endpoint.hostname.upper().split('.')[0] in QUARANTINE):
         return 'protected_endpoint'
@@ -220,8 +221,8 @@ def _protected_scope_reason(endpoint, record=None, groups_by_endpoint=None, inve
     latest = (inventory_by_endpoint or {}).get(endpoint.pk)
     raw = latest.raw_payload if latest and isinstance(latest.raw_payload, dict) else {}
     observed_at = latest.received_at if latest else None
-    if (not observed_at or observed_at > timezone.now()
-            or timezone.now() - observed_at > timedelta(minutes=15)
+    if (not observed_at or observed_at > now + timedelta(seconds=30)
+            or now - observed_at > timedelta(minutes=15)
             or str(raw.get('machine_id') or '').casefold() != endpoint.machine_id.casefold()
             or str(raw.get('agent_version') or '') != str(endpoint.agent_version or '')):
         return 'machine_type_unconfirmed'
@@ -370,7 +371,8 @@ def resolve_scope_spec(scope_spec, now=None, *, snapshot=None):
                 continue
             ad_identity = {'object_guid': binding.object_guid.lower(), 'object_sid': binding.object_sid.upper(),
                            'domain_dns': record.get('domain_dns', ''), 'snapshot_id': str(snapshot.pk)}
-        protection_reason = _protected_scope_reason(endpoint, record, rollout_groups, inventory_by_endpoint)
+        protection_reason = _protected_scope_reason(endpoint, record, rollout_groups,
+            inventory_by_endpoint, now=now)
         if protection_reason:
             excluded_reasons[protection_reason] += 1
             continue

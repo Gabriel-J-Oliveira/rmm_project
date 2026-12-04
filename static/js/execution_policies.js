@@ -16,6 +16,7 @@
     let scopeCatalog = null;
     const scopeSelectors = ['include-domains', 'include-ous', 'include-groups',
         'exclude-domains', 'exclude-ous', 'exclude-groups'];
+    let printerProfiles = [];
     let selected = new Set();
     let policyPage = 1;
     let historyPage = 1;
@@ -31,7 +32,7 @@
         enqueued: 'Job em fila', queued: 'Em fila', sent: 'Entregue', running: 'Em execução',
         completed: 'Concluída', failed: 'Falhou', skipped: 'Ignorada', expired: 'Expirada',
         blocked: 'Bloqueada', waiting_condition: 'Aguardando condição', waiting_online: 'Aguardando endpoint',
-        eligible: 'Elegível', ignored: 'Ignorada', excluded: 'Excluída',
+        eligible: 'Elegível', ignored: 'Ignorada', excluded: 'Excluída', campaign_enqueued: 'Campanha de impressão enfileirada',
         met: 'Atendida', not_met: 'Não atendida', indeterminate: 'Indeterminada'
     };
     const reasonLabels = {
@@ -93,7 +94,8 @@
             option.selected = selected.has(id);
             select.append(option);
         });
-        root.querySelector('[data-policy-selected]').textContent = selected.size + ' / 5000';
+        root.querySelector('[data-policy-selected]').textContent = selected.size + ' / ' +
+            (actionSelect.value === 'printer_operation_campaign' ? '1000' : '5000');
     }
     function selectedValues(select) { return Array.from(select.selectedOptions, option => option.value); }
     function readScopeSelector(side) {
@@ -186,8 +188,37 @@
     }
     function renderAction(actionId, values) {
         const action = actions.get(actionId);
-        if (action && nativeForm) nativeForm.render(actionFields, action.parameter_schema, values || {});
-        else actionFields.replaceChildren();
+        values = values || {};
+        actionFields.replaceChildren();
+        if (actionId === 'printer_operation_campaign') {
+            const profileLabel = el('label', 'Perfil de impressão aprovado');
+            const profile = el('select'); profile.name = 'printer_profile_id'; profile.required = true;
+            appendOption(profile, '', 'Selecione uma revisão aprovada');
+            printerProfiles.filter(item => item.status === 'approved' && item.current
+                    && item.current.status === 'approved' && item.current.is_current)
+                .forEach(item => {
+                    const option = el('option', item.friendly_name + ' / r' + item.current.revision);
+                    option.value = item.id; option.dataset.revision = String(item.current.revision); profile.append(option);
+                });
+            profile.value = values.profile_id || '';
+            profileLabel.append(profile);
+            const operationLabel = el('label', 'Operação');
+            const operation = el('select'); operation.name = 'printer_operation';
+            [['install', 'Instalação'], ['update', 'Atualização'], ['repair', 'Reparo'], ['remove', 'Remoção']]
+                .forEach(([value, label]) => appendOption(operation, value, label));
+            operation.value = values.operation || 'install'; operationLabel.append(operation);
+            const revision = el('input'); revision.type = 'hidden'; revision.name = 'printer_profile_revision';
+            revision.value = values.profile_revision || '';
+            const syncRevision = () => { revision.value = profile.selectedOptions[0]?.dataset.revision || ''; };
+            profile.addEventListener('change', syncRevision);
+            if (profile.value && !revision.value) syncRevision();
+            actionFields.append(profileLabel, operationLabel, revision,
+                el('p', 'A aprovação da política autoriza ocorrências futuras. O despacho ainda revalida perfil, identidade, condições, permissões e capabilities; ele usa as campanhas existentes de impressão.'));
+            if (!printerProfiles.some(item => item.status === 'approved' && item.current
+                    && item.current.status === 'approved' && item.current.is_current)) {
+                actionFields.append(el('p', 'Não há revisões de perfil aprovadas disponíveis.'));
+            }
+        } else if (action && nativeForm) nativeForm.render(actionFields, action.parameter_schema, values);
         root.querySelector('[data-policy-action-description]').textContent = action ? action.description : '';
     }
     function conditionInput(signal, currentValue) {
@@ -273,10 +304,21 @@
         const exclude = readScopeSelector('exclude');
         const hasAdSelectors = ['domains', 'ous', 'groups'].some(key => include[key].length || exclude[key].length);
         const useScopeSpec = hasAdSelectors || exclude.endpoint_ids.length > 0;
-        if ((!selected.size && !include.domains.length && !include.ous.length && !include.groups.length) || selected.size > 5000) {
+        const targetLimit = action.id === 'printer_operation_campaign' ? 1000 : (useScopeSpec ? 5000 : 50);
+        if ((!selected.size && !include.domains.length && !include.ous.length && !include.groups.length)
+                || selected.size > targetLimit) {
             throw new Error('Selecione endpoints manuais ou ao menos um seletor de inclusão AD.');
         }
-        const parameters = nativeForm.read(actionFields, action.parameter_schema);
+        let parameters;
+        if (action.id === 'printer_operation_campaign') {
+            const profile = field('printer_profile_id');
+            const profileRevision = Number(field('printer_profile_revision').value);
+            if (!profile.value || !Number.isInteger(profileRevision) || profileRevision < 1) {
+                throw new Error('Selecione um perfil e uma revisão aprovados.');
+            }
+            parameters = {profile_id: profile.value, profile_revision: profileRevision,
+                operation: field('printer_operation').value};
+        } else parameters = nativeForm.read(actionFields, action.parameter_schema);
         const trigger = field('trigger').value;
         const data = {
             name: field('name').value.trim(), description: field('description').value,
@@ -358,6 +400,13 @@
             if (item.job_id) {
                 const link = el('a', 'Job ' + item.job_id.slice(0, 8)); link.href = '/jobs/?tab=jobs&job=' + encodeURIComponent(item.job_id); detail.append(link);
             } else detail.append(el('span', 'Sem job materializado'));
+            if (item.printer_campaign) {
+                const link = el('a', 'Campanha · ' + (stateLabels[item.printer_campaign.state] || item.printer_campaign.state));
+                link.href = root.dataset.printerCampaignUrl + '&campaign=' + encodeURIComponent(item.printer_campaign.campaign_id);
+                detail.append(link);
+                detail.append(el('small', item.printer_campaign.attempts + ' tentativa(s); ' +
+                    (reasonLabels[item.printer_campaign.reason] || item.printer_campaign.reason || 'sem motivo')));
+            }
             const evaluation = item.evaluation || {};
             if (evaluation.state) detail.append(el('small', 'Condições: ' + (stateLabels[evaluation.state] || evaluation.state)));
             const history = item.evaluation_history || [];
@@ -489,7 +538,10 @@
     root.querySelector('[data-policy-refresh]').addEventListener('click', refresh);
     root.querySelector('[data-policy-reset]').addEventListener('click', reset);
     root.querySelector('[data-policy-detail-close]').addEventListener('click', () => root.querySelector('[data-policy-detail-dialog]').close());
-    actionSelect.addEventListener('change', () => renderAction(actionSelect.value));
+    actionSelect.addEventListener('change', () => {
+        renderAction(actionSelect.value);
+        syncScopeOptions();
+    });
     field('trigger').addEventListener('change', toggleSchedule);
     field('schedule_kind').addEventListener('change', toggleSchedule);
     root.querySelector('[data-policy-search]').addEventListener('input', () => {
@@ -562,6 +614,10 @@
             const [catalog, signalData, targetData] = await Promise.all([
                 request(root.dataset.catalogUrl), request(root.dataset.signalsUrl), request(root.dataset.targetsUrl)
             ]);
+            if ((catalog.actions || []).some(action => action.id === 'printer_operation_campaign')) {
+                const profileData = await request(root.dataset.printerProfilesUrl);
+                printerProfiles = profileData.items || [];
+            }
             catalog.actions.forEach(action => actions.set(action.id, action));
             signalData.signals.forEach(signal => signals.set(signal.id, signal));
             targetData.endpoints.forEach(target => targets.set(target.id, target));
