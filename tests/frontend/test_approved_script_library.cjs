@@ -15,10 +15,12 @@ const {chromium} = require('playwright');
             url: base, httpOnly: true, sameSite: 'Lax'}]);
         const page = await context.newPage();
         const errors = [];
+        const consoleErrors = [];
         const catalogResponses = [];
         page.on('pageerror', error => errors.push(error.message));
+        page.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
         page.on('response', response => {
-            if (response.url().includes('/api/agent/approved-scripts/')) {
+            if (response.url().includes('/api/agent/approved-scripts/') || new URL(response.url()).pathname.endsWith('.js')) {
                 catalogResponses.push({url: response.url(), status: response.status()});
             }
         });
@@ -30,8 +32,15 @@ const {chromium} = require('playwright');
         } catch (_) {
             throw new Error(`Approved catalog did not populate: responses=${JSON.stringify(catalogResponses)}, ` +
                 `status=${await page.locator('[data-script-library-status]').innerText()}, ` +
-                `options=${await page.locator('[data-script-choice] option').count()}`);
+                `options=${await page.locator('[data-script-choice] option').count()}, ` +
+                `formHelper=${await page.evaluate(() => typeof window.NightOwlApprovedScriptForms)}, ` +
+                `consoleErrors=${JSON.stringify(consoleErrors)}`);
         }
+        assert.ok(catalogResponses.some(item => item.url.includes('/api/agent/approved-scripts/') && item.status === 200),
+            'Authenticated catalog API did not return HTTP 200.');
+        assert.ok(catalogResponses.some(item => item.url.includes('approved_script_forms.js') && item.status === 200) &&
+            catalogResponses.some(item => item.url.includes('approved_script_library.js') && item.status === 200),
+            'Approved library JavaScript assets did not load successfully.');
         assert.match(await page.locator('h1').innerText(), /Biblioteca de scripts aprovados/);
         assert.match(await page.locator('[data-script-list]').innerText(), /Conectividade e DNS/);
         assert.match(await page.locator('[data-script-list]').innerText(), /Armazenamento/);

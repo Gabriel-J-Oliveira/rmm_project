@@ -156,6 +156,8 @@ jobs:
       - name: Install pinned Chrome for Testing
         shell: pwsh
         run: ./scripts/Install-TestChrome.ps1
+      - name: Collect static assets for isolated browser server
+        run: python manage.py collectstatic --noinput --settings=config.settings_test_browser
       - name: Run authenticated library visual test
         run: >-
           python manage.py test dashboard.test_approved_script_library.ApprovedScriptLibraryBrowserTests

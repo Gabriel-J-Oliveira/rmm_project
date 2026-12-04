@@ -37,8 +37,8 @@ internal static class ApprovedScriptTests
             config.AllowedScriptVersions.Add("environment_diagnostic:1");
             Check(OperationalActions.Capabilities(config).Contains(ApprovedScripts.Capability), "Pinned capability missing");
             var timedJob = Job();
-            timedJob.TimeoutSeconds = 45;
-            Check(JobExecutionPolicy.ResolveTimeoutSeconds(timedJob) == 45,
+            timedJob.TimeoutSeconds = 60;
+            Check(JobExecutionPolicy.ResolveTimeoutSeconds(timedJob) == 60,
                 "Approved script timeout was capped by the generic operational-action timeout.");
             var good = new Dictionary<string, object?> { ["script_id"] = ApprovedScripts.Id,
                 ["script_version"] = 1, ["sha256"] = ApprovedScripts.Sha256, ["parameters"] = new { } };
@@ -56,6 +56,7 @@ internal static class ApprovedScriptTests
             JsonlLogger logger = new(config.LogPath);
             JobExecutor executor = new(new WindowsInventoryCollector(logger, _ => throw new Exception("No inventory")), logger, policy);
             var job = Job();
+            job.TimeoutSeconds = ApprovedScripts.TimeoutSeconds(job);
             JobExecutionResult result = await executor.ExecuteAsync(config, job, CancellationToken.None);
             Check(result.Status == "completed" && result.ExitCode == 0 && result.Stderr == "" && result.Stdout.Contains("powershell_version"),
                 "Actual diagnostic script failed: " + JsonSerializer.Serialize(result.Result));
