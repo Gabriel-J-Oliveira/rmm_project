@@ -168,6 +168,20 @@ Não foram obtidos `EXPLAIN (ANALYZE, BUFFERS)`, estatísticas de cardinalidade,
 
 **Não ligar flags em bloco.** Operações possuem gates cumulativos: flag funcional, gate de despacho, RBAC, allowlist/escopo, endpoint ativo e identidade sem ambiguidade, capability recente, aprovação/hash do pacote/perfil/publisher, ausência de conflito e evidência/reconciliação válida. Um `True` em uma flag não equivale a autorização completa.
 
+### Configurações a conferir por processo no ambiente real
+
+| Área | Nomes de configuração relevantes no código |
+| --- | --- |
+| Políticas/scheduler | `NIGHTOWL_JOB_AUTOMATIONS_ENABLED`, `NIGHTOWL_PERSISTED_TELEMETRY_ANALYSIS_SCHEDULER_ENABLED`, `NIGHTOWL_PERSISTED_TELEMETRY_ANALYSIS_SCHEDULER_DRY_RUN` |
+| Software | `NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED`, `NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED`, `NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED`, `NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN`, `NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY`, `NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED`, `NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SIGNING_KEY_ID`, `NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PEM` (segredo; não ler/registrar valor) |
+| Impressoras | `NIGHTOWL_PRINTER_INVENTORY_ENABLED`, `NIGHTOWL_PRINTER_OPERATIONS_ENABLED`, `NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS`, `NIGHTOWL_PRINTER_CAMPAIGNS_ENABLED`, `NIGHTOWL_PRINTER_CAMPAIGNS_DISPATCH_ENABLED`, `NIGHTOWL_PRINTER_CAMPAIGNS_DRY_RUN`, `NIGHTOWL_PRINTER_POLICY_CAMPAIGNS_ENABLED`, `NIGHTOWL_PRINTER_CAMPAIGNS_GLOBAL_CONCURRENCY` |
+| Windows Update / limpeza / restart | `NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED`, `NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS`, `NIGHTOWL_DISK_CLEANUP_ENABLED`, `NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS`, `NIGHTOWL_WINDOWS_RESTART_ENABLED`, `NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS`, `NIGHTOWL_WINDOWS_RESTART_CONCURRENCY` |
+| AD / scripts / serviços | `AD_COMPUTER_DISCOVERY_ENABLED`, `AD_COMPUTER_SCOPE_SYNC_INTERVAL_MINUTES`, `AD_COMPUTER_SCOPE_MAX_AGE_MINUTES`, `NIGHTOWL_APPROVED_SCRIPTS_ENABLED`, `NIGHTOWL_SERVICE_COLLECTION_ENABLED`, `NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS` |
+| Dados/armazenamento | `NIGHTOWL_SOFTWARE_PACKAGE_STORAGE_ROOT`, `NIGHTOWL_SOFTWARE_PACKAGE_MAX_UPLOAD_BYTES`, `NIGHTOWL_TELEMETRY_RETENTION_1M_DAYS`, `NIGHTOWL_TELEMETRY_RETENTION_5M_DAYS`, `NIGHTOWL_TELEMETRY_RETENTION_1H_DAYS`; alinhar o limite de upload com Nginx e volume privado |
+| Terminal já homologado | `NIGHTOWL_TERMINAL_ENABLED`, `NIGHTOWL_TERMINAL_SINGLE_PROCESS`, `NIGHTOWL_TERMINAL_CONPTY_ENABLED`, `NIGHTOWL_TERMINAL_BROWSER_ENABLED`, `NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED` |
+
+Essa é uma lista para inspeção sanitizada, não uma ordem para mudar valores. Deve-se confirmar a configuração carregada individualmente por HTTP, ASGI, maintenance e qualquer worker. Para variáveis que contêm chave privada, senha, token ou material SSH, registrar somente presença/validade e nunca valor.
+
 ### Identidade, artefatos e auditoria
 
 Os fluxos examinados associam mutações a UUID e `machine_id`; o escopo AD adiciona GUID/SID e binding explícito. Os contratos MSI/EXE vinculam operação ao artefato aprovado por hash/revisão e política de publisher assinada; protocolos legados permanecem separados. Não foi identificada neste recorte uma nova autorização baseada apenas em hostname. Isso é revisão estática; não substitui testes PostgreSQL nem inspeção de configuração real.
@@ -193,8 +207,11 @@ Isso descreve o grafo do checkout, não o estado aplicado no servidor. A equipe 
 - Biblioteca de scripts aprovados já presente no SHA auditado; configuração `NIGHTOWL_APPROVED_SCRIPTS_ENABLED` é desligada por padrão. Mudanças paralelas do Codex 1 continuam isoladas desta auditoria.
 - Configuração AD/LDAPS, TLS e service identity para resolução de escopo dinâmico, caso seja ativada.
 - Processo de release oficial versionado em `scripts/Publish-NightOwlAgentRelease.ps1`, `.github/workflows/nightowl-agent-release.yml`, `docs/nightowl_agent_release_publishing.md` e `docs/nightowl_agent_release_ci.md`.
+- Configuração de release documentada por `NIGHTOWL_RELEASE_SIGNING_KEY_PATH`/`NIGHTOWL_RELEASE_SIGNING_KEY_ID`, bundle público e trust roots, além de base URL/caminho/SSH no environment aprovado. Conferir somente existência, permissões e correspondência criptográfica; não revelar valores secretos.
 
 Os documentos do deploy RC48 registram que a chave original `nightowl-release-2026-02` foi localizada/validada e o DryRun RC48 passou no SHA `218526a8…`. Essa evidência é histórica da RC48 e **não** valida ou assina um candidato RC49. A chave privada não foi acessada nesta auditoria. Um SHA RC49 congelado exigirá ValidateOnly e novo DryRun oficial, com testes, build, manifesto, RSA-PSS, hashes e verificação de trust. Não gerar nem copiar segredo; não executar publicação.
+
+O código do upload privado usa teto inicial de 1 GiB (`NIGHTOWL_SOFTWARE_PACKAGE_MAX_UPLOAD_BYTES`), mas isso não comprova que Nginx, proxy, workers, diretório de staging, filesystem e volume tenham o mesmo limite/espaço/permissões. A homologação deve validar upload por streaming, substituição segura, cache/estáticos e capacidade do volume em staging sem `collectstatic --clear` ou alteração preventiva de ACL.
 
 ## 8. Preparação de publicação e ordem de ativação
 
