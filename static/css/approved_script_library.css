@@ -15,7 +15,7 @@
 .approved-script-list { display: grid; gap: 8px; }
 .approved-script-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--border); }
 .approved-script-entry p { margin: 5px 0; color: var(--text-secondary); }
-.approved-script-entry small { color: var(--text-secondary); }
+.approved-script-entry small { color: var(--text-secondary); overflow-wrap: anywhere; }
 .approved-script-entry-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 7px; }
 .approved-script-entry-actions button, .approved-script-runner button, .approved-script-history button {
     min-height: 36px; padding: 7px 11px; border: 1px solid var(--border); border-radius: 4px;
