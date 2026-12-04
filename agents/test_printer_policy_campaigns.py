@@ -376,6 +376,8 @@ class PrinterPolicyCampaignScaleTests(TestCase):
 @override_settings(**PRINTER_SETTINGS)
 class PrinterPolicyCampaignPostgreSQLTests(TransactionTestCase):
     reset_sequences = True
+    # Reuse the isolated fixture builder without invoking the SQLite TestCase setup.
+    policy_data = PrinterPolicyCampaignIntegrationTests.policy_data
 
     @skipUnlessDBFeature('has_select_for_update')
     def test_concurrent_workers_bind_one_campaign_to_the_policy_window(self):
