@@ -13,6 +13,7 @@ from rest_framework.test import force_authenticate
 
 from .models import AgentMachine, AgentJob, InventorySnapshot
 from .script_library import ApprovedScriptBatchExecuteView, capability, CATALOG
+from .tests_script_library_support import ensure_approved_script_record
 
 SCRIPT = CATALOG[('connectivity_dns', 2)]
 
@@ -23,6 +24,7 @@ class ApprovedScriptBatchPostgresTests(TransactionTestCase):
     reset_sequences = True
 
     def setUp(self):
+        ensure_approved_script_record(SCRIPT)
         self.operator = get_user_model().objects.create_superuser('script-concurrency', password='synthetic-only')
         self.endpoint, _ = AgentMachine.create_with_token(hostname='SYNTHETIC-SCRIPT-PG', machine_id=str(uuid.uuid4()))
         InventorySnapshot.objects.create(machine=self.endpoint, hostname=self.endpoint.hostname,
@@ -51,6 +53,9 @@ class ApprovedScriptBatchPostgresTests(TransactionTestCase):
         barrier = threading.Barrier(2)
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses = list(pool.map(lambda _: self.execute('script-concurrent-key-0001', barrier), range(2)))
-        self.assertEqual([status for status, _ in responses], [201, 201])
+        self.assertEqual(
+            [status for status, _ in responses], [201, 201],
+            f"Unexpected batch response codes: {[data.get('error') for _, data in responses]}",
+        )
         self.assertEqual(responses[0][1], responses[1][1])
         self.assertEqual(AgentJob.objects.filter(endpoint=self.endpoint, job_type='operational_action').count(), 1)

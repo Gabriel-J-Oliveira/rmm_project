@@ -20,6 +20,7 @@ from .models import (AgentMachine, AgentJob, AgentJobResultReceipt, ApprovedScri
 from .operational_actions import create_action_job, validate_payload
 from .native_actions import materialized_action_timeout
 from .script_library import CATALOG, DEMO, capability, resolve
+from .tests_script_library_support import ensure_approved_script_record
 
 E2E_SCRIPT = CATALOG[('connectivity_dns', 2)]
 
@@ -292,6 +293,10 @@ class ScriptLibraryTests(TestCase):
 
 @override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True, NIGHTOWL_APPROVED_SCRIPTS_ENABLED=True)
 class ScriptLibraryE2ETests(LiveServerTestCase):
+    def setUp(self):
+        super().setUp()
+        ensure_approved_script_record(E2E_SCRIPT)
+
     @tag('windows_e2e')
     def test_actual_powershell_diagnostic_v2_persisted_with_exact_ack(self):
         dll = Path(settings.BASE_DIR) / 'NightOwl.Agent.Windows.Tests/bin/Release/net8.0-windows/NightOwl.Agent.Windows.Tests.dll'
