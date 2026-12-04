@@ -2069,6 +2069,75 @@ class AuditEvent(models.Model):
         return f'{self.event_type} - {self.title}'
 
 
+class ApprovedScriptVersion(models.Model):
+    """Governance record for code-reviewed, repository-owned script bytes."""
+    STATUS_PENDING = 'pending'
+    STATUS_APPROVED = 'approved'
+    STATUS_REVOKED = 'revoked'
+    STATUS_CHOICES = [(value, value.title()) for value in
+                      (STATUS_PENDING, STATUS_APPROVED, STATUS_REVOKED)]
+
+    script_id = models.SlugField(max_length=80)
+    version = models.PositiveIntegerField()
+    name = models.CharField(max_length=120)
+    description = models.CharField(max_length=500)
+    category = models.CharField(max_length=40)
+    sha256 = models.CharField(max_length=64)
+    content_path = models.CharField(max_length=180)
+    provenance = models.CharField(max_length=220, default='')
+    trust_binding = models.CharField(max_length=40, default='signed_agent_release_bundle')
+    runtime = models.CharField(max_length=40, default='windows_powershell_5_1')
+    execution_context = models.CharField(max_length=40, default='agent_service_identity')
+    execution_modes = models.JSONField(default=list)
+    parameter_schema = models.JSONField(default=dict)
+    result_schema = models.JSONField(default=dict)
+    risk = models.CharField(max_length=16, default='low')
+    effect = models.CharField(max_length=16, default='read_only',
+                              choices=[('read_only', 'Read only'), ('mutating', 'Mutating')])
+    timeout_seconds = models.PositiveSmallIntegerField(default=15)
+    max_output_bytes = models.PositiveIntegerField(default=4096)
+    automation_approved = models.BooleanField(default=False)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                    on_delete=models.SET_NULL, related_name='approved_script_versions')
+    approved_by_snapshot = models.CharField(max_length=150, blank=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                   on_delete=models.SET_NULL, related_name='revoked_script_versions')
+    revoked_by_snapshot = models.CharField(max_length=150, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['script_id', '-version']
+        default_permissions = ()
+        constraints = [
+            models.UniqueConstraint(fields=['script_id', 'version'], name='approved_script_identity_uniq'),
+            models.CheckConstraint(condition=models.Q(version__gte=1), name='approved_script_version_positive'),
+            models.CheckConstraint(condition=models.Q(timeout_seconds__gte=1, timeout_seconds__lte=120),
+                                   name='approved_script_timeout_bounded'),
+            models.CheckConstraint(condition=models.Q(max_output_bytes__gte=256, max_output_bytes__lte=32768),
+                                   name='approved_script_output_bounded'),
+        ]
+        permissions = [
+            ('view_approvedscriptversion', 'Can view approved script library'),
+            ('approve_approvedscriptversion', 'Can approve an approved script version'),
+            ('execute_approvedscriptversion', 'Can execute approved scripts'),
+            ('revoke_approvedscriptversion', 'Can revoke an approved script version'),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                'script_id', 'version', 'name', 'description', 'category', 'sha256', 'content_path',
+                'provenance', 'trust_binding',
+                'runtime', 'execution_context', 'execution_modes', 'parameter_schema', 'result_schema', 'risk', 'effect', 'timeout_seconds',
+                'max_output_bytes', 'automation_approved').first()
+            if previous and any(previous[field] != getattr(self, field) for field in previous):
+                raise ValueError('approved_script_version_is_immutable')
+        super().save(*args, **kwargs)
+
+
 class AgentJob(models.Model):
     TYPE_FORCE_INVENTORY = 'force_inventory'
     TYPE_COLLECT_DISKS = 'collect_disks'

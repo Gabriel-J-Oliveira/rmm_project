@@ -134,6 +134,13 @@ def validate_payload(kind, payload, version=None):
             if type(revision) is not int or revision < 1 or operation not in {'install', 'update', 'repair', 'remove'}:
                 raise ValueError('invalid_printer_policy_parameters')
             return {'profile_id': profile_id, 'profile_revision': revision, 'operation': operation}
+        if kind == 'run_approved_script':
+            from .script_library import resolve, validate_reference
+            reference = validate_reference(payload)
+            script = resolve(reference['script_id'], reference['script_version'])
+            if not script.automation_approved or script.effect != 'read_only':
+                raise ValueError('script_automation_not_approved')
+            return reference
         return validate_schema(action.parameter_schema, payload,
             error_code=('invalid_log_limit' if action.validator == 'log_limit' else
                         'invalid_ping_count' if action.validator == 'ping_count' else 'unexpected_parameters'))
@@ -482,7 +489,7 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                       endpoint_id=str(endpoint.pk), action_id=action_id, action_version=action_version,
                       status=occurrence.status, reason=occurrence.reason)
                 continue
-            if policy_revision and action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart'}:
+            if policy_revision and action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart', 'run_approved_script'}:
                 scheduled_job_type = 'operational_action'
                 scheduled_payload = {
                     'action_id': action_id, 'action_version': action_version, 'parameters': payload,
@@ -523,9 +530,13 @@ def materialize(definition, due, now, invocation_key='scheduled', operator=None,
                     intent, job = create_restart_intent(actor, endpoint.pk, payload,
                         request_id=str(occurrence.pk), policy_context=scheduled_payload.get('policy_context'))
                 else:
+                    timeout_seconds = action.timeout_seconds
+                    if action_id == 'run_approved_script':
+                        from .script_library import resolve
+                        timeout_seconds = resolve(payload['script_id'], payload['script_version']).timeout_seconds
                     job = AgentJob.objects.create(endpoint=endpoint, job_type=scheduled_job_type, payload=scheduled_payload,
                         created_by=actor.get_username(), expires_at=occurrence.expires_at,
-                        correlation_id=str(occurrence.pk), timeout_seconds=action.timeout_seconds)
+                        correlation_id=str(occurrence.pk), timeout_seconds=timeout_seconds)
                 occurrence.job = job
                 occurrence.status, occurrence.reason = 'enqueued', ''
                 AuditEvent.objects.create(event_type='job.created', title='Job de automacao criado',
@@ -850,14 +861,14 @@ def validate_scheduled_dispatch(job):
     action_id = occurrence.snapshot.get('action_id', occurrence.snapshot.get('job_type'))
     action_version = occurrence.snapshot.get('action_version', 1)
     action = get_action(action_id, action_version)
-    expected_job_type = 'operational_action' if action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart'} else action_id
+    expected_job_type = 'operational_action' if action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart', 'run_approved_script'} else action_id
     if action is None or action.action_id != action_id or job.job_type != expected_job_type:
         raise ValueError('automation_action_version_unavailable')
     payload=validate_payload(action_id,occurrence.snapshot.get('payload',{}),version=action_version)
     if action_id == 'windows_restart' and occurrence.snapshot.get('policy_id'):
         from .restart_management import normalize_parameters
         payload = normalize_parameters(payload, policy=True)
-    if job.job_type == 'operational_action' and action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart'}:
+    if job.job_type == 'operational_action' and action_id in {'windows_update_install', 'disk_cleanup', 'windows_restart', 'run_approved_script'}:
         from .models import IntelligentExecutionPolicyRevision
         from .execution_policies import policy_revision_for_definition
         revision = policy_revision_for_definition(occurrence.definition)

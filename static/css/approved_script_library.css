@@ -1,0 +1,51 @@
+.approved-script-library { display: grid; gap: 22px; min-width: 0; color: var(--text-primary); }
+.approved-script-library section { min-width: 0; }
+.approved-script-library h1 { margin: 0; font-size: 24px; }
+.approved-script-library h2 { margin: 0; font-size: 18px; }
+.approved-script-library .eyebrow { color: var(--text-secondary); font-size: 12px; }
+.approved-script-status { min-height: 22px; margin: 0; color: var(--text-secondary); }
+.approved-script-toolbar { display: grid; grid-template-columns: minmax(180px, 2fr) minmax(150px, 1fr); align-items: end; gap: 10px; margin-bottom: 14px; }
+.approved-script-toolbar label, .approved-script-runner label { display: grid; gap: 6px; min-width: 0; }
+.approved-script-toolbar input, .approved-script-toolbar select, .approved-script-runner input,
+.approved-script-runner select, .approved-script-parameter input, .approved-script-parameter select {
+    box-sizing: border-box; min-width: 0; min-height: 38px; padding: 8px 10px;
+    border: 1px solid var(--border); border-radius: 4px; color: var(--text-primary);
+    background: var(--card); font: inherit;
+}
+.approved-script-list { display: grid; gap: 8px; }
+.approved-script-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.approved-script-entry p { margin: 5px 0; color: var(--text-secondary); }
+.approved-script-entry small { color: var(--text-secondary); overflow-wrap: anywhere; }
+.approved-script-entry-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 7px; }
+.approved-script-entry-actions button, .approved-script-runner button, .approved-script-history button {
+    min-height: 36px; padding: 7px 11px; border: 1px solid var(--border); border-radius: 4px;
+    color: var(--text-primary); background: var(--card); font: inherit; cursor: pointer;
+}
+.approved-script-entry-actions button:disabled, .approved-script-runner button:disabled { opacity: .45; cursor: default; }
+.approved-script-entry-actions input { width: min(260px, 100%); min-height: 36px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 4px; color: var(--text-primary); background: var(--card); font: inherit; }
+.approved-script-runner { padding-block: 16px; border-block: 1px solid var(--border); }
+.approved-script-runner > header { margin-bottom: 14px; }
+.approved-script-runner > header p { margin: 5px 0 0; color: var(--text-secondary); }
+.approved-script-runner form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 12px; }
+.approved-script-runner form > [data-script-parameter-fields], .approved-script-runner form > [data-script-endpoint-search],
+.approved-script-runner form > [data-script-endpoints], .approved-script-runner form > p { grid-column: 1 / -1; }
+.approved-script-parameters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.approved-script-parameter { display: grid; gap: 5px; min-width: 0; }
+.approved-script-parameter small { color: var(--text-secondary); }
+.approved-script-endpoints { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; max-height: 240px; overflow: auto; padding: 8px; border: 1px solid var(--border); border-radius: 4px; }
+.approved-script-endpoints label { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px; }
+.approved-script-endpoints label span { overflow-wrap: anywhere; }
+.approved-script-history header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.approved-script-history .table-wrap { max-width: 100%; overflow: auto; }
+.approved-script-history table { min-width: 740px; }
+.approved-script-history pre { max-width: 360px; max-height: 140px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approved-script-library-error { color: var(--danger, #b33); }
+@media (max-width: 700px) {
+    .approved-script-entry { grid-template-columns: minmax(0, 1fr); }
+    .approved-script-entry-actions { justify-content: flex-start; }
+    .approved-script-runner form, .approved-script-toolbar, .approved-script-parameters, .approved-script-endpoints { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 980px) {
+    body.page-approved-scripts .app-shell.has-sidebar { grid-template-columns: minmax(0, 1fr); }
+    body.page-approved-scripts .main-area, body.page-approved-scripts .content { min-width: 0; }
+}

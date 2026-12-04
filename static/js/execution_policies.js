@@ -17,6 +17,7 @@
     const scopeSelectors = ['include-domains', 'include-ous', 'include-groups',
         'exclude-domains', 'exclude-ous', 'exclude-groups'];
     let printerProfiles = [];
+    let approvedScripts = [];
     let selected = new Set();
     let policyPage = 1;
     let historyPage = 1;
@@ -218,8 +219,34 @@
                     && item.current.status === 'approved' && item.current.is_current)) {
                 actionFields.append(el('p', 'Não há revisões de perfil aprovadas disponíveis.'));
             }
+        } else if (actionId === 'run_approved_script') {
+            renderApprovedScriptAction(values);
         } else if (action && nativeForm) nativeForm.render(actionFields, action.parameter_schema, values);
         root.querySelector('[data-policy-action-description]').textContent = action ? action.description : '';
+    }
+    function renderApprovedScriptAction(values) {
+        const choice = el('label', 'Script de leitura aprovado para políticas');
+        const select = el('select'); select.name = 'approved_script_key'; select.required = true;
+        appendOption(select, '', 'Selecione uma versão aprovada');
+        const usable = approvedScripts.filter(script => script.status === 'approved' && script.automation_approved &&
+            script.effect === 'read_only' && script.revoked !== true);
+        usable.forEach(script => appendOption(select, `${script.script_id}:${script.version}:${script.sha256}`,
+            `${script.name} · v${script.version}`));
+        const current = values || {};
+        const reference = current.script_id ? `${current.script_id}:${current.script_version}:${current.sha256}` : '';
+        select.value = reference;
+        choice.append(select);
+        const parameterFields = el('div'); parameterFields.dataset.approvedScriptPolicyParameters = 'true';
+        const renderParameters = () => {
+            const script = usable.find(item => `${item.script_id}:${item.version}:${item.sha256}` === select.value);
+            if (!script || !window.NightOwlApprovedScriptForms) { parameterFields.replaceChildren(); return; }
+            try { window.NightOwlApprovedScriptForms.render(parameterFields, script.parameter_schema, current.parameters || {}); }
+            catch (_) { parameterFields.replaceChildren(el('p', 'Schema de script não suportado no editor.')); }
+        };
+        select.addEventListener('change', renderParameters);
+        renderParameters();
+        actionFields.append(choice, parameterFields);
+        if (!usable.length) actionFields.append(el('p', 'Nenhuma versão somente leitura aprovada para execução recorrente.'));
     }
     function conditionInput(signal, currentValue) {
         let input;
@@ -318,6 +345,14 @@
             }
             parameters = {profile_id: profile.value, profile_revision: profileRevision,
                 operation: field('printer_operation').value};
+        } else if (action.id === 'run_approved_script') {
+            const select = actionFields.querySelector('[name="approved_script_key"]');
+            const script = approvedScripts.find(item => `${item.script_id}:${item.version}:${item.sha256}` === select?.value);
+            if (!script || script.status !== 'approved' || !script.automation_approved || script.effect !== 'read_only')
+                throw new Error('Selecione uma versão de leitura aprovada para políticas.');
+            const paramsNode = actionFields.querySelector('[data-approved-script-policy-parameters]');
+            parameters = {script_id: script.script_id, script_version: script.version, sha256: script.sha256,
+                parameters: window.NightOwlApprovedScriptForms.read(paramsNode, script.parameter_schema)};
         } else parameters = nativeForm.read(actionFields, action.parameter_schema);
         const trigger = field('trigger').value;
         const data = {
@@ -614,6 +649,12 @@
             const [catalog, signalData, targetData] = await Promise.all([
                 request(root.dataset.catalogUrl), request(root.dataset.signalsUrl), request(root.dataset.targetsUrl)
             ]);
+            if ((catalog.actions || []).some(action => action.id === 'run_approved_script')) {
+                try {
+                    const scriptCatalog = await request('/api/agent/approved-scripts/');
+                    approvedScripts = scriptCatalog.scripts || [];
+                } catch (_) { approvedScripts = []; }
+            }
             if ((catalog.actions || []).some(action => action.id === 'printer_operation_campaign')) {
                 const profileData = await request(root.dataset.printerProfilesUrl);
                 printerProfiles = profileData.items || [];

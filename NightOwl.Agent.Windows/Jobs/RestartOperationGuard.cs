@@ -123,9 +123,14 @@ internal static class RestartOperationGuard
             }
             return true;
         }
+        if (action == "run_approved_script")
+        {
+            if (!job.Payload.TryGetValue("parameters", out object? scriptParameters) || scriptParameters is null) return true;
+            return ApprovedScripts.IsMutating(JsonSerializer.SerializeToElement(scriptParameters));
+        }
         if (action is "windows_update_install"
             or "start_service" or "stop_service" or "restart_service" or "flush_dns" or "gpupdate"
-            or "run_approved_script") return true;
+            ) return true;
         if (action == "disk_cleanup" && job.Payload.TryGetValue("parameters", out object? parameters) && parameters is not null)
         {
             JsonElement p = JsonSerializer.SerializeToElement(parameters);
