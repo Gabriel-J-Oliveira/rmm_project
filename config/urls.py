@@ -33,6 +33,7 @@ from dashboard import software_publisher_views
 from dashboard import software_campaign_views
 from dashboard import printer_profile_views
 from dashboard import printer_campaign_views
+from dashboard import approved_script_views
 from agents import software_operation_views
 from dashboard import fleet_views
 from dashboard import stable_coverage_views
@@ -57,6 +58,7 @@ urlpatterns = [
     path('api/agent/stable-coverage/<uuid:release_id>/rounds/', stable_coverage_views.stable_coverage_rounds, name='api-stable-coverage-rounds'),
     path('api/agent/stable-coverage/<uuid:release_id>/targets/<uuid:target_id>/attempts/', stable_coverage_views.stable_coverage_attempts, name='api-stable-coverage-attempts'),
     path('agent-rollouts/', fleet_views.rollout_operations, name='agent-rollouts'),
+    path('approved-scripts/', approved_script_views.approved_script_library, name='approved-script-library'),
     path('api/endpoints/<str:pk>/', dashboard_views.endpoint_detail_data, name='api-endpoint-detail'),
     path('api/deployments/windows/', dashboard_views.deployment_create, name='api-deployment-create'),
     path('api/deployments/windows/history/', dashboard_views.deployment_history, name='api-deployment-history'),

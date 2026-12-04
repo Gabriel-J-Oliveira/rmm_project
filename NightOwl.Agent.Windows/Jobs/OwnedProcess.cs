@@ -16,7 +16,7 @@ internal static class OwnedProcess
     internal static async Task<Capture> CaptureAsync(string executable, IReadOnlyList<string> arguments,
         string input, int maxOutputBytes, CancellationToken ct)
     {
-        if (maxOutputBytes is < 1 or > 4096) throw new ArgumentOutOfRangeException(nameof(maxOutputBytes));
+        if (maxOutputBytes is < 1 or > 32768) throw new ArgumentOutOfRangeException(nameof(maxOutputBytes));
         ct.ThrowIfCancellationRequested();
         nint job = CreateJobObject(0, null);
         if (job == 0) throw new Win32Exception();

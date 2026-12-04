@@ -20,7 +20,8 @@ from .job_control import AgentJobSignalView, AgentJobStartedView
 from .terminal_sessions import TerminalOperatorView, TerminalCancelView, TerminalAgentPollView, TerminalOperatorStatusView, TerminalOperatorConnectView, TerminalAgentConsentView, AdminTerminalGrantView
 from .operational_actions import OperationalActionView
 from .native_actions import NativeActionCatalogView
-from .script_library import ApprovedScriptCatalogView
+from .script_library import (ApprovedScriptBatchExecuteView, ApprovedScriptCatalogView,
+                             ApprovedScriptEndpointsView, ApprovedScriptHistoryView)
 from .service_manager import ServiceManagerAvailabilityView, ServiceManagerJobView, ServiceManagerActionView
 from .software_operation_views import AgentSoftwareOperationArtifactView, AgentSoftwareOperationProfileView
 from .printer_inventory import PrinterInventoryView
@@ -38,6 +39,9 @@ urlpatterns = [
     path('terminal/cancel/<uuid:session_id>/', TerminalCancelView.as_view(), name='terminal-session-cancel'),
     path('terminal/poll/', TerminalAgentPollView.as_view(), name='terminal-agent-poll'),
     path('approved-scripts/', ApprovedScriptCatalogView.as_view(), name='approved-script-catalog'),
+    path('approved-scripts/execute/', ApprovedScriptBatchExecuteView.as_view(), name='approved-script-batch-execute'),
+    path('approved-scripts/endpoints/', ApprovedScriptEndpointsView.as_view(), name='approved-script-endpoints'),
+    path('approved-scripts/history/', ApprovedScriptHistoryView.as_view(), name='approved-script-history'),
     path('service-manager/<uuid:endpoint_id>/availability/', ServiceManagerAvailabilityView.as_view(), name='service-manager-availability'),
     path('service-manager/<uuid:endpoint_id>/', ServiceManagerJobView.as_view(), name='service-manager-create'),
     path('service-manager/<uuid:endpoint_id>/jobs/<uuid:job_id>/', ServiceManagerJobView.as_view(), name='service-manager-job'),

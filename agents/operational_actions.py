@@ -88,11 +88,16 @@ def validate_payload(payload, *, allow_expired_policy_context=False):
         if 'policy_context' in payload:
             raise ValueError('disk_cleanup_invalid_policy_context')
         return {'action_id': action, 'action_version': version, 'parameters': params}
-    if 'policy_context' in payload:
-        raise ValueError('invalid_action_envelope')
     if action == 'run_approved_script':
         from .script_library import validate_reference
-        return {'action_id': action, 'action_version': version, 'parameters': validate_reference(params)}
+        normalized = {'action_id': action, 'action_version': version, 'parameters': validate_reference(params)}
+        if 'policy_context' in payload:
+            from .windows_update import validate_policy_context
+            normalized['policy_context'] = validate_policy_context(
+                payload['policy_context'], allow_expired=allow_expired_policy_context)
+        return normalized
+    if 'policy_context' in payload:
+        raise ValueError('invalid_action_envelope')
     return {'action_id': action, 'action_version': version,
             'parameters': validate_schema(schema, params)}
 
@@ -155,6 +160,9 @@ def validate_dispatch(job, *, creating=False):
                   else 'disk_cleanup:1' if payload['action_id'] == 'disk_cleanup'
                   else 'windows_restart:1' if payload['action_id'] == 'windows_restart'
                   else f"operational_action:{payload['action_id']}:{payload['action_version']}")
+    if payload['action_id'] == 'run_approved_script':
+        from .script_library import capability as script_capability, resolve
+        capability = script_capability(resolve(payload['parameters']['script_id'], payload['parameters']['script_version']))
     if (not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1
             or not internal_capability(endpoint, capability)):
         raise ValueError('action_capability_unconfirmed')
@@ -162,6 +170,9 @@ def validate_dispatch(job, *, creating=False):
                        else 120 if payload['action_id'] == 'printer_profile_operation'
                        else 3900 if payload['action_id'] == 'windows_restart'
                        else 900 if payload['action_id'] == 'disk_cleanup' else TIMEOUT_SECONDS)
+    if payload['action_id'] == 'run_approved_script':
+        from .script_library import resolve
+        maximum_timeout = resolve(payload['parameters']['script_id'], payload['parameters']['script_version']).timeout_seconds
     if job.timeout_seconds is None or not 5 <= job.timeout_seconds <= maximum_timeout:
         raise ValueError('invalid_action_timeout')
     if payload['action_id'] == 'windows_update_install':
@@ -207,8 +218,12 @@ def create_action_job(operator, endpoint_id, payload, *, request_id=''):
             return existing
     from .native_actions import get_action
     action = get_action(payload['action_id'], payload['action_version'])
+    timeout_seconds = action.timeout_seconds if action else TIMEOUT_SECONDS
+    if payload['action_id'] == 'run_approved_script':
+        from .script_library import resolve
+        timeout_seconds = resolve(payload['parameters']['script_id'], payload['parameters']['script_version']).timeout_seconds
     job = AgentJob(endpoint=endpoint, job_type='operational_action', payload=payload,
-        created_by=operator.get_username(), timeout_seconds=action.timeout_seconds if action else TIMEOUT_SECONDS,
+        created_by=operator.get_username(), timeout_seconds=timeout_seconds,
         expires_at=timezone.now() + timedelta(minutes=15), correlation_id=request_id)
     validate_dispatch(job, creating=True)
     if endpoint.jobs.filter(status__in=('queued', 'sent', 'running')).exists():

@@ -1,0 +1,50 @@
+{% extends 'base.html' %}
+{% load static %}
+{% block title %}Scripts aprovados | Night Owl{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{% static 'css/approved_script_library.css' %}?v=rc49-04g-1">{% endblock %}
+{% block content %}
+<div class="approved-script-library" data-approved-library
+      data-catalog-url="{% url 'approved-script-catalog' %}"
+      data-endpoints-url="{% url 'approved-script-endpoints' %}"
+      data-execute-url="{% url 'approved-script-batch-execute' %}"
+      data-history-url="{% url 'approved-script-history' %}"
+      data-can-approve="{{ can_approve_scripts|yesno:'true,false' }}"
+      data-can-revoke="{{ can_revoke_scripts|yesno:'true,false' }}"
+      data-can-execute="{{ can_execute_scripts|yesno:'true,false' }}">
+    <header class="section-heading">
+        <div><span class="eyebrow">Governança operacional</span><h1>Biblioteca de scripts aprovados</h1></div>
+        <button type="button" class="refresh-button" data-script-library-refresh title="Atualizar catálogo"><i data-lucide="refresh-cw"></i></button>
+    </header>
+    <p class="approved-script-status" data-script-library-status role="status" aria-live="polite"></p>
+    <section class="approved-script-catalog" aria-label="Catálogo">
+        <div class="approved-script-toolbar">
+            <label>Pesquisar scripts<input type="search" data-script-filter maxlength="120"></label>
+            <label>Categoria<select data-script-category><option value="">Todas</option></select></label>
+        </div>
+        <div class="approved-script-list" data-script-list></div>
+    </section>
+    {% if can_execute_scripts %}
+    <section class="approved-script-runner" aria-labelledby="approved-script-runner-title">
+        <header><div><h2 id="approved-script-runner-title">Execução manual</h2><p>Seleção restrita a 50 endpoints por solicitação.</p></div></header>
+        <form data-script-run-form>
+            {% csrf_token %}
+            <label>Script aprovado<select data-script-choice required></select></label>
+            <div data-script-parameter-fields></div>
+            <label>Pesquisar endpoints<input type="search" data-script-endpoint-search minlength="2" maxlength="120"></label>
+            <div class="approved-script-endpoints" data-script-endpoints aria-label="Endpoints encontrados"></div>
+            <p data-script-selection-count>0 endpoints selecionados</p>
+            <button type="submit" class="primary-button">Executar nos selecionados</button>
+        </form>
+    </section>
+    {% endif %}
+    <section class="approved-script-history" aria-labelledby="approved-script-history-title">
+        <header><div><h2 id="approved-script-history-title">Execuções recentes</h2></div><button type="button" class="secondary-button" data-script-history-refresh>Atualizar histórico</button></header>
+        <div class="table-wrap"><table class="endpoint-table"><thead><tr><th>Data</th><th>Endpoint</th><th>Script</th><th>Estado</th><th>Duração</th><th>Resultado sanitizado</th></tr></thead><tbody data-script-history></tbody></table></div>
+        <button type="button" class="secondary-button" data-script-history-more hidden>Carregar mais</button>
+    </section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{% static 'js/approved_script_forms.js' %}?v=rc49-04g-1"></script>
+<script src="{% static 'js/approved_script_library.js' %}?v=rc49-04g-1"></script>
+{% endblock %}

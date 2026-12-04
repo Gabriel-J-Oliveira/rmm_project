@@ -15,7 +15,8 @@ from django.test import Client, LiveServerTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from .models import AgentMachine, AgentJob, AgentJobResultReceipt, AuditEvent, InventorySnapshot
+from .models import (AgentMachine, AgentJob, AgentJobResultReceipt, ApprovedScriptVersion,
+                     AuditEvent, InventorySnapshot)
 from .operational_actions import create_action_job, validate_payload
 from .script_library import DEMO, capability, resolve
 
@@ -59,8 +60,10 @@ class ScriptLibraryTests(TestCase):
                 validate_payload(payload())
         with patch('agents.script_library.Path.read_bytes', side_effect=OSError):
             self.assertEqual(self.create().status_code, 400)
-        with patch.dict('agents.script_library.__dict__', CATALOG={(DEMO.script_id, 1): replace(DEMO, approved=False)}):
-            self.assertEqual(self.create().status_code, 400)
+        ApprovedScriptVersion.objects.filter(script_id=DEMO.script_id, version=DEMO.version).update(status='pending')
+        with self.assertRaisesMessage(ValueError, 'script_not_approved'):
+            resolve(DEMO.script_id, DEMO.version)
+        ApprovedScriptVersion.objects.filter(script_id=DEMO.script_id, version=DEMO.version).update(status='approved')
         self.assertFalse(AgentJob.objects.exists())
 
     def test_reject_unknown_version_hash_parameters_content_and_runtime(self):
@@ -81,7 +84,8 @@ class ScriptLibraryTests(TestCase):
         self.client.force_login(user)
         self.assertEqual(self.create().status_code, 403)
         user.user_permissions.add(*Permission.objects.filter(content_type__app_label='agents',
-            codename__in=['add_agentjob', 'view_agentmachine']))
+            codename__in=['add_agentjob', 'view_agentmachine', 'view_approvedscriptversion',
+                          'execute_approvedscriptversion']))
         csrf = Client(enforce_csrf_checks=True)
         csrf.force_login(user)
         self.assertEqual(csrf.post(self.url, payload(), content_type='application/json').status_code, 403)
@@ -169,6 +173,52 @@ class ScriptLibraryTests(TestCase):
         self.assertEqual(AgentJobResultReceipt.objects.filter(job=job).count(), 1)
         audit = AuditEvent.objects.get(event_type='job.created')
         self.assertEqual(audit.metadata['parameters']['sha256'], DEMO.sha256)
+
+    def test_closed_catalog_schemas_and_approval_revocation_audit(self):
+        from .script_library import CATALOG, validate_parameters
+        dns = CATALOG[('connectivity_dns', 1)]
+        self.assertEqual(validate_parameters(dns, {'hostname': 'updates.example.internal'}),
+                         {'hostname': 'updates.example.internal'})
+        for invalid in ({'hostname': 'bad host'}, {'hostname': 'x' * 254},
+                        {'hostname': 'host.example', 'command': 'whoami'}, {}):
+            with self.assertRaises(ValueError):
+                validate_parameters(dns, invalid)
+        record = ApprovedScriptVersion.objects.get(script_id=DEMO.script_id, version=DEMO.version)
+        self.assertEqual(record.status, ApprovedScriptVersion.STATUS_APPROVED)
+        self.assertTrue(record.automation_approved)
+        self.assertEqual(self.client.post(reverse('approved-script-catalog'), {
+            'action': 'revoke', 'script_id': DEMO.script_id, 'version': 1, 'reason': 'revisão de segurança solicitada'
+        }, content_type='application/json').status_code, 403 if not self.operator.has_perm('agents.revoke_approvedscriptversion') else 200)
+
+    def test_batch_execution_is_atomic_and_idempotent(self):
+        second, _ = AgentMachine.create_with_token(hostname='SYNTHETIC-SCRIPT-SECOND', machine_id=str(uuid.uuid4()))
+        heartbeat(second)
+        url = reverse('approved-script-batch-execute')
+        key = 'approved-script-batch-2026-0001'
+        body = {'endpoint_ids': [str(self.machine.pk), str(second.pk)], 'script': payload()['parameters']}
+        first = self.client.post(url, body, content_type='application/json', HTTP_IDEMPOTENCY_KEY=key)
+        self.assertEqual(first.status_code, 201)
+        replay = self.client.post(url, body, content_type='application/json', HTTP_IDEMPOTENCY_KEY=key)
+        self.assertEqual(replay.status_code, 201)
+        self.assertEqual(first.json(), replay.json())
+        self.assertEqual(AgentJob.objects.filter(job_type='operational_action').count(), 2)
+        self.assertEqual(self.client.post(url, {'endpoint_ids': [str(self.machine.pk), str(self.machine.pk)],
+            'script': payload()['parameters']}, content_type='application/json', HTTP_IDEMPOTENCY_KEY=key).status_code, 400)
+
+    def test_batch_validation_failure_rolls_back_jobs_already_materialized(self):
+        second, _ = AgentMachine.create_with_token(hostname='SYNTHETIC-SCRIPT-SECOND', machine_id=str(uuid.uuid4()))
+        heartbeat(second)
+        ordered = sorted((self.machine, second), key=lambda endpoint: str(endpoint.pk))
+        invalid_endpoint = ordered[-1]
+        InventorySnapshot.objects.create(machine=invalid_endpoint, hostname=invalid_endpoint.hostname,
+            collected_at=timezone.now(), raw_payload={'snapshot_source': 'heartbeat',
+                'machine_id': invalid_endpoint.machine_id, 'agent_version': invalid_endpoint.agent_version,
+                'agent': {'capabilities': ['jobs_protocol_v2']}})
+        response = self.client.post(reverse('approved-script-batch-execute'), {
+            'endpoint_ids': [str(endpoint.pk) for endpoint in ordered], 'script': payload()['parameters']
+        }, content_type='application/json', HTTP_IDEMPOTENCY_KEY='approved-script-atomic-0001')
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(AgentJob.objects.filter(job_type='operational_action').exists())
 
 
 @override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True, NIGHTOWL_APPROVED_SCRIPTS_ENABLED=True)

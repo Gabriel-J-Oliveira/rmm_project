@@ -97,7 +97,7 @@ public sealed class OperationalActions
             !version.TryGetInt32(out int v) || !p.TryGetProperty("parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException("invalid_action_envelope");
         string action = id.GetString()!;
-        if (hasPolicyContext && action is not ("windows_update_install" or "disk_cleanup" or "windows_restart"))
+        if (hasPolicyContext && action is not ("windows_update_install" or "disk_cleanup" or "windows_restart" or "run_approved_script"))
             throw new InvalidOperationException("invalid_action_envelope");
         if (hasRestartContext && action != "windows_restart")
             throw new InvalidOperationException("invalid_action_envelope");
@@ -133,7 +133,7 @@ public sealed class OperationalActions
         }
         bool categoryPolicy = action == "windows_update_install" && hasPolicyContext &&
             parameterNames.SequenceEqual(new[] { "categories", "reboot_behavior", "selection_mode" });
-        if (action != "disk_cleanup" && !categoryPolicy && !parameterNames.SequenceEqual(definition.Parameters.Order()))
+        if (action != "disk_cleanup" && action != "run_approved_script" && !categoryPolicy && !parameterNames.SequenceEqual(definition.Parameters.Order()))
             throw new InvalidOperationException("invalid_action_parameters");
         string? name = null;
         if (action == "query_service")
@@ -143,7 +143,11 @@ public sealed class OperationalActions
                 throw new InvalidOperationException("invalid_service_name");
             name = field.GetString();
         }
-        if (action == "run_approved_script") ApprovedScripts.Validate(config, parameters);
+        if (action == "run_approved_script")
+        {
+            if (hasPolicyContext) WindowsUpdateAgent.ValidatePolicyContext(job.Payload);
+            ApprovedScripts.Validate(config, parameters);
+        }
         if (AdministrativeActions.Contains(action)) AdministrativeActions.Validate(config, action, parameters);
         PrinterProfileOperationRequest? printer = null;
         if (action == "printer_profile_operation") printer = ValidatePrinterOperation(config, job, parameters);
@@ -199,15 +203,15 @@ public sealed class OperationalActions
     public static IEnumerable<string> Capabilities(AgentConfig config) =>
         config.OperationalActionsEnabled && config.AllowedJobTypes.Contains("operational_action", StringComparer.Ordinal)
             ? Catalog.Values.Where(x => config.AllowedOperationalActions.Contains(x.Id, StringComparer.Ordinal) &&
-                    (x.Id != "run_approved_script" || ApprovedScripts.Enabled(config)))
+                    (x.Id != "run_approved_script" || ApprovedScripts.Capabilities(config).Any()))
                 .Where(x => !AdministrativeActions.Contains(x.Id) || AdministrativeActions.CanAdvertise(config, x.Id))
                 .Where(x => x.Id != "printer_profile_operation" || PrinterProfileOperationAgent.CanAdvertise(config))
                 .Select(x => x.Id == "windows_update_install" ? "windows_update_install:1"
                     : x.Id == "disk_cleanup" ? "disk_cleanup:1"
                     : x.Id == "windows_restart" ? "windows_restart:1" : $"operational_action:{x.Id}:{x.Version}")
                 .Where(capability => capability != "windows_update_install:1" || config.WindowsUpdateInstallEnabled)
-                .Concat(config.AllowedOperationalActions.Contains("run_approved_script", StringComparer.Ordinal) && ApprovedScripts.Enabled(config)
-                    ? new[] { ApprovedScripts.Capability } : Array.Empty<string>()) : Array.Empty<string>();
+                .Concat(config.AllowedOperationalActions.Contains("run_approved_script", StringComparer.Ordinal)
+                    ? ApprovedScripts.Capabilities(config) : Array.Empty<string>()) : Array.Empty<string>();
 
     public object Execute(AgentConfig config, AgentJobRequest job, CancellationToken ct)
     {

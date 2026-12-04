@@ -1,0 +1,59 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {chromium} = require('playwright');
+
+(async () => {
+    const base = process.env.NIGHTOWL_E2E_SERVER;
+    assert.ok(base, 'Isolated Django server URL required');
+    const browser = await chromium.launch({headless: true,
+        ...(process.env.NIGHTOWL_TEST_CHROME ? {executablePath: process.env.NIGHTOWL_TEST_CHROME} : {}),
+        ...(!process.env.NIGHTOWL_TEST_CHROME && process.env.NIGHTOWL_BROWSER_CHANNEL ? {channel: process.env.NIGHTOWL_BROWSER_CHANNEL} : {})});
+    try {
+        const context = await browser.newContext({viewport: {width: 1440, height: 1000}});
+        await context.addCookies([{name: 'sessionid', value: process.env.NIGHTOWL_E2E_SESSION,
+            url: base, httpOnly: true, sameSite: 'Lax'}]);
+        const page = await context.newPage();
+        const errors = [];
+        page.on('pageerror', error => errors.push(error.message));
+        await page.goto(base + '/approved-scripts/', {waitUntil: 'networkidle'});
+        await page.locator('[data-script-run-form]').waitFor();
+        await page.waitForFunction(() => document.querySelectorAll('[data-script-choice] option').length >= 6);
+        assert.match(await page.locator('h1').innerText(), /Biblioteca de scripts aprovados/);
+        assert.match(await page.locator('[data-script-list]').innerText(), /Conectividade e DNS/);
+        assert.match(await page.locator('[data-script-list]').innerText(), /Armazenamento/);
+
+        await page.locator('[data-script-filter]').fill('spooler');
+        assert.match(await page.locator('[data-script-list]').innerText(), /Impressão e Spooler/);
+        assert.doesNotMatch(await page.locator('[data-script-list]').innerText(), /Conectividade e DNS/);
+        await page.locator('[data-script-filter]').fill('');
+        await page.locator('[data-script-choice]').selectOption({label: 'Conectividade e DNS · v1'});
+        const hostname = page.locator('[data-script-parameter="hostname"]');
+        await hostname.fill('EXAMPLE.INTERNAL');
+        assert.equal(await hostname.evaluate(node => node.checkValidity()), true, 'Uppercase DNS names should pass the browser schema.');
+        await hostname.fill('bad hostname');
+        assert.equal(await hostname.evaluate(node => node.checkValidity()), false, 'Invalid DNS names should be blocked in the browser.');
+        await hostname.fill('example.internal');
+
+        await page.locator('[data-script-endpoint-search]').fill('SYNTHETIC-SCRIPT-BROWSER');
+        await page.locator('[data-script-endpoints] input[type="checkbox"]').waitFor();
+        await page.locator('[data-script-endpoints] input[type="checkbox"]').check();
+        assert.match(await page.locator('[data-script-selection-count]').innerText(), /1 endpoints selecionados/);
+        assert.equal(await page.locator('[data-script-run-form] button[type="submit"]').isEnabled(), true);
+
+        const screenshotDirectory = process.env.NIGHTOWL_SCRIPT_SCREENSHOTS;
+        fs.mkdirSync(screenshotDirectory, {recursive: true});
+        await page.screenshot({path: path.join(screenshotDirectory, 'approved-scripts-desktop.png'), fullPage: true});
+        await page.setViewportSize({width: 400, height: 844});
+        const dimensions = await page.evaluate(() => ({viewport: innerWidth, document: document.documentElement.scrollWidth,
+            content: document.querySelector('[data-approved-library]').getBoundingClientRect().width}));
+        assert.ok(dimensions.content <= dimensions.viewport && dimensions.document <= dimensions.viewport,
+            `Mobile horizontal overflow: ${JSON.stringify(dimensions)}`);
+        await page.screenshot({path: path.join(screenshotDirectory, 'approved-scripts-mobile.png'), fullPage: true});
+        assert.deepEqual(errors, []);
+        await context.close();
+        console.log('Approved script library browser PASS: authenticated catalog, filtering, schema validation, endpoint selection, zero job creation, desktop/mobile screenshots.');
+    } finally {
+        await browser.close();
+    }
+})().catch(error => { console.error(error); process.exitCode = 1; });

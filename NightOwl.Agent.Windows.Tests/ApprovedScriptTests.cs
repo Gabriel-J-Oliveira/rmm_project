@@ -60,9 +60,36 @@ internal static class ApprovedScriptTests
                 "Execution provenance lost");
             Check(result.DurationSeconds >= 0 && policy.Store.Load(job.Id)!.Status == "completed", "Result not persisted");
             Check((await executor.ExecuteAsync(config, job, CancellationToken.None)).Status == "duplicate", "Duplicate script executed");
+            var diagnostics = new (string Id, string Hash, object Parameters, string ExpectedField)[]
+            {
+                ("connectivity_dns", "1b7a6d2653d88ea2df2d76c0e1f4e87bd0e5c30c7ed48d84570a8bfe2b10d757",
+                    new { hostname = "localhost" }, "resolution"),
+                ("domain_secure_channel", "d2e5b9e96e15a17a5046694afe5381ac0b60da7b61df32549ebc33b36024d75f",
+                    new { }, "secure_channel"),
+                ("printer_spooler", "15a7f939bbe761ce21108cb986966767c67c4080fa6460657f30580b15dd270d",
+                    new { }, "spooler_state"),
+                ("storage_diagnostic", "b10f0a5569e88e91b9f19c74ff8c7196443d529678f0043c0c73ca48c09a2e6c",
+                    new { }, "volumes")
+            };
+            foreach (var diagnostic in diagnostics)
+            {
+                config.AllowedScriptVersions.Add(diagnostic.Id + ":1");
+                var parameters = JsonSerializer.SerializeToElement(diagnostic.Parameters);
+                var reference = JsonSerializer.SerializeToElement(new { script_id = diagnostic.Id, script_version = 1,
+                    sha256 = diagnostic.Hash, parameters });
+                var request = new AgentJobRequest { Id = Guid.NewGuid().ToString(), Type = "operational_action",
+                    TimeoutSeconds = diagnostic.Id switch { "connectivity_dns" => 20, "domain_secure_channel" => 25,
+                        "printer_spooler" => 25, _ => 30 }, Payload = new() { ["action_id"] = "run_approved_script", ["action_version"] = 1,
+                        ["parameters"] = reference } };
+                var execution = await ApprovedScripts.ExecuteAsync(config, request, CancellationToken.None);
+                using var diagnosticOutput = JsonDocument.Parse(JsonSerializer.Serialize(execution.Output));
+                Check(diagnosticOutput.RootElement.GetProperty("script_id").GetString() == diagnostic.Id &&
+                    diagnosticOutput.RootElement.GetProperty("diagnostic").TryGetProperty(diagnostic.ExpectedField, out _),
+                    "Approved diagnostic did not return its typed result: " + diagnostic.Id);
+            }
             config.AllowedScriptVersions.Clear();
             Check(!policy.Prepare(config, Job()).ShouldExecute && !OperationalActions.Capabilities(config).Any(), "Local revocation ignored");
-            Console.WriteLine("PASS approved scripts: pinned embedded bytes, explicit gates/schema, actual PS5.1 diagnostic, persistence/duplicate, revocation, cancellation/timeout, bounded output and child denial.");
+            Console.WriteLine("PASS approved scripts: all five embedded diagnostics executed in Windows PowerShell 5.1; pinned bytes, gates/schema, persistence/duplicate, revocation, cancellation/timeout, bounded output and child denial.");
         }
         finally { Directory.Delete(root, true); }
     }

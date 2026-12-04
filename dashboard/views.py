@@ -3985,6 +3985,7 @@ def endpoint_detail(request, pk):
         'approved_scripts_disabled': 'Scripts aprovados desativados no backend.',
         'action_capability_unconfirmed': 'Capacidade de execução não confirmada no heartbeat.',
         'script_capability_unconfirmed': 'Versão do script não confirmada no heartbeat.',
+        'script_not_approved': 'Esta versão ainda não foi aprovada.',
         'script_revoked': 'Esta versão foi revogada.',
         'script_integrity_mismatch': 'Integridade do script não confirmada.',
         'script_content_unavailable': 'Conteúdo do script indisponível no backend.',
@@ -3995,10 +3996,11 @@ def endpoint_detail(request, pk):
         if endpoint.status != AgentMachine.STATUS_ONLINE:
             script_reasons[key] = 'Agente não está online.'
             continue
+        sample_parameters = {'hostname': 'example.com'} if 'hostname' in script.parameter_schema.get('required', ()) else {}
         candidate = AgentJob(endpoint=endpoint, job_type='operational_action', created_by=request.user.get_username(),
-            timeout_seconds=15, payload={'action_id': 'run_approved_script', 'action_version': 1,
+            timeout_seconds=script.timeout_seconds, payload={'action_id': 'run_approved_script', 'action_version': 1,
                 'parameters': {'script_id': script.script_id, 'script_version': script.version,
-                    'sha256': script.sha256, 'parameters': {}}})
+                    'sha256': script.sha256, 'parameters': sample_parameters}})
         try:
             validate_operational_dispatch(candidate, creating=True)
             script_availability[key] = True
