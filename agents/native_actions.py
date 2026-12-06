@@ -238,7 +238,7 @@ for action_id, permission, label, icon in (
 _actions.extend((
     _action('run_approved_script', 1, 'Executar script aprovado',
         'Executa somente uma versão imutável já aprovada no catálogo de scripts.',
-        'operations', ('manual',), {
+        'operations', ('manual', 'automation'), {
             'script_id': _field('string', 'Identificador aprovado', minLength=1, maxLength=80,
                                 pattern=r'^[a-z0-9_]+$'),
             'script_version': _field('integer', 'Versão', minimum=1, maximum=2147483647),
@@ -247,7 +247,7 @@ _actions.extend((
             'parameters': _field('object', 'Parâmetros do script', properties={}, additionalProperties=False,
                                  default={}),
         }, ('script_id', 'script_version', 'sha256'),
-        capabilities=(), permissions=('agents.view_agentmachine',),
+        capabilities=(), permissions=('agents.view_approvedscriptversion', 'agents.execute_approvedscriptversion'),
         risk='medium', confirmation=True, timeout=15, validator='approved_script',
         display_in_quick_actions=False,
         dynamic_capability='approved_script:{script_id}:{script_version}:{sha256}'),
@@ -310,6 +310,13 @@ def materialized_action_timeout(job):
     if action_id == 'windows_restart' and isinstance(payload, dict):
         timeout = getattr(job, 'timeout_seconds', None)
         return timeout if type(timeout) is int and 5 <= timeout <= 3900 else None
+    if action_id == 'run_approved_script' and isinstance(payload.get('parameters'), dict):
+        from .script_library import resolve
+        reference = payload['parameters']
+        try:
+            return resolve(reference.get('script_id'), reference.get('script_version')).timeout_seconds
+        except (TypeError, ValueError):
+            return None
     if action and job.timeout_seconds == action.timeout_seconds:
         return action.timeout_seconds
     return None
@@ -462,6 +469,33 @@ class NativeActionCatalogView(APIView):
 
     @staticmethod
     def _availability(user, endpoint, action, mode):
+        if action.action_id == 'run_approved_script':
+            from django.conf import settings
+            from .automation import endpoint_identity, known_v2
+            from .internal_jobs import internal_capability
+            from .script_library import CATALOG, resolve, capability
+            if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
+                return {'enabled': False, 'reason': 'operational_actions_disabled'}
+            if not getattr(settings, 'NIGHTOWL_APPROVED_SCRIPTS_ENABLED', False):
+                return {'enabled': False, 'reason': 'approved_scripts_disabled'}
+            if mode == 'automation':
+                try:
+                    endpoint_identity(endpoint)
+                except ValueError as error:
+                    return {'enabled': False, 'reason': str(error)}
+                if not known_v2(endpoint):
+                    return {'enabled': False, 'reason': 'jobs_v2_capability_unconfirmed'}
+            available = []
+            for script in CATALOG.values():
+                try:
+                    resolve(script.script_id, script.version)
+                except ValueError:
+                    continue
+                if mode != 'automation' or (script.automation_approved and script.effect == 'read_only'):
+                    if internal_capability(endpoint, capability(script)):
+                        available.append(script.script_id)
+            return {'enabled': bool(available), 'reason': '' if available else 'script_capability_unconfirmed',
+                    'available_scripts': available}
         if action.action_id == 'windows_restart':
             from .restart_management import endpoint_allowed
             allowed, reason = endpoint_allowed(endpoint)

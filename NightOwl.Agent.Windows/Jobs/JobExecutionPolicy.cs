@@ -143,6 +143,7 @@ public sealed class JobExecutionPolicy
             : IsPrinterProfileOperation(job)
                 ? TimeSpan.FromSeconds(OperationalActions.MaxPrinterOperationTimeoutSeconds)
             : IsDiskCleanup(job) ? TimeSpan.FromSeconds(900)
+            : IsApprovedScript(job) ? TimeSpan.FromSeconds(ApprovedScripts.TimeoutSeconds(job))
             : job.Type.Equals("install_software", StringComparison.OrdinalIgnoreCase)
             && StrictInt(job.Payload, "schema_version", 1) == 2
                 ? TimeSpan.FromSeconds(1800) : GetDefaultTimeout(job.Type);
@@ -152,7 +153,9 @@ public sealed class JobExecutionPolicy
             ? IsWindowsUpdateInstall(job) ? OperationalActions.MaxWindowsUpdateTimeoutSeconds
                 : IsWindowsRestart(job) ? OperationalActions.MaxWindowsRestartTimeoutSeconds
                 : IsPrinterProfileOperation(job) ? OperationalActions.MaxPrinterOperationTimeoutSeconds
-                : IsDiskCleanup(job) ? 900 : OperationalActions.MaxTimeoutSeconds :
+                : IsDiskCleanup(job) ? 900
+                : IsApprovedScript(job) ? ApprovedScripts.TimeoutSeconds(job)
+                : OperationalActions.MaxTimeoutSeconds :
             job.Type.Equals("install_software", StringComparison.OrdinalIgnoreCase) && StrictInt(job.Payload, "schema_version", 1) == 2 ? 1800 :
             job.Type.Equals("windows_update_scan", StringComparison.OrdinalIgnoreCase) ? 900 :
             job.Type.Equals("force_inventory", StringComparison.OrdinalIgnoreCase) || job.Type.Equals("collect_software", StringComparison.OrdinalIgnoreCase) ? 300 :
@@ -163,6 +166,11 @@ public sealed class JobExecutionPolicy
             120;
         return Math.Clamp(requested, min, max);
     }
+
+    private static bool IsApprovedScript(AgentJobRequest job) =>
+        job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase)
+        && job.Payload.TryGetValue("action_id", out object? value)
+        && string.Equals(value?.ToString(), "run_approved_script", StringComparison.Ordinal);
 
     public static TimeSpan GetDefaultTimeout(string jobType) => jobType switch
     {

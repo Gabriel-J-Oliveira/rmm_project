@@ -303,6 +303,14 @@ def job_mutates_endpoint(job):
         return False
     if action == 'disk_cleanup' and (payload.get('parameters') or {}).get('mode') == 'preview':
         return False
+    if action == 'run_approved_script':
+        try:
+            from .script_library import resolve
+            script = resolve((payload.get('parameters') or {}).get('script_id'),
+                             (payload.get('parameters') or {}).get('script_version'))
+            return script.effect != 'read_only'
+        except ValueError:
+            return True
     if action in {'windows_update_install', 'disk_cleanup', 'printer_profile_operation',
             'start_service', 'stop_service', 'restart_service', 'flush_dns', 'gpupdate',
             'run_approved_script'}:

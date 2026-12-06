@@ -55,6 +55,7 @@ class FleetPolicyTests(TestCase):
     def test_preview_and_validate_do_not_write(self):
         self.admin()
         before = list(AgentMachine.objects.values())
+        audit_count = AuditEvent.objects.count()
         with CaptureQueriesContext(connection) as queries:
             response = self.preview_api()
             data = response.json()
@@ -65,7 +66,7 @@ class FleetPolicyTests(TestCase):
         self.assertEqual(sum(data['reason_counts'].values()), data['total_candidates'])
         self.assertEqual(before, list(AgentMachine.objects.values()))
         self.assertFalse(AgentJob.objects.exists())
-        self.assertFalse(AuditEvent.objects.exists())
+        self.assertEqual(AuditEvent.objects.count(), audit_count)
         self.assertTrue(all(query['sql'].lstrip().upper().startswith('SELECT') for query in queries))
 
     def test_preview_api_distinguishes_selection_from_execution_readiness(self):
@@ -142,21 +143,25 @@ class FleetPolicyTests(TestCase):
     def test_dry_run_zero_writes_and_omitted_fields_preserved(self):
         user = self.admin()
         before = list(AgentMachine.objects.values())
+        audit_count = AuditEvent.objects.count()
         plan = bulk_policy_operation(self.request_data(), user)
         self.assertEqual(before, list(AgentMachine.objects.values()))
         self.assertEqual(plan['targets'][0]['before']['update_channel'], plan['targets'][0]['after']['update_channel'])
-        self.assertFalse(AuditEvent.objects.exists())
+        self.assertEqual(AuditEvent.objects.count(), audit_count)
         self.assertFalse(AgentJob.objects.exists())
 
     def test_apply_only_explicit_endpoint_and_audit(self):
         user = self.admin()
+        audit_count = AuditEvent.objects.count()
         other = AgentMachine.objects.create(hostname='UNSELECTED', machine_id=str(uuid.uuid4()), agent_token_hash='fake')
         result = self.apply_plan(self.request_data(), user)
         self.assertTrue(result['applied'])
         self.machine.refresh_from_db(); other.refresh_from_db()
         self.assertTrue(self.machine.update_paused)
         self.assertFalse(other.update_paused)
-        self.assertEqual(AuditEvent.objects.get().metadata['changed_count'], 1)
+        self.assertEqual(AuditEvent.objects.count(), audit_count + 1)
+        event = AuditEvent.objects.get(event_type='agent.policy.bulk_changed')
+        self.assertEqual(event.metadata['changed_count'], 1)
         self.assertFalse(AgentJob.objects.exists())
 
     def test_groups_add_remove_replace_clear(self):
@@ -192,14 +197,14 @@ class FleetPolicyTests(TestCase):
         self.assertEqual(self.machine.pinned_agent_version, '0.1.1.0-rc39')
 
     def test_lost_update_returns_409_without_writes(self):
-        user = self.admin(); data = self.request_data()
+        user = self.admin(); data = self.request_data(); audit_count = AuditEvent.objects.count()
         plan = bulk_policy_operation(data, user)
         self.machine.update_policy = 'manual'; self.machine.save()
         with self.assertRaises(PolicyContractError) as caught:
             bulk_policy_operation({**data, 'apply': True, 'confirmed_count': 1, 'expected_bulk_change_hash': plan['bulk_change_hash']}, user)
         self.assertEqual(caught.exception.status, 409)
         self.machine.refresh_from_db(); self.assertFalse(self.machine.update_paused)
-        self.assertFalse(AuditEvent.objects.exists())
+        self.assertEqual(AuditEvent.objects.count(), audit_count)
 
     def test_audit_failure_rolls_back(self):
         user = self.admin()
@@ -244,18 +249,22 @@ class FleetPolicyTests(TestCase):
 
     def test_all_or_nothing_missing_endpoint(self):
         user = self.admin()
+        audit_count = AuditEvent.objects.count()
         data = {**self.request_data(), 'endpoint_ids': [str(self.machine.pk), str(uuid.uuid4())]}
         with self.assertRaises(PolicyContractError):
             self.apply_plan(data, user)
         self.machine.refresh_from_db()
         self.assertFalse(self.machine.update_paused)
-        self.assertFalse(AuditEvent.objects.exists())
+        self.assertEqual(AuditEvent.objects.count(), audit_count)
 
     def test_audit_reason_is_sanitized(self):
         user = self.admin()
         synthetic = 'clearly-fake-sensitive-value-for-regression'
+        audit_count = AuditEvent.objects.count()
         self.apply_plan({**self.request_data(), 'reason': 'Authorization: Bearer ' + synthetic}, user)
-        self.assertNotIn(synthetic, json.dumps(AuditEvent.objects.get().metadata))
+        self.assertEqual(AuditEvent.objects.count(), audit_count + 1)
+        event = AuditEvent.objects.get(event_type='agent.policy.bulk_changed')
+        self.assertNotIn(synthetic, json.dumps(event.metadata))
 
     def test_backfill_repeatability_malformed_snapshots_and_m2m(self):
         migration = importlib.import_module('agents.migrations.0030_rollout_eligibility_contract')

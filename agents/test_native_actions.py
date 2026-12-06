@@ -130,6 +130,19 @@ class NativeActionCatalogApiTests(TestCase):
         self.assertNotIn('flush_dns', ids)
         self.assertNotIn('start_service', ids)
 
+    def test_script_action_requires_separate_catalog_and_execution_permissions(self):
+        from django.contrib.auth.models import Permission
+        user = get_user_model().objects.create_user('script-action-limited', is_staff=True)
+        user.user_permissions.add(*Permission.objects.filter(content_type__app_label='agents',
+            codename__in=['add_agentjob', 'execute_approvedscriptversion']))
+        self.client.force_login(user)
+        actions = {item['id'] for item in self.client.get(reverse('native-action-catalog')).json()['actions']}
+        self.assertNotIn('run_approved_script', actions)
+        user.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+            codename='view_approvedscriptversion'))
+        actions = {item['id'] for item in self.client.get(reverse('native-action-catalog')).json()['actions']}
+        self.assertIn('run_approved_script', actions)
+
     @override_settings(NIGHTOWL_SERVICE_COLLECTION_ENABLED=True,
                        NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS=[])
     def test_endpoint_catalog_reports_collection_gate_and_actual_capability(self):
@@ -163,6 +176,25 @@ class NativeActionCatalogApiTests(TestCase):
                           'collect_software', 'collect_logs', 'windows_update_scan'):
             with self.subTest(action=action_id):
                 self.assertTrue(actions[action_id]['availability']['enabled'])
+
+    def test_approved_script_availability_uses_its_feature_and_versioned_capability(self):
+        from .script_library import DEMO, capability
+        url = reverse('native-action-catalog-endpoint', args=[self.endpoint.pk])
+        with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True, NIGHTOWL_APPROVED_SCRIPTS_ENABLED=False):
+            action = next(item for item in self.client.get(url).json()['actions'] if item['id'] == 'run_approved_script')
+            self.assertFalse(action['availability']['enabled'])
+            self.assertEqual(action['availability']['reason'], 'approved_scripts_disabled')
+        InventorySnapshot.objects.create(machine=self.endpoint, hostname=self.endpoint.hostname,
+            collected_at=timezone.now(), raw_payload={'snapshot_source': 'heartbeat',
+                'machine_id': self.endpoint.machine_id, 'agent_version': self.endpoint.agent_version,
+                'agent': {'capabilities': ['jobs_protocol_v2', capability(DEMO)]}})
+        with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True, NIGHTOWL_APPROVED_SCRIPTS_ENABLED=True):
+            action = next(item for item in self.client.get(url).json()['actions'] if item['id'] == 'run_approved_script')
+            self.assertTrue(action['availability']['enabled'])
+            self.assertEqual(action['availability']['available_scripts'], [DEMO.script_id])
+            automation = next(item for item in self.client.get(reverse('native-action-catalog-endpoint',
+                args=[self.endpoint.pk]) + '?mode=automation').json()['actions'] if item['id'] == 'run_approved_script')
+            self.assertTrue(automation['availability']['enabled'])
 
     def test_manual_job_parameters_are_validated_and_audited_from_the_catalog(self):
         url = reverse('api-endpoint-job-create', args=[self.endpoint.pk])

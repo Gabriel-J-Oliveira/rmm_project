@@ -274,7 +274,7 @@ internal static class JobRuntimeTests
             {
                 config.AllowedOperationalActions.Add("run_approved_script");
                 config.ApprovedScriptsEnabled = true;
-                config.AllowedScriptVersions.Add("environment_diagnostic:1");
+                config.AllowedScriptVersions.Add("connectivity_dns:2");
             }
             config.AgentToken=Environment.GetEnvironmentVariable("NIGHTOWL_TEST_TOKEN")!;
             config.MachineId=Environment.GetEnvironmentVariable("NIGHTOWL_TEST_MACHINE")!;
