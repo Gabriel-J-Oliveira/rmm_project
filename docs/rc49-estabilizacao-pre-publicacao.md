@@ -15,11 +15,15 @@ contexto privilegiado do timer de manutenção.
 O incremento fornece as units `deploy/systemd/nightowl-job-automation.service`
 e `.timer`. A unit oneshot usa o usuário restrito `nightowl`, o projeto em
 `/opt/nightowl` e a venv documentada; a instalação deve ser comparada às units
-efetivas do host antes de habilitar. O timer roda 60 segundos após o boot e
-agenda a rodada seguinte 30 segundos depois do término da anterior. Isso atende
-à validade mínima de 60 segundos das ocorrências e mantém, em geral, a latência
-de agendamento abaixo de um intervalo de 15 minutos. Não existe `Restart=` nem
-execução paralela pelo navegador, cron, manutenção ou agente.
+efetivas do host antes de habilitar. `TimeoutStartSec=570s` cobre a duração
+máxima de 480 segundos permitida pela descoberta AD, com 90 segundos de margem
+para a rodada, e permanece abaixo do lease de 600 segundos da sincronização.
+O teste de contrato da unit protege essa relação. O timer roda 60 segundos após
+o boot e agenda a rodada seguinte 30 segundos depois do término da anterior.
+Isso atende à validade mínima de 60 segundos das ocorrências e mantém, em
+geral, a latência de agendamento abaixo de um intervalo de 15 minutos. Não
+existe `Restart=` nem execução paralela pelo navegador, cron, manutenção ou
+agente.
 
 Antes de habilitar no futuro, o operador deve confirmar que nenhum cron, timer,
 unit ou invocador externo já chama `process_job_automations`. O timer novo vem
@@ -48,8 +52,15 @@ rodada possuir a lock, a chamada retorna `already_running` sem marcar falha.
 Cada rodada registra em `AutomationSchedulerHealth(key='jobs')` início,
 duração, status, contagens e falhas sistêmicas com códigos sanitizados. Falhas
 de itens permanecem parciais e não são convertidas em falhas sistêmicas. A
-análise de telemetria continua com seu próprio registro de saúde e circuit
-breaker.
+sincronização AD mantém seu próprio estado e snapshots: sucesso/incompleto,
+timestamp, código de erro e duração são derivados do snapshot mais recente; o
+último snapshot completo continua separado do resultado da tentativa mais
+recente. O diagnóstico read-only emite esse resumo em `ad_scope_sync_health`,
+sem expor conteúdo de diretório, GUIDs ou SIDs. A análise de telemetria continua
+com seu próprio registro de saúde e circuit breaker. A implementação de script
+library da 04G integrada na migration 0078 também passa pelo scheduler existente
+como ação tipada `run_approved_script`, com timeout resolvido da versão imutável;
+nenhum executor ou invocador paralelo foi adicionado.
 
 ## Windows Update — causa dos dois `DoesNotExist`
 
@@ -123,7 +134,9 @@ Proposta para decisão futura, sem expurgo nesta PR:
 | Auditoria | Política de compliance própria, preferencialmente arquivamento antes de descarte | Ator, alvo, autorização, mudanças e resultado |
 | Ocorrências, campanhas e históricos | Preservar snapshots e estados finais durante o prazo acordado; conservar indefinidamente o que sustenta auditoria | Identidade congelada, revisão/hash, tentativas, reconciliação e motivos |
 
-O próximo passo operacional é comparar as units empacotadas com o host, executar
-o diagnóstico em contexto autorizado e coletar o plano consolidado de CI depois
-da integração da biblioteca de scripts. Nenhuma dessas ações foi executada nesta
-PR.
+O grafo de migrations foi conferido após integrar a 04G: a folha é
+`0078_approved_script_library`, dependente da `0077`, sem migration nova nesta
+estabilização. Os gates da branch após sincronização cobrem a biblioteca de
+scripts e o scheduler integrado. O próximo passo operacional é comparar as
+units empacotadas com o host e executar o diagnóstico em contexto autorizado.
+Nenhuma dessas ações foi executada nesta PR.

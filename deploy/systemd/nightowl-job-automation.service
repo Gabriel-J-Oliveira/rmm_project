@@ -8,7 +8,9 @@ User=nightowl
 Group=nightowl
 WorkingDirectory=/opt/nightowl
 ExecStart=/opt/nightowl/.venv/bin/python3.13 manage.py process_job_automations --limit 20
-TimeoutStartSec=180s
+# AD discovery permits up to 480s; retain 90s for the rest of the bounded round
+# while staying below the AD scope lease (600s).
+TimeoutStartSec=570s
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true

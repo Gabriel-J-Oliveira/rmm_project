@@ -16,7 +16,8 @@ from django.db.migrations.executor import MigrationExecutor
 from django.db.models import Count, OuterRef, Subquery
 from django.utils import timezone
 
-from agents.models import AgentJob, AgentMachine, AutomationOccurrence, AutomationSchedulerHealth, InventorySnapshot
+from agents.models import (ADComputerScopeSnapshot, ADComputerScopeState, AgentJob, AgentMachine,
+                           AutomationOccurrence, AutomationSchedulerHealth, InventorySnapshot)
 
 
 SAFE_BOOLEAN_SETTINGS = (
@@ -202,6 +203,37 @@ def _scheduler_health():
         if row['last_success_at'] else None)} for row in rows]
 
 
+def _ad_scope_health(now):
+    state = ADComputerScopeState.objects.select_related('current_snapshot').filter(
+        pk=ADComputerScopeState.SCOPE_COMPUTERS).first()
+    latest = ADComputerScopeSnapshot.objects.order_by('-started_at', '-pk').first()
+    if state is None and latest is None:
+        return {'state_present': False, 'last_attempt_status': 'never_run'}
+
+    duration_ms = None
+    if latest and latest.completed_at:
+        duration_ms = max(0, int((latest.completed_at - latest.started_at).total_seconds() * 1000))
+    active = state.current_snapshot if state else None
+    return {
+        'state_present': state is not None,
+        'last_attempt_at': state.last_attempt_at if state else (latest.started_at if latest else None),
+        'seconds_since_attempt': (
+            max(0, int((now - state.last_attempt_at).total_seconds()))
+            if state and state.last_attempt_at else None),
+        'last_attempt_status': state.last_status if state else latest.status,
+        'last_error_code': state.last_error_code if state else '',
+        'latest_snapshot_status': latest.status if latest else None,
+        'latest_snapshot_error_code': latest.error_code if latest else '',
+        'latest_snapshot_started_at': latest.started_at if latest else None,
+        'latest_snapshot_completed_at': latest.completed_at if latest else None,
+        'latest_snapshot_duration_ms': duration_ms,
+        'lease_active': bool(state and state.lease_expires_at and state.lease_expires_at > now),
+        'active_snapshot_completed_at': active.completed_at if active else None,
+        'active_snapshot_expires_at': active.expires_at if active else None,
+        'active_snapshot_is_expired': bool(active and active.expires_at and active.expires_at <= now),
+    }
+
+
 def _fleet_agent_summary(now):
     latest = InventorySnapshot.objects.filter(
         machine_id=OuterRef('pk'), raw_payload__snapshot_source='heartbeat'
@@ -334,6 +366,7 @@ class Command(BaseCommand):
                 'systemd': _systemd_status(),
                 'external_invokers': _external_invokers(),
                 'scheduler_health': _scheduler_health(),
+                'ad_scope_sync_health': _ad_scope_health(now),
                 'fleet': _fleet_agent_summary(now),
                 'database': _database_table_stats(),
                 'jobs': _job_backlog(now),
