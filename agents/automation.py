@@ -2,6 +2,7 @@
 import math
 import json
 import uuid
+import time
 from datetime import datetime, timedelta, timezone as dt_timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -24,6 +25,7 @@ UTC = dt_timezone.utc
 # Telemetry analyses are heavier than enqueueing job occurrences. Keep a separate
 # hard cap so enabling both scheduler modes never doubles analysis work to `limit`.
 TELEMETRY_ANALYSIS_MAX_PER_ROUND = 5
+AUTOMATION_SCHEDULER_LOCK_ID = 74104905
 
 
 def authorize(user, permission='view_automationdefinition'):
@@ -269,7 +271,9 @@ def online(endpoint,now):
 
 
 def known_v2(endpoint):
-    heartbeat=InventorySnapshot.objects.filter(machine=endpoint,raw_payload__snapshot_source='heartbeat').order_by('-received_at').first()
+    heartbeat=InventorySnapshot.objects.filter(
+        machine=endpoint, raw_payload__snapshot_source='heartbeat'
+    ).order_by('-received_at', '-created_at', '-pk').first()
     raw=heartbeat.raw_payload if heartbeat else {}
     agent=raw.get('agent') if isinstance(raw.get('agent'),dict) else {}
     capabilities=agent.get('capabilities')
@@ -716,10 +720,111 @@ def cancel_occurrence(user, occurrence_id):
     return True
 
 
+def automation_scheduler_enabled():
+    """Whether any independently gated backend scheduler work is enabled."""
+    ad_config = getattr(settings, 'AD_AUTH_CONFIG', {}) or {}
+    return bool(
+        getattr(settings, 'NIGHTOWL_JOB_AUTOMATIONS_ENABLED', False)
+        or getattr(settings, 'NIGHTOWL_PERSISTED_TELEMETRY_ANALYSIS_SCHEDULER_ENABLED', False)
+        or (ad_config.get('ENABLED') and ad_config.get('COMPUTER_DISCOVERY_ENABLED'))
+    )
+
+
+def _try_automation_scheduler_lock():
+    """Use one PostgreSQL session lock to prevent overlapping backend rounds."""
+    if connection.vendor != 'postgresql':
+        return True
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_try_advisory_lock(%s)', [AUTOMATION_SCHEDULER_LOCK_ID])
+        return bool(cursor.fetchone()[0])
+
+
+def _release_automation_scheduler_lock():
+    if connection.vendor != 'postgresql':
+        return
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_unlock(%s)', [AUTOMATION_SCHEDULER_LOCK_ID])
+    except Exception:
+        # Closing the session releases a session-level lock. Do not hide the
+        # scheduler's original result when a connection is already unusable.
+        connection.close()
+
+
+def _record_scheduler_round_health(started_at, started_ns, *, result=None, error=None):
+    duration_ms = max(0, (time.monotonic_ns() - started_ns) // 1_000_000)
+    with transaction.atomic():
+        health, _ = AutomationSchedulerHealth.objects.select_for_update().get_or_create(key='jobs')
+        health.last_started_at = started_at
+        health.last_duration_ms = duration_ms
+        if error is not None:
+            health.last_attempt_status = 'failed'
+            health.consecutive_systemic_failures += 1
+            health.last_failure_class = 'database' if isinstance(error, OperationalError) else 'scheduler'
+            health.last_failure_code = ('database_operation_failed' if isinstance(error, OperationalError)
+                                        else 'scheduler_round_failed')
+        else:
+            result = result or {}
+            health.last_attempt_status = 'partial' if result.get('failed', 0) else 'completed'
+            health.processed = int(result.get('processed', 0))
+            health.failed = int(result.get('failed', 0))
+            if result.get('failed', 0):
+                # Endpoint/work-item failures are visible but do not count as
+                # consecutive systemic scheduler failures.
+                health.consecutive_systemic_failures = 0
+                health.last_failure_class = 'work_item'
+                health.last_failure_code = 'scheduler_round_partial_failure'
+            else:
+                health.last_success_at = timezone.now()
+                health.consecutive_systemic_failures = 0
+                health.last_failure_class = ''
+                health.last_failure_code = ''
+        health.save(update_fields=[
+            'last_started_at', 'last_duration_ms', 'last_attempt_status', 'processed', 'failed',
+            'last_success_at', 'consecutive_systemic_failures', 'last_failure_class', 'last_failure_code',
+        ])
+    return duration_ms
+
+
 def scheduler_round(now=None, limit=20, analysis_dry_run=False):
+    """Run one bounded round, with cross-process serialization on PostgreSQL."""
+    now = now or timezone.now()
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError('invalid_batch_limit')
+    jobs_enabled = getattr(settings, 'NIGHTOWL_JOB_AUTOMATIONS_ENABLED', False)
+    analysis_enabled = getattr(settings, 'NIGHTOWL_PERSISTED_TELEMETRY_ANALYSIS_SCHEDULER_ENABLED', False)
+    ad_config = getattr(settings, 'AD_AUTH_CONFIG', {}) or {}
+    ad_enabled = bool(ad_config.get('ENABLED') and ad_config.get('COMPUTER_DISCOVERY_ENABLED'))
+
+    # The explicit telemetry preview is its own read-only path and must never
+    # be represented as a general automation dry-run.
+    if analysis_dry_run or (not jobs_enabled and not ad_enabled):
+        return _scheduler_round_impl(now=now, limit=limit, analysis_dry_run=analysis_dry_run)
+
+    started_at = timezone.now()
+    started_ns = time.monotonic_ns()
+    acquired = _try_automation_scheduler_lock()
+    if not acquired:
+        return {'mode': 'already_running', 'processed': 0, 'failed': 0}
+    try:
+        try:
+            result = _scheduler_round_impl(now=now, limit=limit, analysis_dry_run=analysis_dry_run)
+        except Exception as error:
+            _record_scheduler_round_health(started_at, started_ns, error=error)
+            raise
+        health_result = result.pop('_scheduler_health', None)
+        _record_scheduler_round_health(started_at, started_ns, result=health_result or result)
+        return result
+    finally:
+        _release_automation_scheduler_lock()
+
+
+def _scheduler_round_impl(now=None, limit=20, analysis_dry_run=False):
     jobs_enabled = getattr(settings,'NIGHTOWL_JOB_AUTOMATIONS_ENABLED',False)
     analysis_enabled = getattr(settings,'NIGHTOWL_PERSISTED_TELEMETRY_ANALYSIS_SCHEDULER_ENABLED',False)
-    if not jobs_enabled and not analysis_enabled and not analysis_dry_run:
+    ad_config = getattr(settings, 'AD_AUTH_CONFIG', {}) or {}
+    ad_enabled = bool(ad_config.get('ENABLED') and ad_config.get('COMPUTER_DISCOVERY_ENABLED'))
+    if not jobs_enabled and not analysis_enabled and not ad_enabled and not analysis_dry_run:
         raise ValueError('scheduler_disabled')
     now=now or timezone.now()
     if type(limit) is not int or not 1<=limit<=100:
@@ -728,20 +833,28 @@ def scheduler_round(now=None, limit=20, analysis_dry_run=False):
         from .telemetry_persisted_analysis import scheduled_analysis_round
         analysis = scheduled_analysis_round(now=now, limit=limit, dry_run=True)
         return {'processed': 0, 'failed': 0, 'telemetry_analysis': analysis}
+    ad_scope_sync = {'status': 'disabled'}
+    if ad_enabled:
+        try:
+            from .ad_policy_scopes import synchronize_if_due
+            ad_scope_sync = synchronize_if_due(now)
+        except Exception:
+            # AD discovery is fail-closed for policy materialization, but must
+            # not prevent unrelated automation and telemetry work from progressing.
+            ad_scope_sync = {'status': 'failed', 'error_code': 'ad_scope_sync_failed'}
     if not jobs_enabled:
-        from .telemetry_persisted_analysis import scheduled_analysis_round
-        analysis = scheduled_analysis_round(
-            now=now, limit=min(limit, TELEMETRY_ANALYSIS_MAX_PER_ROUND))
-        return {'processed': analysis['processed'], 'failed': analysis['failed'],
-                'telemetry_analysis': analysis}
-    ad_scope_sync = {'status': 'not_configured'}
-    try:
-        from .ad_policy_scopes import synchronize_if_due
-        ad_scope_sync = synchronize_if_due(now)
-    except Exception:
-        # AD discovery is fail-closed for policy materialization, but must not
-        # prevent unrelated automation and telemetry work from progressing.
-        ad_scope_sync = {'status': 'failed', 'error_code': 'ad_scope_sync_failed'}
+        result = {'processed': 0, 'failed': int(ad_scope_sync.get('status') == 'failed'),
+                  'ad_scope_sync': ad_scope_sync,
+                  '_scheduler_health': {'processed': 0,
+                                        'failed': int(ad_scope_sync.get('status') == 'failed')}}
+        if analysis_enabled:
+            from .telemetry_persisted_analysis import scheduled_analysis_round
+            analysis = scheduled_analysis_round(
+                now=now, limit=min(limit, TELEMETRY_ANALYSIS_MAX_PER_ROUND))
+            result['processed'] += analysis['processed']
+            result['failed'] += analysis['failed']
+            result['telemetry_analysis'] = analysis
+        return result
     health,_=AutomationSchedulerHealth.objects.get_or_create(key='jobs')
     health.last_started_at=now
     health.save(update_fields=['last_started_at'])
@@ -832,10 +945,12 @@ def scheduler_round(now=None, limit=20, analysis_dry_run=False):
     if not failed:
         changes['last_success_at']=now
     AutomationSchedulerHealth.objects.filter(key='jobs').update(**changes)
-    result={'processed':processed,'failed':failed,
+    job_failed = failed + int(ad_scope_sync.get('status') == 'failed')
+    result={'processed':processed,'failed':job_failed,
             'ad_scope_sync': ad_scope_sync,
             'policy_occurrences_rechecked':waiting_policy_occurrences,
-            'restart_intents': restart_intents}
+            'restart_intents': restart_intents,
+            '_scheduler_health': {'processed': processed, 'failed': job_failed}}
     if analysis_enabled or analysis_dry_run:
         from .telemetry_persisted_analysis import scheduled_analysis_round
         analysis = scheduled_analysis_round(

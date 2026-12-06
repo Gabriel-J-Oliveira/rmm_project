@@ -65,6 +65,18 @@ class AutomationTests(AutomationFixture,TestCase):
         response=self.client.post(reverse('api-endpoint-job-create',args=[self.endpoint.pk]),{'job_type':'collect_logs'})
         self.assertEqual(response.status_code,201)
 
+    def test_latest_heartbeat_wins_when_received_timestamps_tie(self):
+        first = InventorySnapshot.objects.get(machine=self.endpoint,
+            raw_payload__snapshot_source='heartbeat')
+        later = InventorySnapshot.objects.create(
+            machine=self.endpoint, collected_at=self.now, received_at=first.received_at,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
+                         'agent_version': self.endpoint.agent_version,
+                         'agent': {'capabilities': []}},
+        )
+        self.assertGreaterEqual(later.created_at, first.created_at)
+        self.assertFalse(known_v2(self.endpoint))
+
     def test_future_and_restart_idempotent_occurrence(self):
         definition=self.define()
         scheduler_round(now=self.now)

@@ -15,6 +15,21 @@ Também faltam evidências externas ao repositório: estado real das migrations 
 
 O NO-GO é para **congelamento/publicação como RC49 pronta**. O código integrado e os testes sintéticos não habilitam funcionalidades: os defaults operacionais permanecem fail-closed. A publicação só deve avançar depois dos bloqueios e critérios de GO da seção 11.
 
+### Acompanhamento após a base auditada
+
+Esta auditoria registra o estado da main `b30f178...` como fotografia histórica.
+Depois da integração da PR #104, a main avançou para `17773a3...` e recebeu a
+biblioteca de scripts aprovada (migration 0078, dependente de 0077). A PR #105
+adiciona um invocador systemd dedicado, ainda desabilitado até instalação e
+ativação autorizadas, e cobre a integração do scheduler com `run_approved_script`.
+Ela também corrige os dois testes Windows Update: o fixture produzia heartbeats
+com `received_at` empatado e capabilities divergentes, e a ordenação agora usa
+`created_at`/PK como desempate. As conclusões A-01/A-02 descrevem corretamente a
+base original; a confirmação final destas correções depende do CI consolidado da
+PR #105 sobre a main que contém 0078. Os dados operacionais de A-03, limites e
+retenção de A-05/A-06 e intermitências históricas de A-08 continuam pendentes de
+medição ou homologação fora deste repositório.
+
 ## 2. Escopo e método
 
 Incluído:
