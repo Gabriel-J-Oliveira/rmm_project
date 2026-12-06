@@ -1,0 +1,42 @@
+{
+  "schema": 2,
+  "version": "1.1.0",
+  "commit": "b9ab22b52948daf36d95e78d184d558eedc29006",
+  "skills": {
+    "motion-design": {
+      "agents/openai.yaml": "4cedf9be9145d8bfe17c84148419212f08ce90fc2d05394154eb25838b9b309e",
+      "references/motion-brief.md": "0d102bebf848b344b6566c0e09be4ca4cf0d60e7ee64d8af77490ec1ab2786ae",
+      "references/research-sources.md": "805d8bb9b9a4630186be847ffe62b05403b5721360a5d7c24f3bafa2e4b7247e",
+      "SKILL.md": "64ebf28bc4054652cf4cdc416e190ed14d2347fc1016280888b0902f1180aa9c"
+    },
+    "motion-engineering": {
+      "agents/openai.yaml": "6f29fd607aafa087063114f5a9df77b5b896e87faab06ac281a13a16a3a58c9a",
+      "references/implementation-notes.md": "c69f533c891223798cf7d328808e7829b08e76097d4af75e2587e01033ebd838",
+      "SKILL.md": "18a9981d6595513cc7e7c1e6ba0ffa45f014ef7605361a8cdc22392553dd7cb8"
+    },
+    "motion-review": {
+      "agents/openai.yaml": "bc6ad8111ba72f6fc3d0b699c3f195cdac3d8cb30b247665f254a17beee0cb02",
+      "references/review-checklist.md": "8242d59540919791a8157a2e4594d9b271afe96bd072586541dfc9f6f969f61e",
+      "SKILL.md": "d4ead7cc38b1922eecc33855876b82d15db44842993459f7cc653db57202f795"
+    }
+  },
+  "external_skills": {
+    "fixing-motion-performance": {
+      "source": {
+        "repository": "ibelick/skills",
+        "path": "skills/fixing-motion-performance",
+        "commit": "aa3806d9817883d1c9d7a0a31d14d22d2da06571",
+        "url": "https://github.com/ibelick/skills/tree/aa3806d9817883d1c9d7a0a31d14d22d2da06571/skills/fixing-motion-performance"
+      },
+      "license": {
+        "spdx": "MIT",
+        "file": "LICENSE",
+        "copyright": "Julien Thibeaut"
+      },
+      "files": {
+        "LICENSE": "c615621c4cc1676ccde194e7a01b6469ba477780251bd71e007fc473a49c2c2b",
+        "SKILL.md": "0a2d654902bc04263ce68c8c02967ef03f17b482e855360a5463211d99d7baa9"
+      }
+    }
+  }
+}

@@ -2,3 +2,5 @@
 agents/approved_scripts/*.ps1 text eol=lf
 # Preserve npm package bytes for the checked-in VT integrity manifest.
 static/vendor/xterm/* -text
+.agents/skills/** text eol=lf
+.agents/controlsul-ai-toolkit.lock.json text eol=lf

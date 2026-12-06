@@ -1,0 +1,5 @@
+interface:
+  display_name: "Motion Review"
+  short_description: "Audit motion quality, access, and performance"
+policy:
+  allow_implicit_invocation: true
