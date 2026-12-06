@@ -1,0 +1,5 @@
+interface:
+  display_name: "Motion Design"
+  short_description: "Plan and choreograph intentional interface motion"
+policy:
+  allow_implicit_invocation: true
