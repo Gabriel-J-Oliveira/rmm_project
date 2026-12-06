@@ -10,6 +10,7 @@ This change establishes a repository-local `nightowl-design-system` Skill and up
 - The three existing shared Skills remain installed: `motion-design`, `motion-engineering`, and `motion-review`.
 - Added external `fixing-motion-performance`, pinned in `.agents/controlsul-ai-toolkit.lock.json` to `ibelick/skills`, path `skills/fixing-motion-performance`, commit `aa3806d9817883d1c9d7a0a31d14d22d2da06571`, MIT license.
 - Toolkit sync/check uses the official `scripts/sync_skills.py`; do not hand-edit lock hashes.
+- `.gitattributes` pins project Skills and the consumer lock to LF so SHA-256 validation survives Windows checkouts with `core.autocrlf=true`.
 - GSAP assessment: no GSAP usage or general animation package was found in the inspected frontend. Do not install `gsap-core`, `gsap-timeline`, `gsap-plugins`, or `gsap-performance` until the project actually adopts GSAP or a task specifically requires it. No animation dependency was added.
 
 ## NightOwl Design System Skill
