@@ -30,15 +30,16 @@ Do not update the consumer lock implicitly when updating the toolkit. Review a r
 
 ## Skill opportunities
 
-These are candidates for later, task-specific guidance, not Skills created in 08A:
+The `nightowl-design-system` candidate below was implemented in Harness Engineering 09A. Other entries remain candidates for later, task-specific guidance:
 
-- **`nightowl-design-system`:** tokens, themes, templates, components, icon usage, responsive patterns, and visual regression conventions.
 - **`rmm-architecture`:** Django app boundaries, API/service layering, endpoint identity, permissions, audit, jobs, migrations, and release constraints.
 - **`windows-agent-engineering`:** .NET service/Tray/updater boundaries, capabilities, IPC, Windows identity/session rules, signing, and agent test harnesses.
 - **`policies-and-campaigns`:** rollout, execution policies, campaign snapshots, reconciliation, locking, retries, and PostgreSQL concurrency contracts.
 - **`endpoint-diagnostics`:** evidence quality, freshness, identity binding, safe diagnostics, and distinction between negative, failed, and indeterminate results.
 
 Create a future Skill only when repeated work reveals stable guidance not already covered by authoritative project documentation. Keep operational secrets and environment-specific values out of Skills.
+
+See [`docs/harness-engineering-09a.md`](harness-engineering-09a.md) for the NightOwl Design System Skill and Toolkit v1.1.0 consumer update.
 
 ## Boundaries
 

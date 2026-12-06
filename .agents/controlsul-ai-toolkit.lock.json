@@ -1,7 +1,7 @@
 {
-  "schema": 1,
-  "version": "1.0.0",
-  "commit": "5c1c8fd4d5dd96df92cc37d3b0cc86253e910420",
+  "schema": 2,
+  "version": "1.1.0",
+  "commit": "b9ab22b52948daf36d95e78d184d558eedc29006",
   "skills": {
     "motion-design": {
       "agents/openai.yaml": "4cedf9be9145d8bfe17c84148419212f08ce90fc2d05394154eb25838b9b309e",
@@ -18,6 +18,25 @@
       "agents/openai.yaml": "bc6ad8111ba72f6fc3d0b699c3f195cdac3d8cb30b247665f254a17beee0cb02",
       "references/review-checklist.md": "8242d59540919791a8157a2e4594d9b271afe96bd072586541dfc9f6f969f61e",
       "SKILL.md": "d4ead7cc38b1922eecc33855876b82d15db44842993459f7cc653db57202f795"
+    }
+  },
+  "external_skills": {
+    "fixing-motion-performance": {
+      "source": {
+        "repository": "ibelick/skills",
+        "path": "skills/fixing-motion-performance",
+        "commit": "aa3806d9817883d1c9d7a0a31d14d22d2da06571",
+        "url": "https://github.com/ibelick/skills/tree/aa3806d9817883d1c9d7a0a31d14d22d2da06571/skills/fixing-motion-performance"
+      },
+      "license": {
+        "spdx": "MIT",
+        "file": "LICENSE",
+        "copyright": "Julien Thibeaut"
+      },
+      "files": {
+        "LICENSE": "c615621c4cc1676ccde194e7a01b6469ba477780251bd71e007fc473a49c2c2b",
+        "SKILL.md": "0a2d654902bc04263ce68c8c02967ef03f17b482e855360a5463211d99d7baa9"
+      }
     }
   }
 }

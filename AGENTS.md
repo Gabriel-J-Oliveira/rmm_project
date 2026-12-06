@@ -37,3 +37,4 @@ Scale validation to risk: documentation/tooling changes need integrity and diff 
 - Deployment boundaries: [`docs/deploy-RC49.md`](docs/deploy-RC49.md)
 - Agent architecture: [`NightOwl.Agent.Windows/README.md`](NightOwl.Agent.Windows/README.md)
 - Harness foundation inventory: [`docs/harness-engineering-08a.md`](docs/harness-engineering-08a.md)
+- NightOwl design system Skill and Toolkit adoption: [`docs/harness-engineering-09a.md`](docs/harness-engineering-09a.md)
