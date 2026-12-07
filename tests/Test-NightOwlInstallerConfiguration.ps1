@@ -48,6 +48,9 @@ foreach ($version in @('upgrade', 'downgrade', 'reinstall')) {
             throw "Operational continuity failed for ${version}: $key"
         }
     }
+    if (@($persisted.allowedJobTypes).Count -ne 1 -or $persisted.allowedJobTypes[0] -ne 'ping') {
+        throw "Lifecycle merge widened the administrator job allowlist for ${version}"
+    }
 }
 foreach ($key in @('telemetryMode','telemetryWindowMaxBytes','telemetryWindowMaxAgeHours','jobSignalSeconds','futureSetting','serverBaseUrl','heartbeatUrl','softwareCatalogSha256')) {
     if ($merged[$key] -ne $existing.$key) { throw "Explicit setting lost: $key" }
@@ -64,5 +67,9 @@ $contract = (($merged | ConvertTo-Json -Depth 8 -Compress) | & $exe --installer-
 if ($LASTEXITCODE -ne 0 -or $contract.telemetryMode -ne 'continuous' -or $contract.jobSignalSeconds -ne 7 -or
     $contract.telemetryWindowMaxBytes -ne 2097152 -or @($contract.allowedJobTypes).Count -ne 1 -or
     $contract.intervals.heartbeatSeconds -ne 125 -or $contract.softwareInstallEnabled -or -not $contract.futureSettingPreserved) { throw 'Actual .NET configuration loader changed the installer contract' }
+$emptyAllowlist = [pscustomobject]@{ configMigrationVersion = 6; allowedJobTypes = @() }
+$emptyMerged = Merge-AgentRuntimeConfig (New-GeneratedConfig) $emptyAllowlist
+$emptyContract = (($emptyMerged | ConvertTo-Json -Depth 8 -Compress) | & $exe --installer-config-contract) | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or @($emptyContract.allowedJobTypes).Count -ne 0) { throw 'Actual .NET configuration loader widened an explicitly empty administrator allowlist' }
 if ($ast.Extent.Text.IndexOf('$preservedConfig = Read-JsonFile $configPath') -gt $ast.Extent.Text.IndexOf('$sourcePath = Download-AgentPackage')) { throw 'Existing server/config must be resolved before download' }
 Write-Output 'PASS installer configuration: clean/update equivalence, preserved explicit policy/identity authority, routes, legacy opt-out and actual .NET loader.'
