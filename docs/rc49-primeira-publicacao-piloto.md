@@ -1,7 +1,7 @@
 # RC49 — Preparação da primeira publicação piloto
 
-Data da revisão: 07/12/2026  
-Main de código avaliada: `fe6b1ac918a049428e43052fa26d16025bf366f6` (inclui o merge Harness Engineering #106).  
+Data da revisão: 07/12/2026
+Main de código avaliada: `fe6b1ac918a049428e43052fa26d16025bf366f6` (inclui o merge Harness Engineering #106).
 Este documento é um plano e um registro de evidências. **Não autoriza deploy, migration operacional, alteração de flags, publicação/rollout de agente ou operação em endpoint.**
 
 ## Conclusão executiva
@@ -103,3 +103,26 @@ Para uma habilitação futura de piloto, registrar uma matriz por módulo: flag 
 | Produção | NO-GO para execução neste documento | Nenhum deploy, migration, alteração de configuração ou endpoint foi tocado |
 
 Referências: [deploy-RC49](deploy-RC49.md), [Estabilização pré-publicação](rc49-estabilizacao-pre-publicacao.md), [roadmap RC49](nightowl-visao-produto-roadmap-rc49.md), [publicação do agente](nightowl_agent_release_publishing.md), [CI de releases](nightowl_agent_release_ci.md), [confiança de release](nightowl_agent_release_trust.md).
+
+
+### Comandos de conferência adicionais para a janela autorizada
+
+Confirmar o registro da versão, sem alterar o catálogo:
+
+```bash
+sudo -u nightowl /opt/nightowl/.venv/bin/python3.13 manage.py shell -c "from agents.models import AgentRelease; print(list(AgentRelease.objects.filter(version='0.1.1.0-rc50').values('version','channel','status')))"
+```
+
+Somente se o catálogo confirmar ausência, o SHA `main` continuar sendo o alvo autorizado e o environment estiver completo, o operador poderá disparar manualmente o workflow oficial. Estes comandos **não foram executados**:
+
+```powershell
+gh workflow run .github/workflows/nightowl-agent-release.yml --ref main `
+  -f version=0.1.1.0-rc50 -f channel=development `
+  -f validate_only=true -f dry_run=false -f skip_tests=false
+# Após ValidateOnly aprovado e aprovação do environment:
+gh workflow run .github/workflows/nightowl-agent-release.yml --ref main `
+  -f version=0.1.1.0-rc50 -f channel=development `
+  -f validate_only=false -f dry_run=true -f skip_tests=false
+```
+
+Para a janela backend, os comandos de leitura acima precedem qualquer ação. A execução efetiva de `migrate` e `collectstatic` deve usar o checkout, settings, usuário, storage e caminho de staging validados; o comando de produção não deve ser improvisado a partir deste documento. Depois de confirmar as units e a topologia reais, a reinicialização coordenada prevista é de `nightowl.service` e `nightowl-terminal.service`. Reiniciar pode desconectar uma sessão durante o corte, portanto drenar/avisar primeiro; não desabilitar persistentemente a funcionalidade nem alterar seu estado configurado.
