@@ -7,12 +7,15 @@
 {% block styles %}
 <link rel="stylesheet" href="{% static 'css/endpoint_actions_jobs.css' %}?v=rc47-hotfix-47-1">
 <link rel="stylesheet" href="{% static 'css/endpoint_services.css' %}?v=services-v3-r48-1">
+<link rel="stylesheet" href="{% static 'css/endpoint_windows_update.css' %}?v=rc49-04c-1">
+<link rel="stylesheet" href="{% static 'css/endpoint_disk_cleanup.css' %}?v=rc49-04d-1">
 {% if winrm_observability_available %}<link rel="stylesheet" href="{% static 'css/endpoint_winrm.css' %}">{% endif %}
 {% if terminal_available or terminal_admin_auth_available %}
 <link rel="stylesheet" href="{% static 'vendor/xterm/xterm.css' %}">
 <link rel="stylesheet" href="{% static 'css/endpoint_terminal.css' %}">
 {% endif %}
 <link rel="stylesheet" href="{% static 'css/endpoint_detail_refinement.css' %}?v=rc47-05-04b-2">
+<link rel="stylesheet" href="{% static 'css/endpoint_printer_inventory.css' %}?v=rc49-08a-1">
 {% if can_view_physical_assets %}<link rel="stylesheet" href="{% static 'css/endpoint_asset_records.css' %}?v=rc49-01a-1">{% endif %}
 {% endblock %}
 
@@ -44,6 +47,7 @@
         <div class="endpoint-ops-actions">
             <button class="copy-btn" type="button" data-copy="{{ endpoint.hostname }}"><i data-lucide="copy"></i>Hostname</button>
             <button class="copy-btn" type="button" data-copy="{{ primary_ip|default:'' }}"><i data-lucide="clipboard"></i>IP</button>
+            <button class="copy-btn" type="button" data-disk-cleanup-open disabled><i data-lucide="hard-drive-download"></i>Limpeza de disco</button>
             <a class="copy-btn link-btn" href="{% url 'tickets:create' %}?endpoint={{ endpoint.id }}"><i data-lucide="ticket"></i>Criar chamado</a>
         </div>
 
@@ -216,6 +220,55 @@
             </article>
         </div>
 
+        <section class="panel endpoint-dense-card printer-inventory" data-printer-inventory
+                 data-api-url="{% url 'printer-inventory' endpoint.id %}"
+                 data-can-refresh="{{ can_request_printer_inventory|yesno:'yes,no' }}">
+            <header class="printer-inventory__header">
+                <div><h2><i data-lucide="printer"></i>Impressoras</h2><p>Filas, drivers, portas e estado. O inventário não inclui conteúdo nem histórico de impressão.</p></div>
+                {% if can_request_printer_inventory %}<button type="button" class="printer-inventory__refresh" data-printer-refresh disabled><i data-lucide="refresh-ccw"></i>Atualizar inventário</button>{% endif %}
+            </header>
+            {% if can_manage_printer_operations %}
+            <div class="printer-operations" data-printer-operations
+                 data-api-url="{% url 'printer-operation-create' endpoint.id %}"
+                 data-endpoint-id="{{ endpoint.id }}" data-machine-id="{{ endpoint.machine_id }}">
+                <h3>Operações autorizadas</h3>
+                <p class="printer-inventory__scope-note">Operações usam a revisão aprovada do perfil e atuam somente neste endpoint. Alterações externas, filas gerenciadas por GPO e escopo de usuário não são contornados.</p>
+                <p class="printer-inventory__scope-note">Atualizar, reparar e remover exigem registro local de propriedade NightOwl. Filas UNC podem permanecer pendentes até o próximo logon; esse estado não confirma a mudança na sessão do usuário.</p>
+                <div class="printer-operations__controls">
+                    <label>Perfil aprovado<select data-printer-profile><option value="">Carregando perfis disponíveis…</option></select></label>
+                    <label>Operação<select data-printer-operation><option value="verify">Verificar</option><option value="install">Instalar</option><option value="update">Atualizar</option><option value="repair">Reparar</option><option value="remove">Remover</option></select></label>
+                    <button type="button" data-printer-operate disabled>Continuar</button>
+                </div>
+                <p class="printer-operations__status" data-printer-operation-status role="status" aria-live="polite">Consultando elegibilidade do agente…</p>
+            </div>
+            {% endif %}
+            {% if printer_inventory_preview %}
+            <p class="printer-inventory__message">Inventário real de impressoras indisponível no modo de visualização. Nenhuma fila demonstrativa é apresentada.</p>
+            {% elif not can_view_printer_inventory %}
+            <p class="printer-inventory__message">Sem permissão para consultar o inventário de impressoras.</p>
+            {% else %}
+            <p class="printer-inventory__message" data-printer-message role="status" aria-live="polite">
+                {% if printer_inventory %}
+                    {% if printer_inventory.collection_status == 'identity_mismatch' %}A identidade do endpoint mudou após esta coleta. O inventário anterior não é apresentado como atual; solicite uma nova coleta.{% elif printer_inventory.collection_status == 'not_present' %}Coleta concluída: nenhuma fila de impressão configurada.{% elif printer_inventory.collection_status == 'unavailable' %}A fonte de inventário estava indisponível na última coleta.{% elif printer_inventory.collection_status == 'failed' %}A última coleta falhou ({{ printer_inventory.error_code|default:'sem código detalhado' }}).{% elif printer_inventory.collection_status == 'partial' %}Coleta parcial: {{ printer_inventory.printers|length }} de {{ printer_inventory.total_printers }} filas. {{ printer_inventory.error_code|default:'informações incompletas' }}{% else %}{{ printer_inventory.printers|length }} filas coletadas.{% endif %}
+                {% else %}Inventário de impressoras ainda não coletado.{% endif %}
+                {% if printer_inventory_collected_at %}<span data-printer-collected-at>Última coleta: {{ printer_inventory_collected_at|date:'d/m/Y H:i:s' }}{% if printer_inventory_stale %} · Dados antigos (mais de 7 dias){% endif %}</span>{% endif %}
+            </p>
+            <p class="printer-inventory__scope-note">Escopo da coleta: contexto de serviço da máquina. Filas visíveis somente na sessão interativa do usuário não são consultadas; sua ausência aqui não significa que o usuário não tenha impressoras. Esta etapa não usa impersonação.</p>
+            <div class="printer-inventory__facts" data-printer-facts>
+                {% if printer_inventory %}<span>Spooler: <strong>{{ printer_inventory.spooler.status|default:'desconhecido' }}</strong></span><span>Contexto: <strong>máquina</strong></span><span>Impressora padrão: <strong>indisponível no contexto de serviço</strong></span>{% endif %}
+            </div>
+            <div class="printer-inventory__table-wrap"><table><thead><tr><th>Fila</th><th>Tipo e compartilhamento</th><th>Driver</th><th>Porta</th><th>Estado</th><th>Origem comprovada</th></tr></thead><tbody data-printer-rows>
+                {% if printer_inventory %}{% for printer in printer_inventory.printers %}<tr>
+                    <td><strong>{{ printer.name|default:'-' }}</strong>{% if printer.share_name %}<small>Compartilhamento: {{ printer.share_name }}</small>{% endif %}</td>
+                    <td>{% if printer.queue_type == 'local' %}Fila local{% elif printer.queue_type == 'local_shared' %}Fila local compartilhada{% elif printer.queue_type == 'remote_connection' %}Conexão com servidor remoto{% elif printer.queue_type == 'shared' %}Compartilhamento (origem legada não especificada){% else %}Origem indisponível{% endif %}{% if printer.server %}<small>Servidor: {{ printer.server }}</small>{% endif %}</td>
+                    <td>{{ printer.driver.name|default:'-' }}<small>Versão: {{ printer.driver.version|default:'indisponível' }} · {{ printer.driver.architecture|default:'arquitetura indisponível' }}</small></td>
+                    <td>{{ printer.port.name|default:'-' }}<small>{{ printer.port.protocol|default:'Protocolo indisponível' }} · {{ printer.port.address|default:'Endereço indisponível' }}</small></td>
+                    <td>{{ printer.queue_status|default:'desconhecido' }}</td><td>Máquina · GPO: {{ printer.gpo_origin|default:'não comprovada' }}</td>
+                </tr>{% endfor %}{% endif %}
+            </tbody></table><p class="printer-inventory__empty" data-printer-empty {% if printer_inventory.printers %}hidden{% endif %}>Nenhuma fila armazenada para este endpoint.</p></div>
+            {% endif %}
+        </section>
+
         <section class="panel endpoint-dense-card endpoint-disk-panel">
             <header><h2><i data-lucide="hard-drive"></i>Discos</h2></header>
             <div class="endpoint-disk-table">
@@ -344,6 +397,12 @@
     {% endif %}
 
     <section class="endpoint-tab-panel endpoint-actions-tab" data-endpoint-tab-panel="tasks" hidden>
+        <section class="panel endpoint-restart-history" data-restart-history aria-labelledby="endpoint-restart-history-title">
+            <header><div><h2 id="endpoint-restart-history-title">Reinicializa&ccedil;&otilde;es</h2>
+                <p>Hist&oacute;rico, aprova&ccedil;&otilde;es e reconcilia&ccedil;&atilde;o deste endpoint.</p></div>
+                <button type="button" data-restart-history-refresh>Atualizar hist&oacute;rico</button></header>
+            <ol data-restart-history-list aria-live="polite"><li>Selecione a aba para consultar o hist&oacute;rico.</li></ol>
+        </section>
         <div class="endpoint-actions-jobs-layout">
             <div class="endpoint-actions-column">
                 <section class="panel endpoint-dense-card endpoint-quick-actions-card" aria-labelledby="endpoint-quick-actions-title">
@@ -458,6 +517,14 @@
     </header>
     <div class="event-drawer-body" data-endpoint-drawer-body></div>
 </aside>
+<dialog class="endpoint-windows-update-dialog" data-windows-update-dialog aria-labelledby="windows-update-title" aria-describedby="windows-update-status">
+  <div class="endpoint-windows-update-frame">
+    <header><div><span>Windows Update · origem definida pelas políticas do Windows</span><h2 id="windows-update-title">Atualizações autorizadas</h2><p>{{ endpoint.hostname|default:'Endpoint' }}</p></div><button type="button" data-windows-update-close aria-label="Fechar">×</button></header>
+    <p data-windows-update-status id="windows-update-status" role="status" aria-live="polite">A consulta ainda não foi iniciada.</p>
+    <div data-windows-update-content></div>
+    <footer><span>Drivers, upgrades, previews e opcionais são excluídos. O NightOwl não reinicia o endpoint.</span><button type="button" data-windows-update-close>Fechar</button></footer>
+  </div>
+</dialog>
 <dialog class="endpoint-services-dialog" data-service-manager-dialog aria-labelledby="endpoint-services-title" aria-describedby="endpoint-services-status">
   <div class="endpoint-services-frame">
     <header class="endpoint-services-header">
@@ -493,6 +560,14 @@
   </div>
 </dialog>
 <div id="install-credential-host"></div>
+<dialog class="endpoint-disk-cleanup-dialog" data-disk-cleanup-dialog aria-labelledby="disk-cleanup-title" aria-describedby="disk-cleanup-status">
+    <div class="endpoint-disk-cleanup-frame">
+        <header><div><span>Manutenção nativa · escopo fechado</span><h2 id="disk-cleanup-title">Limpeza de disco</h2><p>{{ endpoint.hostname|default:'Endpoint' }}</p></div><button type="button" data-disk-cleanup-close aria-label="Fechar">×</button></header>
+        <p id="disk-cleanup-status" data-disk-cleanup-status role="status" aria-live="polite">Verificando autorização e capability.</p>
+        <div data-disk-cleanup-content></div>
+        <footer><span>A prévia é uma estimativa. Downloads, documentos, aplicações, WinSxS, restauração do sistema e cache do Windows Update não são incluídos.</span><button type="button" data-disk-cleanup-close>Fechar</button></footer>
+    </div>
+</dialog>
 {% if endpoint_detail_payload %}
 {{ endpoint_detail_payload|json_script:"endpoint-detail-real-payload" }}
 {% endif %}
@@ -518,10 +593,16 @@
 <script src="{% static 'js/nightowl_operational.js' %}"></script>
 <script src="{% static 'js/endpoint_monitoring.js' %}?v=telemetry-management-3"></script>
 <script src="{% static 'js/job_display.js' %}"></script>
+<script src="{% static 'js/native_action_form.js' %}"></script>
+<script src="{% static 'js/approved_script_forms.js' %}?v=rc49-04g-1"></script>
 <script src="{% static 'js/install_batch_client.js' %}?v=rc49-01b-removal-2"></script>
 <script src="{% static 'js/endpoint_detail.js' %}?v=rc47-04b-endpoint-policies-2-service-controls-1-rc49-downgrade-1-rc49-removal-2"></script>
 <script src="{% static 'js/endpoint_services.js' %}?v=services-v3-r48-1"></script>
-<script src="{% static 'js/endpoint_approved_scripts.js' %}?v=pilot-scope-1"></script>
+<script src="{% static 'js/endpoint_windows_update.js' %}?v=rc49-04c-1"></script>
+<script src="{% static 'js/endpoint_disk_cleanup.js' %}?v=rc49-04d-1"></script>
+<script src="{% static 'js/endpoint_printer_inventory.js' %}?v=rc49-08a-1"></script>
+{% if can_manage_printer_operations %}<script src="{% static 'js/endpoint_printer_operations.js' %}?v=rc49-08c-1"></script>{% endif %}
+<script src="{% static 'js/endpoint_approved_scripts.js' %}?v=rc49-04g-1"></script>
 <script src="{% static 'js/endpoint_live.js' %}?v=rc47-hotfix-47-1"></script>
 {% if can_view_physical_assets %}<script src="{% static 'js/endpoint_asset_records.js' %}?v=rc49-01b-2"></script>{% endif %}
 {% endblock %}

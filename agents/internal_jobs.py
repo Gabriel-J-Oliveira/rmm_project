@@ -6,7 +6,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from config.authz import is_nightowl_technical_user
-from .models import AgentMachine, AgentJob, InventorySnapshot, AuditEvent
+from .models import AgentMachine, AgentJob, InventorySnapshot, AuditEvent, SoftwarePackageOperation
 from .services import create_audit_event
 from .service_collection_policy import service_collection_endpoint_allowed
 
@@ -14,6 +14,11 @@ SOFTWARE_OPERATION_CAPABILITIES = {
     'install': 'software_msi_install:1',
     'update': 'software_msi_update:1',
     'uninstall': 'software_msi_uninstall:1',
+}
+SOFTWARE_EXE_OPERATION_CAPABILITIES = {
+    'install': 'software_exe_install:1',
+    'update': 'software_exe_update:1',
+    'uninstall': 'software_exe_uninstall:1',
 }
 
 
@@ -92,6 +97,14 @@ def validate_internal_payload(kind, value):
             type(limit) is not int or not 1<=limit<=100 or type(details) is not bool):
             raise ValueError('invalid_service_query')
         return {'names':names,'limit':limit,'include_details':details}
+    if kind == 'collect_printers':
+        if set(value) != {'schema_version', 'endpoint_machine_id'}:
+            raise ValueError('invalid_fields')
+        if (type(value.get('schema_version')) is not int or value['schema_version'] != 1
+                or not isinstance(value.get('endpoint_machine_id'), str)
+                or not 1 <= len(value['endpoint_machine_id']) <= 255):
+            raise ValueError('invalid_printer_inventory_query')
+        return dict(value)
     if kind == 'install_software':
         if value.get('schema_version') == 2:
             allowed = {
@@ -119,12 +132,78 @@ def validate_internal_payload(kind, value):
         if value['package_id'] not in getattr(settings,'NIGHTOWL_APPROVED_SOFTWARE_IDS',()):
             raise ValueError('package_not_approved')
         return dict(value)
+    if kind == 'sync_software_publisher_policy':
+        if set(value) != {'schema_version', 'revision_id', 'sequence', 'policy_sha256', 'envelope'}:
+            raise ValueError('invalid_fields')
+        try:
+            import uuid
+            parsed_revision = str(uuid.UUID(value['revision_id']))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError('invalid_policy_revision') from None
+        envelope = value.get('envelope')
+        if (type(value.get('schema_version')) is not int or value['schema_version'] != 1
+                or parsed_revision != value['revision_id']
+                or type(value.get('sequence')) is not int or value['sequence'] < 1
+                or not re.fullmatch(r'[0-9a-f]{64}', str(value.get('policy_sha256', '')))
+                or not isinstance(envelope, dict) or set(envelope) != {'key_id', 'algorithm', 'payload', 'policy_sha256', 'signature'}
+                or envelope.get('algorithm') != 'rsa-pss-sha256'
+                or envelope.get('policy_sha256') != value['policy_sha256']
+                or not isinstance(envelope.get('key_id'), str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,100}', envelope['key_id'])
+                or not isinstance(envelope.get('signature'), str) or len(envelope['signature']) > 2048
+                or not isinstance(envelope.get('payload'), dict)):
+            raise ValueError('invalid_publisher_policy')
+        payload = envelope['payload']
+        from django.utils.dateparse import parse_datetime
+        target = payload.get('target')
+        publishers = payload.get('publishers')
+        issued = parse_datetime(payload.get('issued_at', '')) if isinstance(payload.get('issued_at'), str) else None
+        expires = parse_datetime(payload.get('expires_at', '')) if isinstance(payload.get('expires_at'), str) else None
+        seen = set()
+        if (set(payload) != {'schema_version', 'purpose', 'sequence', 'target', 'issued_at', 'expires_at', 'publishers'}
+                or payload.get('purpose') != 'nightowl.software-publisher-trust-policy'
+                or payload.get('schema_version') != 1 or payload.get('sequence') != value['sequence']
+                or not isinstance(target, dict) or set(target) != {'endpoint_uuid', 'machine_id'}
+                or not re.fullmatch(r'[0-9a-f-]{36}', str(target.get('endpoint_uuid', '')))
+                or not isinstance(target.get('machine_id'), str) or not 1 <= len(target['machine_id']) <= 255
+                or not issued or not timezone.is_aware(issued) or not expires or not timezone.is_aware(expires)
+                or expires <= issued or expires - issued > timedelta(hours=24)
+                or not isinstance(publishers, list) or len(publishers) > 256):
+            raise ValueError('invalid_publisher_policy')
+        for entry in publishers:
+            operations = entry.get('operations') if isinstance(entry, dict) else None
+            if (not isinstance(entry, dict) or set(entry) != {'certificate_sha256', 'operations'}
+                    or not re.fullmatch(r'[0-9a-f]{64}', str(entry.get('certificate_sha256', '')))
+                    or not isinstance(operations, list) or not operations
+                    or any(not isinstance(operation, str) for operation in operations)
+                    or len(operations) != len(set(operations))
+                    or set(operations) - {'msi:install','msi:update','msi:uninstall','exe:install','exe:update','exe:uninstall'}
+                    or entry['certificate_sha256'] in seen):
+                raise ValueError('invalid_publisher_policy')
+            seen.add(entry['certificate_sha256'])
+        return dict(value)
     raise ValueError('unsupported_internal_job')
 
 
 def required_internal_capability(kind, payload):
+    if kind == 'collect_printers':
+        return 'collect_printer_inventory:1'
+    if kind == 'sync_software_publisher_policy':
+        return 'software_publisher_policy_sync:1'
     if kind == 'install_software' and isinstance(payload, dict) and payload.get('schema_version') == 2:
-        return SOFTWARE_OPERATION_CAPABILITIES.get(payload.get('operation'), 'software_operation_invalid')
+        operation = payload.get('operation')
+        try:
+            from .models import SoftwarePackageOperation
+            record = SoftwarePackageOperation.objects.select_related('package').get(pk=payload.get('operation_id'))
+        except (SoftwarePackageOperation.DoesNotExist, ValueError, TypeError, AttributeError):
+            # Retain the B1/MSI default for non-materialized contract fixtures.
+            # Dispatch still requires the matching immutable operation record and
+            # revalidates it before pull, profile, or artifact access.
+            return SOFTWARE_OPERATION_CAPABILITIES.get(operation, 'software_operation_invalid')
+        if record.operation != operation:
+            return 'software_operation_invalid'
+        mapping = SOFTWARE_OPERATION_CAPABILITIES if record.package.package_type == 'msi' else (
+            SOFTWARE_EXE_OPERATION_CAPABILITIES if record.package.package_type == 'exe' else {})
+        return mapping.get(operation, 'software_operation_invalid')
     if kind == 'collect_services' and isinstance(payload, dict) and payload.get('schema_version') == 3:
         return 'collect_services_paged:3'
     if kind == 'collect_services' and isinstance(payload, dict) and payload.get('schema_version') == 2:
@@ -134,7 +213,7 @@ def required_internal_capability(kind, payload):
 
 def internal_capability(endpoint,kind):
     heartbeat=InventorySnapshot.objects.filter(machine=endpoint,raw_payload__snapshot_source='heartbeat',
-        received_at__gte=timezone.now()-timedelta(minutes=15)).order_by('-received_at').first()
+        received_at__gte=timezone.now()-timedelta(minutes=15)).order_by('-received_at', '-created_at', '-pk').first()
     raw=heartbeat.raw_payload if heartbeat else {}
     agent=raw.get('agent') if isinstance(raw.get('agent'),dict) else {}
     return (not endpoint.has_terminal_lifecycle and raw.get('machine_id')==endpoint.machine_id and
@@ -246,6 +325,16 @@ def validate_internal_completion(job,result):
         elif (output.get('schema_version')!=1 or output.get('read_only') is not True or not isinstance(rows,list) or
               len(rows)>job.payload.get('limit',50) or any(not isinstance(row,dict) or not isinstance(row.get('name'),str) for row in rows)):
             raise ValueError('service_confirmation_invalid')
+    elif job.job_type == 'collect_printers':
+        from .printer_inventory_contract import validate_printer_inventory_result
+        validate_printer_inventory_result(job, output)
+    elif job.job_type == 'sync_software_publisher_policy':
+        payload = job.payload if isinstance(job.payload, dict) else {}
+        if (output.get('schema_version') != 1 or output.get('status') != 'applied'
+                or output.get('sequence') != payload.get('sequence')
+                or output.get('policy_sha256') != payload.get('policy_sha256')
+                or output.get('machine_id') != job.endpoint.machine_id):
+            raise ValueError('publisher_policy_confirmation_invalid')
     elif job.job_type=='install_software':
         if isinstance(job.payload, dict) and job.payload.get('schema_version') == 2:
             from .software_operation_contract import validate_software_operation_completion
@@ -260,7 +349,8 @@ def validate_internal_completion(job,result):
 def create_internal_job(operator, endpoint_id, kind, payload, *, request_id=''):
     if not is_nightowl_technical_user(operator) or not operator.has_perm('agents.add_agentjob'):
         raise PermissionError('job_creation_forbidden')
-    flag = 'NIGHTOWL_SERVICE_COLLECTION_ENABLED' if kind=='collect_services' else 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED'
+    flag = {'collect_services': 'NIGHTOWL_SERVICE_COLLECTION_ENABLED',
+            'collect_printers': 'NIGHTOWL_PRINTER_INVENTORY_ENABLED'}.get(kind, 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED')
     if not getattr(settings,flag,False):
         raise ValueError('internal_job_disabled')
     endpoint=AgentMachine.objects.select_for_update().get(pk=endpoint_id)
@@ -275,13 +365,18 @@ def create_internal_job(operator, endpoint_id, kind, payload, *, request_id=''):
     payload = validate_internal_payload(kind, payload)
     if kind == 'collect_services' and payload.get('schema_version') in {2, 3} and payload['endpoint_machine_id'] != endpoint.machine_id:
         raise ValueError('identity_unavailable')
+    if kind == 'collect_printers' and payload['endpoint_machine_id'] != endpoint.machine_id:
+        raise ValueError('identity_unavailable')
     if not internal_capability(endpoint,required_internal_capability(kind,payload)):
         raise ValueError('capability_unconfirmed')
     if endpoint.jobs.filter(status__in=('queued','sent','running')).exists():
         raise ValueError('job_conflict')
+    from .native_actions import get_action
+    action = get_action(kind)
     job=AgentJob.objects.create(endpoint=endpoint,job_type=kind,payload=payload,
         created_by=operator.get_username(),correlation_id=request_id,
-        expires_at=timezone.now()+timedelta(minutes=15))
+        expires_at=timezone.now()+timedelta(minutes=15),
+        timeout_seconds=action.timeout_seconds if action and 'manual' in action.execution_modes else None)
     create_audit_event(event_type='job.created',title='Job interno autorizado',description=kind,
         endpoint=endpoint,actor_type=AuditEvent.ACTOR_USER,actor_name=operator.get_username(),
         metadata={'job_id':str(job.pk),'job_type':kind,'schema_version':payload.get('schema_version',1),

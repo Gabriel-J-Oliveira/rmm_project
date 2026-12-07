@@ -1,0 +1,133 @@
+name: RC49-04B Intelligent execution policies
+
+on:
+  pull_request:
+    paths:
+      - 'agents/automation.py'
+      - 'agents/execution_policies.py'
+      - 'agents/ad_policy_scopes.py'
+      - 'agents/models.py'
+      - 'agents/migrations/0072_intelligent_execution_policies.py'
+      - 'agents/migrations/0077_rc49_ad_computer_policy_scopes.py'
+      - 'agents/test_execution_policies.py'
+      - 'agents/test_execution_policies_browser.py'
+      - 'agents/test_ad_policy_scopes.py'
+      - 'agents/management/commands/sync_ad_computer_scopes.py'
+      - 'access_inventory/services/ad_computer_discovery.py'
+      - 'access_inventory/test_ad_computer_discovery.py'
+      - 'config/settings.py'
+      - 'dashboard/automation_views.py'
+      - 'config/urls.py'
+      - 'templates/dashboard/job_automations.html'
+      - 'templates/dashboard/jobs.html'
+      - 'static/css/nightowl.css'
+      - 'static/js/execution_policies.js'
+      - 'tests/frontend/test_execution_policies.cjs'
+      - 'docs/rc49-04b-intelligent-execution-policies.md'
+      - '.github/workflows/rc49-04b-execution-policies.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  sqlite:
+    name: Django checks and SQLite regression
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings_test
+      DATABASE_URL: "sqlite:///:memory:"
+      DJANGO_SECRET_KEY: synthetic-execution-policy-test-key
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -r requirements.txt
+      - name: Django model and migration checks
+        run: |
+          python manage.py check --settings=config.settings_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python manage.py makemigrations --check --dry-run --settings=config.settings_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Policy and automation regressions
+        run: >-
+          python manage.py test agents.test_execution_policies agents.test_ad_policy_scopes
+          agents.test_automation agents.test_native_actions access_inventory.test_ad_computer_discovery
+          dashboard.test_execution_policies
+          --settings=config.settings_test --noinput
+          --verbosity 2
+
+  postgres:
+    name: PostgreSQL independent-transaction concurrency
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: nightowl_rc46_isolated
+          POSTGRES_USER: nightowl_test
+          POSTGRES_PASSWORD: isolated-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nightowl_test -d nightowl_rc46_isolated"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings_test_automations_postgres
+      NIGHTOWL_TEST_POSTGRES_URL: postgresql://nightowl_test:isolated-ci-only@127.0.0.1:5432/nightowl_rc46_isolated
+      DJANGO_SECRET_KEY: synthetic-execution-policy-test-key
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: PostgreSQL policy and automation suite
+        run: >-
+          python manage.py test agents.test_execution_policies agents.test_ad_policy_scopes
+          agents.test_automation access_inventory.test_ad_computer_discovery
+          --settings=config.settings_test_automations_postgres --noinput
+          --verbosity 2
+
+  browser:
+    name: Authenticated execution policy desktop/mobile browser
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings_test_browser
+      DATABASE_URL: "sqlite:///:memory:"
+      DJANGO_DEBUG: 'True'
+      DJANGO_SECRET_KEY: synthetic-execution-policy-test-key
+      NIGHTOWL_TEST_BROWSER_E2E: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -r requirements.txt
+      - run: npm install --no-save --no-package-lock --ignore-scripts playwright@1.63.0
+      - name: Install pinned Chrome for Testing
+        shell: pwsh
+        run: ./scripts/Install-TestChrome.ps1
+      - name: Run authenticated policy editor browser test
+        run: >-
+          python manage.py test agents.test_execution_policies_browser
+          --settings=config.settings_test_browser --noinput --verbosity 2
+      - name: Upload policy editor desktop and mobile screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc49-04b-execution-policies-visual
+          path: ${{ runner.temp }}/nightowl-execution-policies/*.png
+          if-no-files-found: warn

@@ -10,10 +10,14 @@
     var activeTab = "inventory";
     var inventoryLoaded = false;
     var packagesLoaded = false;
+    var publishersLoaded = false;
     var inventoryState = root.querySelector("[data-software-inventory-state]");
     var packagesState = root.querySelector("[data-software-packages-state]");
     var inventoryList = root.querySelector("[data-software-inventory]");
     var packageList = root.querySelector("[data-software-packages]");
+    var publisherList = root.querySelector("[data-publishers-list]");
+    var publisherState = root.querySelector("[data-publishers-state]");
+    var publisherData = null;
     var drawer = root.querySelector("[data-software-drawer]");
     var drawerBackdrop = root.querySelector("[data-software-drawer-backdrop]");
 
@@ -129,6 +133,11 @@
         expected_version_required_or_invalid: "Informe uma versão esperada válida.", msi_arguments_not_supported: "MSI usa parâmetros fixos do Windows Installer neste incremento; argumentos arbitrários não são aceitos.",
         detection_product_code_mismatch: "A detecção MSI deve usar o ProductCode configurado na instalação.", registry_detection_invalid: "Informe a chave e o nome exato do aplicativo no registro de desinstalação.",
         detection_path_invalid: "O caminho de detecção deve estar sob uma pasta Windows permitida, sem traversal.", uninstall_path_invalid: "O caminho do desinstalador EXE deve usar uma raiz Windows permitida, sem traversal.",
+        exe_profile_reapproval_required: "Atualize o perfil EXE para o contrato atual e aprove novamente antes de habilitar operações.",
+        operation_profile_empty: "Configure pelo menos uma operação independente para salvar o perfil.",
+        update_version_unverifiable: "A detecção por serviço não informa versão. Use Registro ou versão de arquivo para configurar atualização.",
+        install_timeout_invalid: "O timeout de instalação deve estar entre 30 e 1800 segundos.", update_timeout_invalid: "O timeout de atualização deve estar entre 30 e 1800 segundos.", uninstall_timeout_invalid: "O timeout de desinstalação deve estar entre 30 e 1800 segundos.",
+        service_detection_invalid: "Informe o nome interno do serviço e o estado esperado.", registry_detection_invalid: "Informe a chave exata HKLM, a visão e o nome do valor de versão.",
         agent_capability_unconfirmed: "O agente ainda não anuncia a capability versionada necessária; nenhum job foi criado.",
         software_dispatch_not_enabled: "Despacho de software permanece desabilitado neste incremento.",
         storage_unconfigured: "O armazenamento privado de instaladores ainda não foi configurado neste ambiente.", upload_limit_invalid: "O limite de upload não está configurado corretamente.",
@@ -150,6 +159,71 @@
                 return payload;
             });
         });
+    }
+
+    function publisherUrl(id, action) { return "/software/publishers/" + encodeURIComponent(id) + "/" + action + "/"; }
+    function renderPublishers() {
+        if (!publisherData || !publisherList) return;
+        var replacementSelect = root.querySelector('[data-publisher-replacement]');
+        if (replacementSelect) {
+            var selectedReplacement = replacementSelect.value;
+            replacementSelect.innerHTML = '<option value="">Cadastro inicial</option>' +
+                (publisherData.publishers || []).map(function (item) {
+                    return '<option value="' + esc(item.id) + '">' + esc(item.friendly_name) + ' · ' +
+                        esc(item.fingerprint_sha256) + ' · ' + esc(item.status) + '</option>';
+                }).join('');
+            if ((publisherData.publishers || []).some(function (item) { return item.id === selectedReplacement; }))
+                replacementSelect.value = selectedReplacement;
+        }
+        var canApprove = publisherData.permissions.can_approve;
+        var canRevoke = publisherData.permissions.can_revoke;
+        var canAssign = publisherData.permissions.can_assign;
+        var canSync = publisherData.permissions.can_sync;
+        publisherList.innerHTML = (publisherData.publishers || []).map(function (p) {
+            var grants = (publisherData.grants || []).filter(function (g) { return g.publisher_id === p.id; });
+            var grantIds = grants.map(function (g) { return g.id; });
+            var audit = (publisherData.audit || []).filter(function (event) {
+                var metadata = event.metadata || {};
+                return metadata.publisher_id === p.id || grantIds.indexOf(metadata.grant_id) >= 0 ||
+                    (Array.isArray(metadata.revoked_grant_ids) && metadata.revoked_grant_ids.some(function (id) { return grantIds.indexOf(id) >= 0; }));
+            }).slice(0, 30).map(function (event) {
+                return '<li><strong>' + esc(event.title) + '</strong><span>' + esc(event.actor || 'Sistema') + ' · ' + esc(date(event.created_at)) + '</span><small>' + esc(event.reason || 'Sem motivo registrado.') + '</small></li>';
+            }).join('');
+            var actionButtons = '';
+            if (canApprove && p.status === 'draft') actionButtons += '<button class="refresh-button" data-publisher-action="approve" data-id="' + esc(p.id) + '">Aprovar certificado</button>';
+            if (canRevoke && p.status !== 'revoked') actionButtons += '<button class="software-danger-button" data-publisher-action="revoke" data-id="' + esc(p.id) + '">Revogar</button>';
+            var grantHtml = grants.map(function (g) {
+                var scope = g.scope === 'global' ? 'Global' : 'Endpoint ' + (g.hostname || g.endpoint_uuid);
+                var buttons = '';
+                if (canApprove && g.status === 'draft') buttons += '<button class="refresh-button" data-grant-action="approve" data-id="' + esc(g.id) + '">Aprovar escopo</button>';
+                if (canRevoke && g.status !== 'revoked') buttons += '<button class="software-danger-button" data-grant-action="revoke" data-id="' + esc(g.id) + '">Revogar escopo</button>';
+                return '<li><span>' + esc(scope) + ' · ' + esc(g.operation_scopes.join(', ')) + ' · ' + esc(g.status) + '</span>' + buttons + '</li>';
+            }).join('');
+            var grantForm = canAssign && p.status === 'approved' ? '<form class="software-grant-form" data-grant-form="' + esc(p.id) + '"><label>Escopo <select name="scope"><option value="endpoint">Endpoints selecionados</option><option value="global">Global</option></select></label><label>Endpoints <select name="endpoint_ids" multiple>' + (publisherData.endpoints || []).map(function (e) { return '<option value="' + esc(e.id) + '">' + esc(e.hostname) + ' · ' + esc(e.machine_id) + '</option>'; }).join('') + '</select></label><fieldset><legend>Operações autorizadas</legend>' + ['msi:install','msi:update','msi:uninstall','exe:install','exe:update','exe:uninstall'].map(function (op) { return '<label><input type="checkbox" name="operation_scopes" value="' + op + '"> ' + op + '</label>'; }).join('') + '</fieldset><label>Motivo <input name="reason" maxlength="500" required></label><button class="refresh-button" type="submit">Criar escopo para aprovação</button></form>' : '';
+            return '<article class="software-publisher-card"><header><div><h3>' + esc(p.friendly_name) + '</h3><span class="software-approval ' + esc(p.status) + '">' + esc(p.status) + '</span></div></header><dl class="software-detail-grid"><div><dt>Subject</dt><dd>' + esc(p.subject) + '</dd></div><div><dt>Issuer</dt><dd>' + esc(p.issuer) + '</dd></div><div><dt>Serial</dt><dd class="software-mono">' + esc(p.serial_number) + '</dd></div><div><dt>SHA-256</dt><dd class="software-mono">' + esc(p.fingerprint_sha256) + '</dd></div><div><dt>Validade</dt><dd>' + esc(date(p.not_before)) + ' – ' + esc(date(p.not_after)) + '</dd></div><div><dt>Revisão</dt><dd>' + (p.replaces_id ? 'Renova ' + esc(p.replaces_id) : 'Cadastro inicial') + '</dd></div><div><dt>Última alteração</dt><dd>' + esc(p.created_by || '—') + ' · ' + esc(p.reason || '—') + '</dd></div><div><dt>Aprovação</dt><dd>' + esc(p.approved_by || '—') + ' · ' + esc(date(p.approved_at)) + '</dd></div><div><dt>Revogação</dt><dd>' + esc(p.revoked_by || '—') + ' · ' + esc(date(p.revoked_at)) + '</dd></div></dl><div class="software-governance-actions">' + actionButtons + '</div><details><summary>Escopos e operações</summary><ul class="software-publisher-grants">' + (grantHtml || '<li>Nenhum escopo cadastrado.</li>') + '</ul>' + grantForm + '</details><details><summary>Histórico de alterações</summary><ul class="software-publisher-grants">' + (audit || '<li>Nenhuma alteração auditada.</li>') + '</ul></details></article>';
+        }).join('') || '<div class="software-data-state">Nenhum publisher cadastrado. Não há dados demonstrativos.</div>';
+        var endpointHtml = (publisherData.endpoints || []).map(function (e) {
+            var s = e.policy_sync || {};
+            var sync;
+            if (!publisherData.permissions.can_sync) sync = '<span>Sem permissão de sincronização</span>';
+            else if (!publisherData.policy_sync_enabled) sync = '<span>Sincronização desabilitada por configuração</span>';
+            else if (!s.sync_capability_confirmed) sync = '<span>Capability do agente ausente, divergente ou expirada</span>';
+            else sync = '<button class="refresh-button" data-sync-endpoint="' + esc(e.id) + '">Sincronizar</button>';
+            return '<li><strong>' + esc(e.hostname) + '</strong><span>' + esc(e.machine_id) + '</span><span>Política: ' +
+                esc(s.state || 'desconhecida') + ' · rev. ' + esc(s.sequence || '—') + '</span>' + sync + '</li>';
+        }).join('');
+        var history = (publisherData.revisions || []).map(function (revision) { return '<li><strong>' + esc(revision.hostname || revision.endpoint_uuid) + ' · revisão ' + esc(revision.sequence) + '</strong><span>' + esc(revision.status) + ' · SHA-256 ' + esc(revision.policy_sha256) + '</span><small>' + esc(date(revision.created_at)) + ' · expira ' + esc(date(revision.expires_at)) + (revision.failure_code ? ' · ' + esc(revision.failure_code) : '') + '</small></li>'; }).join('');
+        publisherList.insertAdjacentHTML('beforeend', '<section class="software-publisher-sync"><h3>Sincronização por endpoint</h3><ul class="software-endpoint-list">' + (endpointHtml || '<li>Nenhum endpoint elegível.</li>') + '</ul><p class="software-readonly-note">Reconciliação pelo timer de manutenção existente: ' + (publisherData.policy_sync_enabled ? 'habilitada por configuração' : 'desabilitada; padrão seguro') + '. A política assinada não habilita operações MSI/EXE.</p><h3>Histórico de revisões de política</h3><ul class="software-publisher-grants">' + (history || '<li>Nenhuma revisão persistida.</li>') + '</ul></section>');
+        setState(publisherState, '', ''); icons();
+    }
+    function loadPublishers() {
+        if (!publisherList) return Promise.resolve();
+        setState(publisherState, 'Carregando publishers, escopos e estado real dos endpoints…', 'loading');
+        return requestJson(root.dataset.publishersUrl).then(function (data) { publisherData = data; publishersLoaded = true; renderPublishers(); })
+            .catch(function (error) { setState(publisherState, error.message, 'error'); });
+    }
+    function publisherMutation(url, body) {
+        return requestJson(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}).then(loadPublishers);
     }
 
     function renderPackages() {
@@ -255,6 +329,50 @@
         return JSON.stringify(Array.isArray(value) ? value : [], null, 2);
     }
 
+    function exeOperationFields(label, name, profile, uninstall) {
+        profile = profile || {};
+        var prefix = name + '_';
+        var path = uninstall ? formField('Executável de desinstalação (raiz de máquina)', prefix + 'executable_path', profile.executable_path || '', 'text', false,
+            'Caminho explícito sob ProgramFiles, ProgramFiles(x86) ou ProgramData; nunca usa UninstallString do inventário.') : '';
+        return '<fieldset class="software-exe-operation"><legend><label class="software-profile-toggle"><input type="checkbox" name="' + name + '_enabled"' + (profile.method ? ' checked' : '') + '> Configurar ' + esc(label) + '</label></legend>' +
+            path + formField('Argumentos documentados pelo fabricante (array JSON)', prefix + 'arguments', JSON.stringify(profile.arguments || [], null, 2), 'textarea', false,
+                'Cada elemento é passado como argumento separado; não existe flag silenciosa universal.') +
+            formField('Timeout (segundos)', prefix + 'timeout_seconds', profile.timeout_seconds || 600, 'number', false, 'Limite validado: 30 a 1800 segundos.') +
+            formField('Códigos de saída aceitos (array JSON)', prefix + 'accepted_exit_codes', JSON.stringify(profile.accepted_exit_codes || [0], null, 2), 'textarea', false,
+                'O código não comprova sucesso; a detecção pós-execução também precisa confirmar o estado.') +
+            formField('Códigos que indicam reboot pendente (array JSON)', prefix + 'reboot_exit_codes', JSON.stringify(profile.reboot_exit_codes || [], null, 2), 'textarea', false,
+                'Devem ser subconjunto dos códigos aceitos. O agente nunca reinicia automaticamente.') + '</fieldset>';
+    }
+
+    function exeProfileForm(pkg, profile) {
+        profile = profile && profile.schema_version === 2 ? profile : {};
+        var detection = profile.detection || {};
+        var install = profile.install || {};
+        var update = profile.update || {};
+        var uninstall = profile.uninstall || {};
+        return '<form class="software-editor-form" data-package-form="profile">' +
+            '<input type="hidden" name="revision" value="' + esc(pkg.revision) + '">' +
+            exeOperationFields('instalação', 'install', install, false) +
+            exeOperationFields('atualização', 'update', update, false) +
+            exeOperationFields('desinstalação', 'uninstall', uninstall, true) +
+            selectField('Método de detecção', 'detection_method', detection.method || 'registry_value', [
+                ['registry_value', 'Valor exato no Registro HKLM'], ['file_version', 'Versão de arquivo'], ['windows_service', 'Serviço Windows']
+            ], 'A regra é declarativa. Scripts e UninstallString não são executados.') +
+            selectField('Visão do Registro', 'detection_view', detection.view || 'registry64', [['registry64', '64 bits'], ['registry32', '32 bits']], '') +
+            formField('Chave exata HKLM', 'detection_registry_key', detection.key || '', 'text', false, 'Exemplo: SOFTWARE\\Vendor\\Product. Sem curingas.') +
+            formField('Nome exato do valor de versão', 'detection_registry_value_name', detection.value_name || '', 'text', false, 'O valor precisa ser string e corresponder à versão esperada.') +
+            formField('Caminho do arquivo de detecção', 'detection_path', detection.path || '', 'text', false, 'Use %ProgramFiles%, %ProgramFiles(x86)% ou %ProgramData%; sem traversal.') +
+            selectField('Versão do arquivo', 'detection_version_field', detection.version_field || 'product_version', [['product_version', 'ProductVersion'], ['file_version', 'FileVersion']], '') +
+            formField('Nome interno do serviço', 'detection_service_name', detection.service_name || '', 'text', false, 'Nome SCM exato; não use nome de exibição.') +
+            selectField('Estado esperado do serviço', 'detection_service_status', detection.expected_status || 'any', [['any', 'Presente em estado estável'], ['running', 'Em execução'], ['stopped', 'Parado']], '') +
+            formField('Versão esperada', 'expected_version', profile.expected_version || pkg.version || '', 'text', false,
+                'Obrigatória para Registro/arquivo em instalação ou atualização; opcional para presença de serviço.') +
+            selectField('Comportamento se exigir reinicialização', 'reboot_behavior', profile.reboot_behavior || 'defer_to_policy', [['report_only', 'Registrar como pendente; não reiniciar'], ['defer_to_policy', 'Delegar à futura política de reboot'], ['require_operator', 'Aguardar decisão do operador']], '') +
+            formField('Motivo da alteração', 'reason', '', 'text', true, 'Obrigatório para auditoria e nova aprovação.') +
+            '<p class="software-package-warning">Salvar cria um novo rascunho e invalida a aprovação atual. Aprove o perfil revisado antes de qualquer operação futura.</p>' +
+            '<div class="software-form-message" data-form-message role="status"></div><button class="refresh-button" type="submit">Salvar perfil como rascunho</button></form>';
+    }
+
     function executionProfileSection(pkg) {
         var profile = pkg.execution_profile || {};
         var msi = pkg.package_type === 'msi';
@@ -273,6 +391,9 @@
         if (!pkg.has_file) {
             body += '<p class="software-readonly-note">Anexe primeiro um instalador válido. O perfil deve ser vinculado ao hash e à revisão do binário atual.</p>';
         } else if (can('ConfigureProfile')) {
+            if (!msi) {
+                body += exeProfileForm(pkg, profile);
+            } else {
             body += '<form class="software-editor-form" data-package-form="profile">' +
                 '<input type="hidden" name="revision" value="' + esc(pkg.revision) + '">' +
                 selectField('Método de instalação', 'install_method', msi ? 'msi' : 'exe', [[msi ? 'msi' : 'exe', msi ? 'Windows Installer (MSI)' : 'Executável EXE do fornecedor']], 'O método é fixo pelo tipo do arquivo.') +
@@ -296,6 +417,7 @@
                 selectField('Comportamento se exigir reinicialização', 'reboot_behavior', profile.reboot_behavior || 'defer_to_policy', [['report_only', 'Registrar como pendente; não reiniciar'], ['defer_to_policy', 'Delegar a futura política de reboot'], ['require_operator', 'Aguardar decisão do operador']], 'Esta configuração não executa reboot nesta etapa.') +
                 formField('Motivo da alteração', 'reason', '', 'text', true, 'Obrigatório para auditoria.') +
                 '<div class="software-form-message" data-form-message role="status"></div><button class="refresh-button" type="submit">Salvar perfil como rascunho</button></form>';
+            }
         } else {
             body += '<p class="software-readonly-note">Seu usuário pode consultar o perfil, mas não configurá-lo.</p>';
         }
@@ -320,6 +442,11 @@
 
     function packageEditor(pkg, audit) {
         var editable = can('Edit');
+        var signerCandidates = pkg.metadata && Array.isArray(pkg.metadata.signer_candidates) ? pkg.metadata.signer_candidates : [];
+        var candidateHtml = signerCandidates.map(function (candidate, index) {
+            return '<li><strong>' + esc(candidate.subject || 'Certificado sem subject') + '</strong><span>SHA-256 ' + esc(candidate.fingerprint_sha256) + '</span><small>Extração de metadados PE; assinatura não validada · serial ' + esc(candidate.serial_number) + ' · validade ' + esc(date(candidate.not_before)) + ' a ' + esc(date(candidate.not_after)) + '</small>' +
+                (root.dataset.canManagePublishers === 'true' ? '<button type="button" class="refresh-button" data-publisher-candidate="' + index + '">Cadastrar candidato para aprovação</button>' : '') + '</li>';
+        }).join('');
         var body = '<section class="software-detail-section"><h3>Arquivo e metadados</h3><dl class="software-detail-grid">' +
             field('Nome amigável', pkg.friendly_name) + field('Nome original', pkg.original_filename) + field('Tipo', String(pkg.package_type || '').toUpperCase()) +
             field('Versão', pkg.version) + field('Descrição', pkg.description) + field('Tamanho', size(pkg.size_bytes)) + field('SHA-256 atual', pkg.sha256, 'software-mono') +
@@ -328,7 +455,8 @@
             field('Criado por', pkg.created_by) + field('Criado em', date(pkg.created_at)) + field('Última alteração', date(pkg.updated_at)) +
             field('Revisão', pkg.revision) + '</dl>' + (pkg.has_file && can('Download') ? '<p><a class="software-download-link" href="' + esc(pkg.download_url) + '">Baixar arquivo (acesso autenticado)</a></p>' : '') +
             (!pkg.has_file ? '<p class="software-package-warning">Este registro não tem binário associado e não pode ser aprovado.</p>' : '') +
-            '<p class="software-readonly-note">A assinatura permanece não verificada automaticamente. A aprovação é uma decisão operacional, não uma análise antimalware.</p></section>';
+            '<p class="software-readonly-note">A assinatura permanece não verificada automaticamente. A aprovação é uma decisão operacional, não uma análise antimalware.</p>' +
+            (signerCandidates.length ? '<h4>Certificados candidatos extraídos</h4><ul class="software-publisher-grants">' + candidateHtml + '</ul>' : '') + '</section>';
         if (editable) {
             body += '<section class="software-detail-section"><h3>Editar cadastro</h3><form class="software-editor-form" data-package-form="update">' +
                 '<input type="hidden" name="revision" value="' + esc(pkg.revision) + '">' +
@@ -360,10 +488,11 @@
 
     function showPackageDetails(id) {
         setState(packagesState, '', '');
-        requestJson(packageUrl(id)).then(function (payload) {
+        return requestJson(packageUrl(id)).then(function (payload) {
             var pkg = payload.item;
             showDrawer('Cadastro de instalador', pkg.friendly_name, pkg.original_filename || String(pkg.package_type).toUpperCase(), packageEditor(pkg, payload.audit));
             drawer.dataset.packageId = pkg.id;
+            drawer.dataset.packageRevision = String(pkg.revision);
         }).catch(function (error) {
             showDrawer('Cadastro de instalador', 'Não foi possível abrir', '', '<p class="software-data-state" data-state="error">' + esc(error.message) + '</p>');
         });
@@ -386,9 +515,64 @@
         }
     }
 
+    function parseNumberArray(form, name, required) {
+        var raw = (new FormData(form).get(name) || '').trim();
+        if (!raw && !required) return [];
+        try {
+            var values = JSON.parse(raw);
+            if (!Array.isArray(values) || values.some(function (value) { return !Number.isInteger(value) || value < 0 || value > 65535; })) throw new Error('invalid');
+            return values;
+        } catch (_) {
+            throw new Error('Informe códigos de saída como array JSON de inteiros.');
+        }
+    }
+
     function executionProfilePayload(form, pkg) {
         var data = new FormData(form);
         var msi = pkg.package_type === 'msi';
+        if (!msi) {
+            function exeOperation(name, method, uninstall) {
+                if (!data.get(name + '_enabled')) return null;
+                var timeout = Number(data.get(name + '_timeout_seconds'));
+                if (!Number.isInteger(timeout) || timeout < 30 || timeout > 1800) throw new Error('O timeout de cada operação deve estar entre 30 e 1800 segundos.');
+                var result = {
+                    method: method,
+                    arguments: parseArguments(form, name + '_arguments', true),
+                    timeout_seconds: timeout,
+                    accepted_exit_codes: parseNumberArray(form, name + '_accepted_exit_codes', true),
+                    reboot_exit_codes: parseNumberArray(form, name + '_reboot_exit_codes', false)
+                };
+                if (uninstall) result.executable_path = String(data.get('uninstall_executable_path') || '').trim();
+                return result;
+            }
+            var detectionMethod = String(data.get('detection_method') || '');
+            if (data.get('update_enabled') && detectionMethod === 'windows_service') {
+                throw new Error('A detecção por serviço confirma presença/estado, mas não comprova a versão de uma atualização.');
+            }
+            var detection = detectionMethod === 'registry_value' ? {
+                method: detectionMethod, hive: 'HKLM', view: String(data.get('detection_view') || ''),
+                key: String(data.get('detection_registry_key') || '').trim(),
+                value_name: String(data.get('detection_registry_value_name') || '').trim()
+            } : detectionMethod === 'file_version' ? {
+                method: detectionMethod, path: String(data.get('detection_path') || '').trim(),
+                version_field: String(data.get('detection_version_field') || '')
+            } : {
+                method: 'windows_service', service_name: String(data.get('detection_service_name') || '').trim(),
+                expected_status: String(data.get('detection_service_status') || 'any')
+            };
+            return {
+                revision: Number(data.get('revision')), reason: String(data.get('reason') || '').trim(),
+                execution_profile: {
+                    schema_version: 2,
+                    install: exeOperation('install', 'exe', false),
+                    update: exeOperation('update', 'vendor_exe', false),
+                    uninstall: exeOperation('uninstall', 'vendor_exe', true),
+                    detection: detection,
+                    expected_version: String(data.get('expected_version') || '').trim(),
+                    reboot_behavior: String(data.get('reboot_behavior') || 'defer_to_policy')
+                }
+            };
+        }
         var product = String(data.get('product_code') || '').trim();
         var install = msi ? { method: 'msi', arguments: [], product_code: product } :
             { method: 'exe', arguments: parseArguments(form, 'install_arguments', false) };
@@ -421,19 +605,27 @@
     }
 
     function reloadPackageDrawer(id) {
-        return loadPackages().then(function () { showPackageDetails(id); });
+        return loadPackages().then(function () { return showPackageDetails(id); });
+    }
+
+    function setPackageMutationPending(pending) {
+        if (pending) drawer.dataset.packageMutationPending = 'true';
+        else delete drawer.dataset.packageMutationPending;
     }
 
     function handlePackageForm(event) {
         var form = event.target.closest('[data-package-form]');
         if (!form) return;
         event.preventDefault();
+        if (drawer.dataset.packageMutationPending === 'true') return;
+        setPackageMutationPending(true);
         var kind = form.dataset.packageForm;
         var submit = form.querySelector('[type=submit]');
         var fileInput = form.querySelector('input[type=file]');
         var max = Number(root.dataset.packageMaxUploadBytes || 0);
         if (fileInput && fileInput.files[0] && fileInput.files[0].size > max) {
             setFormMessage(form, 'O arquivo excede o limite de ' + size(max) + '.', 'error');
+            setPackageMutationPending(false);
             return;
         }
         if (submit) submit.disabled = true;
@@ -451,6 +643,7 @@
             } catch (error) {
                 setFormMessage(form, error.message, 'error');
                 if (submit) submit.disabled = false;
+                setPackageMutationPending(false);
                 return;
             }
         } else {
@@ -461,26 +654,59 @@
         operation.then(function (payload) {
             var saved = kind === 'create' ? payload.item : payload.item;
             return loadPackages().then(function () {
-                showPackageDetails(saved.id);
+                return showPackageDetails(saved.id);
             });
         }).catch(function (error) {
             setFormMessage(form, error.message, 'error');
-        }).finally(function () { if (submit && submit.isConnected) submit.disabled = false; });
+        }).finally(function () {
+            setPackageMutationPending(false);
+            if (submit && submit.isConnected) submit.disabled = false;
+        });
     }
 
     function handlePackageAction(event) {
+        var candidateButton = event.target.closest('[data-publisher-candidate]');
+        if (candidateButton) {
+            var pkg = packages.find(function (item) { return item.id === drawer.dataset.packageId; });
+            var candidate = pkg && pkg.metadata && pkg.metadata.signer_candidates
+                ? pkg.metadata.signer_candidates[Number(candidateButton.dataset.publisherCandidate)] : null;
+            if (!candidate) return;
+            activeTab = 'publishers';
+            root.querySelectorAll('[data-software-tab]').forEach(function (tab) {
+                var selected = tab.dataset.softwareTab === 'publishers';
+                tab.classList.toggle('is-active', selected); tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+            });
+            root.querySelectorAll('[data-software-panel]').forEach(function (panel) {
+                var selected = panel.dataset.softwarePanel === 'publishers'; panel.hidden = !selected; panel.classList.toggle('is-active', selected);
+            });
+            var createPanel = root.querySelector('[data-publisher-create-panel]');
+            createPanel.hidden = false;
+            createPanel.querySelector('input[name="friendly_name"]').value = candidate.subject || '';
+            createPanel.querySelector('textarea[name="certificate_pem"]').value = candidate.certificate_pem || '';
+            createPanel.querySelector('input[name="reason"]').focus();
+            if (!publishersLoaded) loadPublishers();
+            return;
+        }
         var button = event.target.closest('[data-package-action]');
         if (!button) return;
         var action = button.dataset.packageAction;
         var id = drawer.dataset.packageId;
-        var pkg = packages.find(function (item) { return item.id === id; });
+        var revision = Number(drawer.dataset.packageRevision);
         var message = root.querySelector('[data-package-action-message]');
-        if (!pkg) return;
+        if (drawer.dataset.packageMutationPending === 'true') {
+            if (message) { message.textContent = 'Aguarde a atualização atual do cadastro antes de iniciar outra ação.'; message.dataset.state = 'info'; }
+            return;
+        }
+        if (!id || !Number.isInteger(revision) || revision < 1) {
+            if (message) { message.textContent = 'Não foi possível confirmar a revisão atual do cadastro. Reabra o drawer antes de tentar novamente.'; message.dataset.state = 'error'; }
+            return;
+        }
         if (action === 'delete' && !window.confirm('Excluir definitivamente este cadastro não utilizado e seu arquivo privado? O evento de auditoria será preservado.')) return;
         var reason = (root.querySelector('[data-package-reason]') || {}).value || '';
         if (!reason.trim()) { if (message) { message.textContent = 'Informe o motivo antes de continuar.'; message.dataset.state = 'error'; } return; }
         button.disabled = true;
-        var payload = { revision: pkg.revision, reason: reason.trim() };
+        setPackageMutationPending(true);
+        var payload = { revision: revision, reason: reason.trim() };
         var url = action === 'approve-profile' ? packageProfileUrl(id, true) : packageUrl(id, action === 'delete' ? 'delete/' : action + '/');
         requestJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).then(function () {
             if (action === 'delete') { closeDrawer(); return loadPackages(); }
@@ -488,6 +714,8 @@
         }).catch(function (error) {
             if (message) { message.textContent = error.message; message.dataset.state = 'error'; }
             button.disabled = false;
+        }).finally(function () {
+            setPackageMutationPending(false);
         });
     }
 
@@ -505,7 +733,49 @@
                 panel.classList.toggle("is-active", selected);
             });
             if (activeTab === "uploads" && !packagesLoaded) loadPackages();
+            if (activeTab === "publishers" && !publishersLoaded) loadPublishers();
         });
+    });
+
+    var publisherCreateForm = root.querySelector('[data-publisher-create-form]');
+    if (publisherCreateForm) publisherCreateForm.addEventListener('submit', function (event) {
+        event.preventDefault();
+        var message = root.querySelector('[data-publisher-create-message]');
+        var formData = new FormData(publisherCreateForm);
+        if (!formData.get('certificate') && !String(formData.get('certificate_pem') || '').trim()) { if (message) { message.textContent='Selecione um certificado público ou use um candidato extraído.'; message.dataset.state='error'; } return; }
+        fetch(root.dataset.publisherCreateUrl, {method:'POST', body:formData, credentials:'same-origin', headers:{'X-CSRFToken':csrfToken(), Accept:'application/json'}})
+            .then(function (response) { return response.json().then(function (data) { if (!response.ok) throw new Error(data.error || 'Cadastro recusado.'); return data; }); })
+            .then(function () { publisherCreateForm.reset(); if (message) { message.textContent='Certificado cadastrado como rascunho; nenhuma confiança foi aprovada.'; message.dataset.state='success'; } publishersLoaded=false; return loadPublishers(); })
+            .catch(function (error) { if (message) { message.textContent=error.message; message.dataset.state='error'; } });
+    });
+    var publisherRefresh = root.querySelector('[data-publisher-refresh]');
+    if (publisherRefresh) publisherRefresh.addEventListener('click', function () { publishersLoaded=false; loadPublishers(); });
+    var publisherAdd = root.querySelector('[data-publisher-add]');
+    if (publisherAdd) publisherAdd.addEventListener('click', function () { var panel=root.querySelector('[data-publisher-create-panel]'); panel.hidden=!panel.hidden; if (!panel.hidden) panel.querySelector('input[name="friendly_name"]').focus(); });
+    if (publisherList) publisherList.addEventListener('click', function (event) {
+        var button = event.target.closest('button[data-publisher-action],button[data-grant-action]');
+        var syncButton = event.target.closest('button[data-sync-endpoint]');
+        if (syncButton) {
+            var syncReason=window.prompt('Motivo para sincronizar a política assinada neste endpoint:');
+            if (!syncReason || !syncReason.trim()) return;
+            var syncUrl=root.dataset.publisherSyncBase.replace('00000000-0000-0000-0000-000000000000',encodeURIComponent(syncButton.dataset.syncEndpoint));
+            syncButton.disabled=true; publisherMutation(syncUrl,{reason:syncReason.trim()}).catch(function(error){window.alert(error.message);}).finally(function(){syncButton.disabled=false;});
+            return;
+        }
+        if (!button) return;
+        var reason = window.prompt('Informe o motivo auditável da operação:');
+        if (!reason || !reason.trim()) return;
+        var url = button.dataset.publisherAction ? publisherUrl(button.dataset.id, button.dataset.publisherAction) : '/software/publisher-grants/' + encodeURIComponent(button.dataset.id) + '/' + button.dataset.grantAction + '/';
+        button.disabled=true; publisherMutation(url,{reason:reason.trim()}).catch(function(error){ window.alert(error.message); }).finally(function(){button.disabled=false;});
+    });
+    if (publisherList) publisherList.addEventListener('submit', function (event) {
+        var form = event.target.closest('[data-grant-form]'); if (!form) return; event.preventDefault();
+        var data=new FormData(form); var operations=data.getAll('operation_scopes'); var scope=data.get('scope');
+        var endpoints=scope==='global'?[]:data.getAll('endpoint_ids');
+        if (!operations.length || (scope==='endpoint' && !endpoints.length)) { window.alert('Selecione endpoints e operações.'); return; }
+        publisherMutation(publisherUrl(form.dataset.grantForm,'grants'),{scope:scope,endpoint_ids:endpoints,operation_scopes:operations,reason:data.get('reason')})
+            .then(function(){window.alert('Escopo criado como rascunho. Aprove-o separadamente.');})
+            .catch(function(error){window.alert(error.message);});
     });
 
     root.querySelector("[data-software-search]").addEventListener("input", renderInventory);
@@ -538,5 +808,10 @@
     drawerBackdrop.addEventListener("click", closeDrawer);
     document.addEventListener("keydown", function (event) { if (event.key === "Escape" && !drawer.hidden) closeDrawer(); });
 
+    var requestedTab = new URLSearchParams(window.location.search).get('tab');
+    if (requestedTab) {
+        var requestedButton = root.querySelector('[data-software-tab="' + CSS.escape(requestedTab) + '"]');
+        if (requestedButton) requestedButton.click();
+    }
     loadInventory();
 })();

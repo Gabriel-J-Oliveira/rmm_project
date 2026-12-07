@@ -206,6 +206,8 @@ internal static class JobRuntimeTests
             Check(JsonSerializer.Serialize(result).Contains("\"reboot_required\":true") && calls==1,"Synthetic confirmation/reboot contract failed.");
             await executor.InstallAsync(config,"synthetic",CancellationToken.None);
             Check(calls==1,"Already installed package executed twice.");
+            await SoftwareMsiV2Tests.RunAsync();
+            await SoftwareExeV2Tests.RunAsync();
         }
         finally{Directory.Delete(root,true);}
     }
@@ -217,6 +219,16 @@ internal static class JobRuntimeTests
         catch(OperationCanceledException){}
         Check(clock.Elapsed<TimeSpan.FromSeconds(5),"Owned tree did not terminate promptly.");
         Check(await OwnedProcess.RunAsync(Path.Combine(Environment.SystemDirectory,"cmd.exe"),"/d /c exit 0",CancellationToken.None)==0,"Owned process exit code lost.");
+        const string secretName = "NIGHTOWL_EXE_PARENT_SECRET";
+        string? prior = Environment.GetEnvironmentVariable(secretName);
+        try
+        {
+            Environment.SetEnvironmentVariable(secretName, "must-not-be-inherited");
+            Check(await OwnedProcess.RunAsync(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                    new[] { "/d", "/c", $"if defined {secretName} exit 71" }, CancellationToken.None) == 0,
+                "The EXE argument-vector launcher inherited a sensitive parent-process variable.");
+        }
+        finally { Environment.SetEnvironmentVariable(secretName, prior); }
     }
     private static async Task Recovery()
     {
@@ -262,7 +274,7 @@ internal static class JobRuntimeTests
             {
                 config.AllowedOperationalActions.Add("run_approved_script");
                 config.ApprovedScriptsEnabled = true;
-                config.AllowedScriptVersions.Add("environment_diagnostic:1");
+                config.AllowedScriptVersions.Add("connectivity_dns:2");
             }
             config.AgentToken=Environment.GetEnvironmentVariable("NIGHTOWL_TEST_TOKEN")!;
             config.MachineId=Environment.GetEnvironmentVariable("NIGHTOWL_TEST_MACHINE")!;

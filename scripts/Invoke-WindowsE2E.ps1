@@ -53,6 +53,45 @@ try {
     New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA, $env:TEMP -Force | Out-Null
     if ($BrowserOnly) {
         $env:NIGHTOWL_TEST_BROWSER_E2E = '1'
+        # Run the Software Center browser contract before the unrelated terminal
+        # smoke. A ConPTY/CDP failure must not skip desktop/mobile coverage for
+        # software profiles; both checks remain required by this gate.
+        $softwareCenterWork = Join-Path $work 'software-center-artifacts'
+        $env:NIGHTOWL_E2E_ARTIFACT_DIR = $softwareCenterWork
+        $softwareCenterArguments = @('manage.py', 'test',
+            'dashboard.test_software_center.SoftwareCenterVisualTests.test_software_center_real_data_drawer_responsive_layout_and_screenshots',
+            '--testrunner', 'agents.ci_runner.WindowsBrowserE2ERunner', '--noinput', '--verbosity', '2')
+        $softwareCenterProcess = Start-Process -FilePath $python -ArgumentList $softwareCenterArguments -Credential $credential -LoadUserProfile `
+            -WorkingDirectory $env:GITHUB_WORKSPACE -RedirectStandardOutput $out -RedirectStandardError $err -Wait -PassThru
+        Get-Content $out
+        Get-Content $err
+        if ($softwareCenterProcess.ExitCode -ne 0) { throw "Software center browser E2E failed with exit code $($softwareCenterProcess.ExitCode)" }
+        $softwareCenterImages = Join-Path $softwareCenterWork 'nightowl-software-center'
+        $softwareCenterTarget = Join-Path $env:RUNNER_TEMP 'nightowl-software-center'
+        New-Item -ItemType Directory -Path $softwareCenterTarget -Force | Out-Null
+        $screenshots = @(Get-ChildItem -LiteralPath $softwareCenterImages -Filter '*.png' -File -ErrorAction Stop)
+        if ($screenshots.Count -ne 12) { throw 'Software Center browser E2E did not produce all twelve desktop/mobile screenshots' }
+        Copy-Item -LiteralPath $screenshots.FullName -Destination $softwareCenterTarget -Force
+
+        # Keep printer operation UI coverage independent of the later ConPTY
+        # smoke. This fixture intercepts the API and proves no AgentJob is sent.
+        $printerOperationsWork = Join-Path $work 'printer-operations-artifacts'
+        $env:NIGHTOWL_E2E_ARTIFACT_DIR = $printerOperationsWork
+        $printerOperationsArguments = @('manage.py', 'test',
+            'agents.test_printer_operations.PrinterOperationBrowserTests.test_endpoint_printer_operation_confirmation_and_mobile_layout',
+            '--testrunner', 'agents.ci_runner.WindowsBrowserE2ERunner', '--noinput', '--verbosity', '2')
+        $printerOperationsProcess = Start-Process -FilePath $python -ArgumentList $printerOperationsArguments -Credential $credential -LoadUserProfile `
+            -WorkingDirectory $env:GITHUB_WORKSPACE -RedirectStandardOutput $out -RedirectStandardError $err -Wait -PassThru
+        Get-Content $out
+        Get-Content $err
+        if ($printerOperationsProcess.ExitCode -ne 0) { throw "Printer operations browser E2E failed with exit code $($printerOperationsProcess.ExitCode)" }
+        $printerOperationsImages = Join-Path $printerOperationsWork 'nightowl-printer-operations'
+        $printerOperationsTarget = Join-Path $env:RUNNER_TEMP 'nightowl-printer-operations'
+        New-Item -ItemType Directory -Path $printerOperationsTarget -Force | Out-Null
+        $printerOperationsImagesFound = @(Get-ChildItem -LiteralPath $printerOperationsImages -Filter '*.png' -File -ErrorAction Stop)
+        if ($printerOperationsImagesFound.Count -ne 2) { throw 'Printer operations browser E2E did not produce both desktop/mobile screenshots' }
+        Copy-Item -LiteralPath $printerOperationsImagesFound.FullName -Destination $printerOperationsTarget -Force
+
         $arguments = @('manage.py', 'test', 'agents.test_terminal_browser.TerminalBrowserSmokeTests.test_real_browser_real_pty_simulated_local_consent_click',
             '--testrunner', 'agents.ci_runner.WindowsBrowserE2ERunner', '--noinput', '--verbosity', '2')
     } else {
@@ -79,25 +118,6 @@ try {
         $nocScreenshots = @(Get-ChildItem -LiteralPath $nocImages -Filter '*.png' -File -ErrorAction Stop)
         if ($nocScreenshots.Count -ne 2) { throw 'NOC desktop and mobile screenshots are required' }
         Copy-Item -LiteralPath $nocScreenshots.FullName -Destination $nocTarget -Force
-
-        # The software-center visual contract uses a real Django test database,
-        # real inventory fixtures, and the pinned Chrome under the same isolated user.
-        $softwareCenterWork = Join-Path $work 'software-center-artifacts'
-        $env:NIGHTOWL_E2E_ARTIFACT_DIR = $softwareCenterWork
-        $softwareCenterArguments = @('manage.py', 'test',
-            'dashboard.test_software_center.SoftwareCenterVisualTests.test_software_center_real_data_drawer_responsive_layout_and_screenshots',
-            '--testrunner', 'agents.ci_runner.WindowsBrowserE2ERunner', '--noinput', '--verbosity', '2')
-        $softwareCenterProcess = Start-Process -FilePath $python -ArgumentList $softwareCenterArguments -Credential $credential -LoadUserProfile `
-            -WorkingDirectory $env:GITHUB_WORKSPACE -RedirectStandardOutput $out -RedirectStandardError $err -Wait -PassThru
-        Get-Content $out
-        Get-Content $err
-        if ($softwareCenterProcess.ExitCode -ne 0) { throw "Software center browser E2E failed with exit code $($softwareCenterProcess.ExitCode)" }
-        $softwareCenterImages = Join-Path $softwareCenterWork 'nightowl-software-center'
-        $softwareCenterTarget = Join-Path $env:RUNNER_TEMP 'nightowl-software-center'
-        New-Item -ItemType Directory -Path $softwareCenterTarget -Force | Out-Null
-        $screenshots = @(Get-ChildItem -LiteralPath $softwareCenterImages -Filter '*.png' -File -ErrorAction Stop)
-        if ($screenshots.Count -ne 6) { throw 'Software Center browser E2E did not produce all six desktop/mobile screenshots' }
-        Copy-Item -LiteralPath $screenshots.FullName -Destination $softwareCenterTarget -Force
 
         # Exercise the central execution-policy UI in its own isolated Django
         # test database and synthetic endpoint records, using the same pinned
@@ -160,6 +180,28 @@ try {
         }
         Remove-Item Env:NIGHTOWL_E2E_ARTIFACT_DIR -ErrorAction SilentlyContinue
         if ($serviceManagerProcess.ExitCode -ne 0) { throw "Service manager browser E2E failed with exit code $($serviceManagerProcess.ExitCode)" }
+
+        # Printer inventory uses only a synthetic, read-only browser fixture.
+        # Its refresh API is intercepted by the browser test and creates no AgentJob.
+        $printerInventoryWork = Join-Path $work 'printer-inventory-artifacts'
+        $env:NIGHTOWL_E2E_ARTIFACT_DIR = $printerInventoryWork
+        $printerInventoryArguments = @('manage.py', 'test',
+            'agents.test_printer_inventory.PrinterInventoryBrowserTests.test_endpoint_printer_inventory_responsive_real_ui',
+            '--testrunner', 'agents.ci_runner.WindowsBrowserE2ERunner', '--noinput', '--verbosity', '2')
+        $printerInventoryProcess = Start-Process -FilePath $python -ArgumentList $printerInventoryArguments -Credential $credential -LoadUserProfile `
+            -WorkingDirectory $env:GITHUB_WORKSPACE -RedirectStandardOutput $out -RedirectStandardError $err -Wait -PassThru
+        Get-Content $out
+        Get-Content $err
+        $printerInventoryImages = Join-Path $printerInventoryWork 'nightowl-printer-inventory'
+        $printerInventoryTarget = Join-Path $env:RUNNER_TEMP 'nightowl-printer-inventory'
+        New-Item -ItemType Directory -Path $printerInventoryTarget -Force | Out-Null
+        if ($printerInventoryProcess.ExitCode -eq 0) {
+            $images = @(Get-ChildItem -LiteralPath $printerInventoryImages -Filter '*.png' -File -ErrorAction Stop)
+            if ($images.Count -ne 2) { throw 'Printer inventory browser E2E did not produce both expected viewport screenshots' }
+            Copy-Item -LiteralPath $images.FullName -Destination $printerInventoryTarget -Force
+        }
+        Remove-Item Env:NIGHTOWL_E2E_ARTIFACT_DIR -ErrorAction SilentlyContinue
+        if ($printerInventoryProcess.ExitCode -ne 0) { throw "Printer inventory browser E2E failed with exit code $($printerInventoryProcess.ExitCode)" }
 
         # Asset records are exercised against a real Django live server and
         # isolated synthetic database; no real endpoint or agent is contacted.

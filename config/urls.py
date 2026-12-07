@@ -29,8 +29,14 @@ from dashboard import asset_record_views
 from dashboard import capacity_views
 from dashboard import software_center_views
 from dashboard import software_package_views
+from dashboard import software_publisher_views
+from dashboard import software_campaign_views
+from dashboard import printer_profile_views
+from dashboard import printer_campaign_views
+from dashboard import approved_script_views
 from agents import software_operation_views
 from dashboard import fleet_views
+from dashboard import stable_coverage_views
 from config import views as config_views
 from tickets import views as ticket_views
 
@@ -48,7 +54,11 @@ urlpatterns = [
     path('api/agent/rollout-campaigns/<uuid:pk>/', fleet_views.rollout_detail, name='api-rollout-detail'),
     path('api/agent/rollout-campaigns/<uuid:pk>/actions/', fleet_views.rollout_control, name='api-rollout-actions'),
     path('api/agent/rollout-campaigns/<uuid:pk>/waves/<uuid:wave_id>/actions/', fleet_views.rollout_control, name='api-rollout-wave-actions'),
+    path('api/agent/stable-coverage/', stable_coverage_views.stable_coverage_data, name='api-stable-coverage'),
+    path('api/agent/stable-coverage/<uuid:release_id>/rounds/', stable_coverage_views.stable_coverage_rounds, name='api-stable-coverage-rounds'),
+    path('api/agent/stable-coverage/<uuid:release_id>/targets/<uuid:target_id>/attempts/', stable_coverage_views.stable_coverage_attempts, name='api-stable-coverage-attempts'),
     path('agent-rollouts/', fleet_views.rollout_operations, name='agent-rollouts'),
+    path('approved-scripts/', approved_script_views.approved_script_library, name='approved-script-library'),
     path('api/endpoints/<str:pk>/', dashboard_views.endpoint_detail_data, name='api-endpoint-detail'),
     path('api/deployments/windows/', dashboard_views.deployment_create, name='api-deployment-create'),
     path('api/deployments/windows/history/', dashboard_views.deployment_history, name='api-deployment-history'),
@@ -92,6 +102,20 @@ urlpatterns = [
     path('events/', dashboard_views.events_list, name='events-list'),
     path('jobs/', dashboard_views.jobs_list, name='jobs-list'),
     path('jobs/data/', dashboard_views.jobs_data, name='jobs-data'),
+    path('jobs/automations/policies/signals/', automation_views.intelligent_policy_signals,
+         name='job-intelligent-policy-signals'),
+    path('jobs/automations/policies/scope-catalog/', automation_views.intelligent_policy_scope_catalog,
+         name='job-intelligent-policy-scope-catalog'),
+    path('jobs/automations/policies/scope-bindings/', automation_views.intelligent_policy_scope_binding,
+         name='job-intelligent-policy-scope-binding'),
+    path('jobs/automations/policies/preview/', automation_views.intelligent_policies,
+         name='job-intelligent-policy-preview'),
+    path('jobs/automations/policies/', automation_views.intelligent_policies,
+         name='job-intelligent-policies'),
+    path('jobs/automations/policies/<uuid:policy_id>/', automation_views.intelligent_policies,
+         name='job-intelligent-policy-detail'),
+    path('jobs/automations/policies/<uuid:policy_id>/run/', automation_views.intelligent_policy_run,
+         name='job-intelligent-policy-run'),
     path('jobs/automations/', automation_views.automations, name='job-automations'),
     path('api/endpoints/<uuid:endpoint_id>/automation-policies/', automation_views.endpoint_policies, name='api-endpoint-automation-policies'),
     path('api/endpoints/<uuid:endpoint_id>/automation-policies/<uuid:definition_id>/run/', automation_views.endpoint_policy_run, name='api-endpoint-automation-policy-run'),
@@ -136,6 +160,34 @@ urlpatterns = [
     path('software/packages/<uuid:pk>/revoke/', software_package_views.software_package_revoke, name='software-package-revoke'),
     path('software/packages/<uuid:pk>/delete/', software_package_views.software_package_delete, name='software-package-delete'),
     path('software/packages/<uuid:pk>/download/', software_package_views.software_package_download, name='software-package-download'),
+    path('software/data/publishers/', software_publisher_views.software_publishers_data, name='software-publishers-data'),
+    path('software/publishers/create/', software_publisher_views.software_publisher_create, name='software-publisher-create'),
+    path('software/publishers/<uuid:pk>/approve/', software_publisher_views.software_publisher_approve, name='software-publisher-approve'),
+    path('software/publishers/<uuid:pk>/revoke/', software_publisher_views.software_publisher_revoke, name='software-publisher-revoke'),
+    path('software/publishers/<uuid:pk>/grants/', software_publisher_views.software_publisher_grant_create, name='software-publisher-grant-create'),
+    path('software/publisher-grants/<uuid:pk>/approve/', software_publisher_views.software_publisher_grant_approve, name='software-publisher-grant-approve'),
+    path('software/publisher-grants/<uuid:pk>/revoke/', software_publisher_views.software_publisher_grant_revoke, name='software-publisher-grant-revoke'),
+    path('software/campaigns/endpoints/', software_campaign_views.software_campaign_endpoints, name='software-campaign-endpoints'),
+    path('software/campaigns/preview/', software_campaign_views.software_campaign_preview, name='software-campaign-preview'),
+    path('software/campaigns/', software_campaign_views.software_campaign_list, name='software-campaign-list'),
+    path('software/campaigns/create/', software_campaign_views.software_campaign_create, name='software-campaign-create'),
+    path('software/campaigns/<uuid:campaign_id>/', software_campaign_views.software_campaign_detail, name='software-campaign-detail'),
+    path('software/campaigns/<uuid:campaign_id>/<slug:action>/', software_campaign_views.software_campaign_action, name='software-campaign-action'),
+    path('software/publishers/sync/<uuid:endpoint_id>/', software_publisher_views.software_publisher_sync_endpoint, name='software-publisher-sync-endpoint'),
+    path('software/publishers/reconcile/', software_publisher_views.software_publisher_reconcile, name='software-publisher-reconcile'),
+    path('software/printer-profiles/', printer_profile_views.printer_profiles, name='printer-profiles'),
+    path('software/printer-profiles/create/', printer_profile_views.printer_profile_create, name='printer-profile-create'),
+    path('software/printer-profiles/<uuid:pk>/', printer_profile_views.printer_profile_detail, name='printer-profile-detail'),
+    path('software/printer-profiles/<uuid:pk>/revise/', printer_profile_views.printer_profile_revise, name='printer-profile-revise'),
+    path('software/printer-profiles/<uuid:pk>/revisions/<int:revision>/approve/', printer_profile_views.printer_profile_approve, name='printer-profile-approve'),
+    path('software/printer-profiles/<uuid:pk>/revisions/<int:revision>/revoke/', printer_profile_views.printer_profile_revoke, name='printer-profile-revoke'),
+    path('software/printer-campaigns/endpoints/', printer_campaign_views.printer_campaign_endpoints, name='printer-campaign-endpoints'),
+    path('software/printer-campaigns/preview/', printer_campaign_views.printer_campaign_preview_view, name='printer-campaign-preview'),
+    path('software/printer-campaigns/create/', printer_campaign_views.printer_campaign_create_view, name='printer-campaign-create'),
+    path('software/printer-campaigns/', printer_campaign_views.printer_campaign_list_view, name='printer-campaign-list'),
+    path('software/printer-campaigns/<uuid:campaign_id>/', printer_campaign_views.printer_campaign_detail_view, name='printer-campaign-detail'),
+    path('software/printer-campaigns/<uuid:campaign_id>/<slug:action>/', printer_campaign_views.printer_campaign_action_view, name='printer-campaign-action'),
+    path('software/printer-campaigns/<uuid:campaign_id>/targets/<uuid:target_id>/verify/', printer_campaign_views.printer_campaign_target_verify_view, name='printer-campaign-target-verify'),
     path('policies/alerts/', alert_policy_views.alert_policies, name='alert-policies'),
     path('policies/alerts/<slug:key>/', alert_policy_views.edit_alert_policy, name='alert-policy-edit'),
     path('software-policies/', dashboard_views.software_policies, name='software-policies'),

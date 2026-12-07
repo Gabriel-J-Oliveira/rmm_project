@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 using NightOwl.Agent.Windows.Models;
+using NightOwl.Agent.Windows.Jobs;
 using NightOwl.Agent.Windows.Services;
 
 namespace NightOwl.Agent.Windows.Collectors;
@@ -135,7 +136,7 @@ public sealed class WindowsInventoryCollector
         }, new List<Dictionary<string, object?>>()) : new();
         List<Dictionary<string, object?>> software = plan.Ancillary ? CollectSection("software", GetSoftware, new List<Dictionary<string, object?>>()) : new();
         Dictionary<string, object?> security = plan.Ancillary ? CollectSection("security", () => GetSecurityCore(software, bitlocker), new Dictionary<string, object?>()) : new();
-        Dictionary<string, object?> patches = plan.Ancillary ? CollectSection("patches", GetPatchStatus, new Dictionary<string, object?>()) : new();
+          Dictionary<string, object?> patches = plan.Ancillary ? CollectSection("patches", () => GetPatchStatus(config.MachineId), new Dictionary<string, object?>()) : new();
         Dictionary<string, object?> winrm = plan.Basic ? CollectWinRm() : new();
 
         foreach ((string name, Dictionary<string, object?> section, bool requested) in new[] {
@@ -352,23 +353,39 @@ try { foreach ($path in @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Servi
         };
     }
 
-    public Dictionary<string, object?> GetPatchStatus()
-        => RunExclusiveCollection(GetPatchStatusCore);
+    public Dictionary<string, object?> GetPatchStatus(string machineId = "")
+        => RunExclusiveCollection(() => GetPatchStatusCore(machineId));
 
-    private Dictionary<string, object?> GetPatchStatusCore()
+    private Dictionary<string, object?> GetPatchStatusCore(string machineId)
     {
-        List<string> rebootReasons = GetRebootPendingReasons();
+        Dictionary<string, object?> rebootEvidence = new WindowsRestartNative().ReadRebootEvidence(machineId);
+        string rebootState = rebootEvidence.GetValueOrDefault("state")?.ToString() ?? "indeterminate";
+        var rebootSources = rebootEvidence.GetValueOrDefault("sources") as List<Dictionary<string, object?>>
+            ?? new List<Dictionary<string, object?>>();
+        List<string> rebootReasons = rebootSources
+            .Where(source => Equals(source.GetValueOrDefault("state"), "pending"))
+            .Select(source => source.GetValueOrDefault("source")?.ToString() ?? "")
+            .Where(source => source.Length > 0).Distinct().ToList();
         Dictionary<string, object?> updateInfo = GetWindowsUpdateInfo();
         List<Dictionary<string, object?>> hotfixes = GetInstalledHotfixes();
 
+        IReadOnlyList<Dictionary<string, object?>> availableUpdates;
+        string availableUpdatesError = "";
+        try { availableUpdates = NightOwl.Agent.Windows.Jobs.WindowsUpdateAgent.QueryAvailable(machineId); }
+        catch { availableUpdates = Array.Empty<Dictionary<string, object?>>(); availableUpdatesError = "windows_update_source_unavailable"; }
         return new Dictionary<string, object?>
         {
             ["status"] = "partial",
-            ["reboot_pending"] = rebootReasons.Count > 0,
+            ["machine_id"] = machineId,
+            ["reboot_pending"] = rebootState switch { "pending" => true, "not_pending" => false, _ => null },
+            ["reboot_pending_state"] = rebootState,
             ["reboot_pending_reasons"] = rebootReasons,
+            ["reboot_evidence"] = rebootSources,
             ["last_windows_update_check"] = updateInfo.GetValueOrDefault("last_windows_update_check"),
             ["last_windows_update_install"] = updateInfo.GetValueOrDefault("last_windows_update_install"),
             ["pending_updates_count"] = updateInfo.GetValueOrDefault("pending_updates_count"),
+            ["available_updates"] = availableUpdates,
+            ["available_updates_error"] = availableUpdatesError,
             ["pending_updates_error"] = updateInfo.GetValueOrDefault("pending_updates_error"),
             ["installed_hotfixes"] = hotfixes.Take(80).ToList(),
             ["installed_hotfix_count"] = hotfixes.Count,
@@ -1054,45 +1071,6 @@ try { foreach ($path in @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Servi
         }
     }
 
-    private static List<string> GetRebootPendingReasons()
-    {
-        string[] keys =
-        {
-            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
-            @"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
-            @"SYSTEM\CurrentControlSet\Control\Session Manager"
-        };
-        List<string> reasons = new();
-        foreach (string keyName in keys)
-        {
-            try
-            {
-                using RegistryKey? key = Registry.LocalMachine.OpenSubKey(keyName);
-                if (key is null)
-                {
-                    continue;
-                }
-
-                if (keyName.EndsWith("Session Manager", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (key.GetValue("PendingFileRenameOperations") is not null)
-                    {
-                        reasons.Add("pending_file_rename_operations");
-                    }
-                }
-                else
-                {
-                    reasons.Add(keyName.Split('\\').Last());
-                }
-            }
-            catch
-            {
-                // Ignore registry read errors for reboot hints.
-            }
-        }
-        return reasons.Distinct().ToList();
-    }
-
     private static Dictionary<string, object?> GetWindowsUpdateInfo()
     {
         Dictionary<string, object?> info = RunPowerShellObject("""
@@ -1162,7 +1140,7 @@ try { foreach ($path in @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Servi
         public void Dispose() { JobCancellation.Value=_previous; }
     }
 
-    private static object? RunPowerShellJson(string script, int timeoutSeconds)
+    internal static object? RunPowerShellJson(string script, int timeoutSeconds)
     {
         string command = "$ErrorActionPreference='SilentlyContinue'; " + script + " | ConvertTo-Json -Depth 8 -Compress";
         string encodedCommand = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));

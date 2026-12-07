@@ -11538,6 +11538,13 @@ body.page-noc .noc-card-actionable.has-mock-status::before {
 .automation-form > label small,
 [data-automation-definitions] td small { display: block; margin-top: 4px; color: var(--text-muted, #9a9bad); font-size: 11px; line-height: 1.4; white-space: normal; }
 .automation-form > label small { font-weight: 400; }
+.automation-form [data-native-action-fields] { display: contents; }
+.automation-form .native-action-field { grid-column: span 1; }
+.automation-form .native-action-field[hidden] { display: none; }
+.automation-form .native-action-field small { display: block; color: var(--text-muted, #9a9bad); font-size: 11px; line-height: 1.4; }
+.automation-form .native-action-description { grid-column: 1 / -1; margin: 0; color: var(--text-secondary); font-size: 12px; }
+.automation-form select[multiple] { min-height: 76px; }
+.automation-form :is(input, select, button):focus-visible { outline: 2px solid var(--soft-purple); outline-offset: 2px; }
 .automation-row-actions button { margin: 3px; }
 .automation-icon-button { display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 1px solid var(--border); border-radius: 6px; background: var(--panel, #10121d); color: var(--text-primary); cursor: pointer; }
 .automation-icon-button:hover { border-color: var(--soft-purple); }
@@ -34377,3 +34384,50 @@ body.page-endpoint-detail .endpoint-actions-card .endpoint-action-group { margin
 body.page-endpoint-detail .endpoint-actions-card .endpoint-action-group h3 { margin: 0 0 .75rem; }
 body.page-endpoint-detail .endpoint-actions-card .endpoint-remote-actions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: .75rem; }
 body.page-endpoint-detail .endpoint-actions-card .endpoint-actions-danger { border-top: 1px solid var(--critical); padding-top: 1rem; }
+
+/* Intelligent execution policies extend the existing automation workspace. */
+.execution-policy-workspace { min-width: 0; margin-top: 2rem; padding-top: 1.5rem; border-top: 1px solid var(--border); }
+.execution-policy-heading { align-items: flex-start; }
+.execution-policy-form { display: grid; gap: 1rem; margin-block: 1rem 1.5rem; }
+.execution-policy-form > fieldset, .policy-conditions { min-width: 0; border: 1px solid var(--border); border-radius: 6px; padding: 1rem; }
+.execution-policy-form legend, .policy-conditions legend { padding-inline: .4rem; font-weight: 650; }
+.execution-policy-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
+.execution-policy-grid > label { display: flex; flex-direction: column; gap: .4rem; min-width: 0; font-size: 13px; }
+.execution-policy-form input, .execution-policy-form select, .execution-policy-form textarea { width: 100%; min-width: 0; padding: .6rem; border: 1px solid var(--border); border-radius: 5px; background: var(--panel, #10121d); color: var(--text-primary); font: inherit; }
+.execution-policy-form input[type="checkbox"] { width: auto; }
+.execution-policy-form [hidden] { display: none !important; }
+.execution-policy-grid .policy-wide, .policy-action-description, .execution-policy-form [data-policy-action-fields] { grid-column: 1 / -1; }
+.policy-action-fields { display: contents; }
+.policy-action-fields .native-action-field { display: flex; flex-direction: column; gap: .4rem; font-size: 13px; }
+.policy-action-fields .native-action-field small { color: var(--text-muted, #9a9bad); font-size: 11px; }
+.policy-action-description, .muted-text { color: var(--text-secondary); font-size: 12px; }
+.policy-condition-toolbar { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: .8rem; }
+.policy-condition-toolbar label { display: grid; gap: .4rem; min-width: min(100%, 220px); }
+.policy-condition-row { display: grid; grid-template-columns: minmax(160px, 1.5fr) minmax(140px, 1fr) minmax(120px, .8fr) 40px; align-items: end; gap: .65rem; margin-top: .7rem; }
+.policy-condition-row select, .policy-condition-row input { min-width: 0; padding: .55rem; border: 1px solid var(--border); border-radius: 5px; background: var(--panel, #10121d); color: var(--text-primary); }
+.policy-condition-value { min-width: 0; }
+.execution-policy-actions { display: flex; flex-wrap: wrap; gap: .6rem; }
+.policy-preview-panel, .policy-list-panel, .policy-history-panel { margin-block: 1rem; }
+.policy-list-panel td small, .policy-history-panel td small { display: block; margin-top: .25rem; color: var(--text-secondary); }
+.policy-pagination { display: flex; justify-content: flex-end; align-items: center; gap: .75rem; padding: .8rem 0; }
+.policy-pagination button, .execution-policy-actions button { min-height: 38px; }
+.ad-policy-scope { margin-top: .5rem; }
+.ad-scope-binding { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; align-items: end; margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+.ad-scope-binding h4 { grid-column: 1 / -1; margin: 0; }
+.ad-scope-binding label { display: grid; gap: .4rem; min-width: 0; font-size: 13px; }
+.ad-scope-binding button { min-height: 38px; }
+.policy-history-dialog { width: min(760px, calc(100vw - 2rem)); max-height: min(80vh, 800px); overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text-primary); padding: 1.25rem; }
+.policy-history-dialog::backdrop { background: rgb(0 0 0 / .55); }
+.policy-condition-row :focus-visible, .execution-policy-form :focus-visible { outline: 2px solid var(--soft-purple); outline-offset: 2px; }
+@media (max-width: 820px) { .execution-policy-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) {
+    .execution-policy-grid { grid-template-columns: minmax(0, 1fr); }
+    .execution-policy-grid .policy-wide, .policy-action-description, .execution-policy-form [data-policy-action-fields] { grid-column: 1; }
+    .policy-condition-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 40px; }
+    .policy-condition-value { grid-column: 1 / 3; grid-row: 2; }
+    .policy-condition-row > button { grid-column: 3; grid-row: 1 / 3; }
+    .execution-policy-actions { align-items: stretch; }
+    .execution-policy-actions button { flex: 1 1 100%; }
+    .ad-scope-binding { grid-template-columns: minmax(0, 1fr); }
+    .ad-scope-binding h4 { grid-column: 1; }
+}

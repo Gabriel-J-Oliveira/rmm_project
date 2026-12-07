@@ -3,7 +3,7 @@
 
 {% block title %}Central de Softwares | Night Owl{% endblock %}
 {% block body_class %}page-software{% endblock %}
-{% block styles %}<link rel="stylesheet" href="{% static 'css/software_center.css' %}?v=rc49-03c-a-1">{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{% static 'css/software_center.css' %}?v=rc49-03c-d-1"><link rel="stylesheet" href="{% static 'css/printer_profiles.css' %}?v=rc49-08b-2"><link rel="stylesheet" href="{% static 'css/printer_campaigns.css' %}?v=rc49-08d-1">{% endblock %}
 
 {% block breadcrumbs %}
 <nav class="breadcrumbs" aria-label="Breadcrumb"><span>Night Owl</span><i data-lucide="chevron-right"></i><strong>Central de Softwares</strong></nav>
@@ -11,6 +11,9 @@
 
 {% block content %}
 <main class="software-center" data-software-root data-inventory-url="{{ inventory_api_url }}" data-packages-url="{{ packages_api_url }}"
+      data-publishers-url="{{ publishers_api_url }}" data-publisher-create-url="{{ publisher_create_url }}" data-publisher-reconcile-url="{{ publisher_reconcile_url }}"
+      data-publisher-sync-base="{% url 'software-publisher-sync-endpoint' endpoint_id='00000000-0000-0000-0000-000000000000' %}"
+      data-can-manage-publishers="{{ can_manage_publishers|yesno:'true,false' }}"
       data-package-create-url="{{ package_create_url }}" data-package-detail-base="{% url 'software-package-detail' pk='00000000-0000-0000-0000-000000000000' %}"
       data-package-profile-base="{% url 'software-package-profile' pk='00000000-0000-0000-0000-000000000000' %}"
       data-package-profile-approve-base="{% url 'software-package-profile-approve' pk='00000000-0000-0000-0000-000000000000' %}"
@@ -20,12 +23,50 @@
       data-can-configure-profile="{{ can_configure_software_profiles|yesno:'true,false' }}"
       data-can-approve-profile="{{ can_approve_software_profiles|yesno:'true,false' }}"
       data-can-execute-operations="{{ can_execute_software_operations|yesno:'true,false' }}"
-      data-can-download="{{ can_download_packages|yesno:'true,false' }}">
+      data-can-download="{{ can_download_packages|yesno:'true,false' }}"
+      data-software-campaign-endpoints-url="{% url 'software-campaign-endpoints' %}"
+      data-software-campaign-preview-url="{% url 'software-campaign-preview' %}"
+      data-software-campaign-create-url="{% url 'software-campaign-create' %}"
+      data-software-campaign-list-url="{% url 'software-campaign-list' %}"
+      data-software-campaign-detail-base="{% url 'software-campaign-detail' campaign_id='00000000-0000-0000-0000-000000000000' %}"
+      data-software-campaign-action-base="{% url 'software-campaign-action' campaign_id='00000000-0000-0000-0000-000000000000' action='pause' %}"
+      data-software-campaigns-enabled="{{ software_campaigns_enabled|yesno:'true,false' }}"
+      data-software-campaign-dispatch-enabled="{{ software_campaign_dispatch_enabled|yesno:'true,false' }}"
+      data-software-campaign-dry-run="{{ software_campaign_dry_run|yesno:'true,false' }}"
+      data-software-campaign-default-concurrency="{{ software_campaign_default_concurrency }}"
+      data-software-campaign-global-concurrency="{{ software_campaign_global_concurrency }}"
+      data-software-campaign-timezone="{{ software_campaign_default_timezone }}"
+      data-printer-profiles-url="{% url 'printer-profiles' %}"
+      data-printer-profile-create-url="{% url 'printer-profile-create' %}"
+      data-printer-profile-detail-base="{% url 'printer-profile-detail' pk='00000000-0000-0000-0000-000000000000' %}"
+      data-printer-profile-revise-base="{% url 'printer-profile-revise' pk='00000000-0000-0000-0000-000000000000' %}"
+      data-printer-profile-approve-base="{% url 'printer-profile-approve' pk='00000000-0000-0000-0000-000000000000' revision=999999 %}"
+      data-printer-profile-revoke-base="{% url 'printer-profile-revoke' pk='00000000-0000-0000-0000-000000000000' revision=999999 %}"
+      data-can-view-printer-profiles="{{ can_view_printer_profiles|yesno:'true,false' }}"
+      data-can-create-printer-profiles="{{ can_create_printer_profiles|yesno:'true,false' }}"
+      data-can-edit-printer-profiles="{{ can_edit_printer_profiles|yesno:'true,false' }}"
+      data-can-approve-printer-profiles="{{ can_approve_printer_profiles|yesno:'true,false' }}"
+      data-can-revoke-printer-profiles="{{ can_revoke_printer_profiles|yesno:'true,false' }}"
+      data-printer-campaign-endpoints-url="{% url 'printer-campaign-endpoints' %}"
+      data-printer-campaign-preview-url="{% url 'printer-campaign-preview' %}"
+      data-printer-campaign-create-url="{% url 'printer-campaign-create' %}"
+      data-printer-campaign-list-url="{% url 'printer-campaign-list' %}"
+      data-printer-campaign-detail-base="{% url 'printer-campaign-detail' campaign_id='00000000-0000-0000-0000-000000000000' %}"
+      data-printer-campaign-action-base="{% url 'printer-campaign-action' campaign_id='00000000-0000-0000-0000-000000000000' action='pause' %}"
+      data-printer-campaign-verify-base="{% url 'printer-campaign-target-verify' campaign_id='00000000-0000-0000-0000-000000000000' target_id='11111111-1111-1111-1111-111111111111' %}"
+      data-can-run-printer-campaigns="{{ can_run_printer_campaigns|yesno:'true,false' }}"
+      data-can-verify-printer-campaigns="{{ can_verify_printer_campaigns|yesno:'true,false' }}"
+      data-printer-campaigns-enabled="{{ printer_campaigns_enabled|yesno:'true,false' }}"
+      data-printer-campaign-dispatch-enabled="{{ printer_campaign_dispatch_enabled|yesno:'true,false' }}"
+      data-printer-campaign-dry-run="{{ printer_campaign_dry_run|yesno:'true,false' }}"
+      data-printer-campaign-default-concurrency="{{ printer_campaign_default_concurrency }}"
+      data-printer-campaign-global-concurrency="{{ printer_campaign_global_concurrency }}"
+      data-printer-campaign-timezone="{{ printer_campaign_timezone }}">
     <form hidden aria-hidden="true">{% csrf_token %}</form>
     <header class="page-header software-header">
         <div class="alerts-command-title">
             <span class="command-icon page-header-icon"><i data-lucide="package"></i></span>
-            <div><h1 class="page-title">Central de Softwares</h1><p class="page-subtitle">Inventário coletado e cadastro de instaladores.</p></div>
+            <div><h1 class="page-title">Central de Softwares</h1><p class="page-subtitle">Inventário, instaladores e perfis desejados de impressão.</p></div>
         </div>
         <div class="software-header-actions">
             <button class="refresh-button" type="button" data-software-refresh><i data-lucide="refresh-cw"></i>Atualizar dados</button>
@@ -41,6 +82,9 @@
     <nav class="software-module-tabs" aria-label="Seções da Central de Softwares" role="tablist">
         <button class="is-active" type="button" role="tab" aria-label="Softwares coletados" aria-selected="true" data-software-tab="inventory"><i data-lucide="boxes"></i>Softwares coletados</button>
         <button type="button" role="tab" aria-label="Uploads" aria-selected="false" data-software-tab="uploads"><i data-lucide="package-open"></i>Uploads</button>
+        <button type="button" role="tab" aria-label="Publishers confiáveis" aria-selected="false" data-software-tab="publishers"><i data-lucide="badge-check"></i>Publishers confiáveis</button>
+        <button type="button" role="tab" aria-label="Distribuição" aria-selected="false" data-software-tab="campaigns"><i data-lucide="send"></i>Distribuição</button>
+        <button type="button" role="tab" aria-label="Perfis de impressão" aria-selected="false" data-software-tab="printer-profiles"><i data-lucide="printer"></i>Perfis de impressão</button>
     </nav>
 
     <section class="software-tab-panel is-active" role="tabpanel" data-software-panel="inventory">
@@ -53,10 +97,97 @@
         <div class="software-inventory-list" data-software-inventory></div>
     </section>
 
+    <section class="software-tab-panel" role="tabpanel" data-software-panel="campaigns" hidden>
+        <div class="software-publishers-heading"><div><h2>Campanhas de software</h2><p>Alvos congelados, despacho limitado e histórico por tentativa.</p></div>
+            <button type="button" class="refresh-button" data-campaign-refresh><i data-lucide="refresh-cw"></i>Atualizar campanhas</button></div>
+        <div class="software-campaign-safety" data-campaign-safety role="status"></div>
+        <form class="panel software-campaign-form" data-campaign-form>
+            {% csrf_token %}
+            <h3>Nova campanha</h3>
+            <label>Pacote aprovado<select name="package_id" data-campaign-packages required><option value="">Carregando pacotes…</option></select></label>
+            <label>Operação<select name="operation" required><option value="install">Instalar</option><option value="update">Atualizar</option><option value="uninstall">Desinstalar</option></select></label>
+            <label class="campaign-endpoint-search">Pesquisar endpoints<input type="search" data-campaign-endpoint-search placeholder="Hostname ou Machine ID"></label>
+            <div class="software-campaign-endpoints" data-campaign-endpoints role="group" aria-label="Endpoints selecionados"></div>
+            <label>Agendamento<select name="schedule_mode"><option value="immediate">Iniciar assim que habilitado</option><option value="scheduled">Agendar</option></select></label>
+            <label data-campaign-schedule-wrap hidden>Data e hora local<input type="datetime-local" name="scheduled_at"></label>
+            <label>Fuso horário<input name="timezone" value="{{ software_campaign_default_timezone }}" required></label>
+            <label>Concorrência por campanha<input name="concurrency_limit" type="number" min="1" max="{{ software_campaign_global_concurrency }}" value="{{ software_campaign_default_concurrency }}" required><small>O padrão é 5; use 1 para piloto. O limite global atual é {{ software_campaign_global_concurrency }}.</small></label>
+            <label>Motivo auditável<input name="reason" maxlength="500" required></label>
+            <div class="software-campaign-form-actions"><button type="button" class="refresh-button" data-campaign-preview>Pré-validar seleção</button><label class="software-campaign-confirm"><input type="checkbox" name="confirmation" required> Confirmo explicitamente esta campanha e seus alvos congelados.</label><button type="submit" class="refresh-button" data-campaign-submit disabled>Confirmar campanha</button></div>
+            <div data-campaign-preview-result class="software-campaign-preview" role="status"></div>
+            <p data-campaign-form-message class="software-form-message" role="status"></p>
+        </form>
+        <div data-campaign-list-state class="software-data-state" role="status">Campanhas não carregadas.</div>
+        <div data-campaign-list class="software-campaign-list"></div>
+        <div data-campaign-detail class="software-campaign-detail"></div>
+    </section>
+
     <section class="software-tab-panel" role="tabpanel" data-software-panel="uploads" hidden>
         <div class="software-uploads-heading"><div><h2>Instaladores cadastrados</h2><p>Metadados de pacotes registrados no NightOwl.</p></div><span class="software-count" data-software-package-count>0 pacotes</span></div>
         <div class="software-data-state" data-software-packages-state role="status">Carregando cadastros…</div>
         <div class="software-upload-grid" data-software-packages></div>
+    </section>
+
+    <section class="software-tab-panel" role="tabpanel" data-software-panel="publishers" hidden>
+        <div class="software-publishers-heading"><div><h2>Publishers confiáveis</h2><p>Certificados públicos, escopos aprovados e sincronização de políticas assinadas. O cadastro nunca aprova confiança automaticamente.</p></div>
+            <div class="software-form-actions"><button class="refresh-button" type="button" data-publisher-refresh><i data-lucide="refresh-cw"></i>Atualizar</button>
+            {% if can_manage_publishers %}<button class="refresh-button" type="button" data-publisher-add><i data-lucide="file-plus-2"></i>Cadastrar certificado</button>{% endif %}</div></div>
+        <div class="panel software-publisher-create-panel" data-publisher-create-panel hidden>
+            <form data-publisher-create-form enctype="multipart/form-data">
+                {% csrf_token %}
+                <label class="software-form-field"><span>Nome amigável <b>*</b></span><input name="friendly_name" maxlength="180" required></label>
+                <label class="software-form-field"><span>Certificado público de code signing (PEM/DER)</span><input name="certificate" type="file" accept=".cer,.crt,.pem,.der,application/x-pem-file"><small>Somente certificado público; chaves privadas não são aceitas.</small></label>
+                <label class="software-form-field"><span>PEM público extraído do instalador</span><textarea name="certificate_pem" rows="5" maxlength="65536" placeholder="Um certificado candidato pode ser copiado do drawer do instalador."></textarea><small>Metadados extraídos do PE não comprovam uma assinatura Authenticode válida.</small></label>
+                <label class="software-form-field"><span>Substitui ou renova registro (opcional)</span><select name="replaces_id" data-publisher-replacement><option value="">Cadastro inicial</option></select><small>O novo certificado ficará em rascunho e precisará de aprovação independente.</small></label>
+                <label class="software-form-field"><span>Motivo <b>*</b></span><input name="reason" maxlength="500" required></label>
+                <div class="software-form-actions"><button class="refresh-button" type="submit">Cadastrar para revisão</button></div>
+                <p class="software-form-message" data-publisher-create-message role="status"></p>
+            </form>
+        </div>
+        <div class="software-data-state" data-publishers-state role="status">Publishers não carregados.</div>
+        <div data-publishers-list class="software-publisher-list"></div>
+    </section>
+
+    <section class="software-tab-panel printer-profiles-panel" role="tabpanel" data-software-panel="printer-profiles" hidden>
+        <div class="software-publishers-heading"><div><h2>Catálogo de perfis de impressão</h2><p>Configurações desejadas versionadas. Esta etapa não instala nem altera impressoras.</p></div>
+            <div class="software-form-actions"><button class="refresh-button" type="button" data-printer-profile-refresh><i data-lucide="refresh-cw"></i>Atualizar</button>
+            {% if can_create_printer_profiles %}<button class="refresh-button" type="button" data-printer-profile-add><i data-lucide="plus"></i>Novo perfil</button>{% endif %}</div></div>
+        <div class="printer-profile-safety" role="note">Perfis aprovados descrevem o estado desejado. Drivers INF/CAT são apenas referências nesta fase; nenhuma instalação é executada.</div>
+        <div class="software-data-state" data-printer-profiles-state role="status">Perfis de impressão não carregados.</div>
+        <div class="printer-profile-list" data-printer-profiles-list></div>
+        <section class="printer-campaigns" aria-labelledby="printer-campaign-heading" data-printer-campaign-root>
+            <div class="software-publishers-heading printer-campaign-heading"><div><h2 id="printer-campaign-heading">Distribuição em massa</h2>
+                <p>Campanhas usam perfis aprovados e revalidam identidade, autorização e conflitos antes do despacho.</p></div>
+                {% if can_run_printer_campaigns %}<button type="button" class="refresh-button" data-printer-campaign-refresh>Atualizar campanhas</button>{% endif %}</div>
+            <div class="printer-campaign-notice" data-printer-campaign-config role="status"></div>
+            {% if can_run_printer_campaigns %}
+            <form class="printer-campaign-create" data-printer-campaign-form>
+                <h3>Nova campanha</h3>
+                <div class="printer-campaign-fields">
+                    <label>Perfil aprovado<select name="profile" required data-campaign-profile><option value="">Carregando perfis…</option></select></label>
+                    <label>Operação<select name="operation" required><option value="install">Instalar</option><option value="update">Atualizar</option><option value="repair">Reparar</option><option value="remove">Remover</option></select></label>
+                    <label>Agendar para (opcional)<input type="datetime-local" name="scheduled_at"></label>
+                    <label>Concorrência<input type="number" name="concurrency" min="1" max="25" value="{{ printer_campaign_default_concurrency }}" required><small>Piloto: 1 · padrão: 5 · teto global: {{ printer_campaign_global_concurrency }}</small></label>
+                </div>
+                <div class="printer-campaign-endpoint-picker">
+                    <label>Endpoints<input type="search" data-campaign-endpoint-query placeholder="Pesquisar hostname ou machine ID"></label>
+                    <div class="printer-campaign-picker-actions"><button type="button" class="refresh-button" data-campaign-endpoint-search>Pesquisar</button><span data-campaign-selected-count>0 selecionados (limite 1.000)</span></div>
+                    <div data-campaign-endpoint-results class="printer-campaign-endpoint-results" role="group" aria-label="Endpoints"></div>
+                    <div class="printer-campaign-picker-actions"><button type="button" class="refresh-button" data-campaign-endpoint-prev disabled>Anterior</button><span data-campaign-endpoint-page></span><button type="button" class="refresh-button" data-campaign-endpoint-next>Próxima</button></div>
+                </div>
+                <div class="printer-campaign-form-actions"><button type="button" class="refresh-button" data-printer-campaign-preview>Pré-validar campanha</button></div>
+                <div data-printer-campaign-preview-result class="printer-campaign-preview" hidden></div>
+                <div class="printer-campaign-confirm" data-campaign-confirm hidden>
+                    <label><input type="checkbox" data-campaign-confirm-check> Confirmo a operação descrita e a seleção de endpoints exibida na prévia.</label>
+                    <label>Motivo obrigatório<input type="text" name="reason" maxlength="500" data-campaign-reason required></label>
+                    <button type="button" class="refresh-button" data-campaign-create disabled>Criar campanha</button>
+                </div>
+                <p class="printer-campaign-message" data-campaign-message role="status"></p>
+            </form>
+            {% else %}<p class="printer-campaign-notice">Seu perfil não permite criar ou controlar campanhas de impressão.</p>{% endif %}
+            <div class="software-data-state" data-printer-campaign-state role="status">Campanhas não carregadas.</div>
+            <div class="printer-campaign-list" data-printer-campaign-list></div>
+        </section>
     </section>
 
     <div class="event-drawer-backdrop software-drawer-backdrop" data-software-drawer-backdrop hidden></div>
@@ -67,4 +198,4 @@
 </main>
 {% endblock %}
 
-{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-03c-a-1"></script>{% endblock %}
+{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-03c-p-4"></script><script src="{% static 'js/software_campaigns.js' %}?v=rc49-03c-d-2"></script><script src="{% static 'js/printer_profiles.js' %}?v=rc49-08b-2"></script><script src="{% static 'js/printer_campaigns.js' %}?v=rc49-08e-1"></script>{% endblock %}

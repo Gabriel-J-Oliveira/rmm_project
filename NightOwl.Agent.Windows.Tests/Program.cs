@@ -75,6 +75,7 @@ try
     if (args.Contains("--approved-scripts-only", StringComparer.Ordinal)) { await ApprovedScriptTests.RunAsync(); return; }
     if (args.Contains("--approved-scripts-e2e", StringComparer.Ordinal)) { await JobRuntimeTests.ProtocolE2E(approvedScripts: true); return; }
     if (args.Contains("--operational-actions-only", StringComparer.Ordinal)) { await OperationalActionTests.RunAsync(); return; }
+    if (args.Contains("--disk-cleanup-only", StringComparer.Ordinal)) { DiskCleanupTests.Run(); return; }
     if (args.Contains("--operational-actions-e2e", StringComparer.Ordinal)) { await JobRuntimeTests.ProtocolE2E(operationalActions: true); return; }
     if (args.Contains("--installer-config-contract", StringComparer.Ordinal))
     {
@@ -108,11 +109,13 @@ try
         return;
     }
     if (args.Contains("--configuration-consolidation-only", StringComparer.Ordinal)) { ConfigurationConsolidationTests.Run(); await TrayProjectionTests.RunAsync(); return; }
+    if (args.Contains("--software-publisher-policy-only", StringComparer.Ordinal)) { await SoftwarePublisherPolicyTests.RunAsync(); return; }
     if (args.Contains("--heartbeat-contract", StringComparer.Ordinal)) { await LightweightHeartbeatTests.EmitHeartbeatContractAsync(); return; }
     if (args.Contains("--footprint-observation", StringComparer.Ordinal)) { await LightweightHeartbeatTests.EmitHeartbeatContractAsync(observeFootprint: true); return; }
     if (args.Contains("--cleanup-baseline", StringComparer.Ordinal)) { CleanupPhase1Tests.Run(baseline: true); return; }
     if (args.Contains("--cleanup-only", StringComparer.Ordinal)) { CleanupPhase1Tests.Run(baseline: false); return; }
     if (args.Contains("--jobs-only", StringComparer.Ordinal)) { await JobRuntimeTests.RunAsync(); return; }
+    if (args.Contains("--printer-inventory-only", StringComparer.Ordinal)) { WindowsPrinterInventoryCollectorTests.Run(); return; }
     if (args.Contains("--jobs-e2e", StringComparer.Ordinal)) { await JobRuntimeTests.ProtocolE2E(); return; }
     if (args.Contains("--continuous-e2e", StringComparer.Ordinal)) { await ContinuousTelemetryTests.ProtocolE2E(); return; }
     if (args.Contains("--continuous-native", StringComparer.Ordinal)) { await ContinuousTelemetryTests.NativeCost(); return; }
@@ -123,6 +126,7 @@ try
         await TrayProjectionTests.RunAsync();
         await JobRuntimeTests.RunAsync();
         await ContinuousTelemetryTests.RunAsync();
+        await SoftwarePublisherPolicyTests.RunAsync();
     }
     HardwareCadenceTests.Run();
     if (args.Contains("--hardware-only", StringComparer.Ordinal))
@@ -225,6 +229,7 @@ try
     TestTelemetryCollectionCost();
     TestHardwareInventoryV2();
     TestHardwareEnrichmentIsolation();
+    WindowsPrinterInventoryCollectorTests.Run();
 
     Console.WriteLine("NightOwl agent config migration tests passed.");
 }
@@ -1997,7 +2002,10 @@ exit " + installerExitCode.ToString(System.Globalization.CultureInfo.InvariantCu
         }) ?? throw new InvalidOperationException("Failed to start repair runner functional test.");
         Task<string> stdoutRead = process.StandardOutput.ReadToEndAsync();
         Task<string> stderrRead = process.StandardError.ReadToEndAsync();
-        if (!WaitForFixtureProcess(process, 15000))
+        // This is a bounded test-harness budget for the real PowerShell repair
+        // runner, including Windows service and scheduled-task inspection. It
+        // is intentionally independent of all production job/operation timeouts.
+        if (!WaitForFixtureProcess(process, RepairRunnerHarnessBudget.TimeoutMilliseconds))
         {
             runnerTimedOut = true;
             runnerExitCode = process.ExitCode;
@@ -2094,7 +2102,16 @@ exit " + installerExitCode.ToString(System.Globalization.CultureInfo.InvariantCu
                 var typeMatch = System.Text.RegularExpressions.Regex.Match(data, "\"exception_type\"\\s*:\\s*\"([A-Za-z0-9_.]{1,128})\"");
                 if (typeMatch.Success) runnerExceptionType = typeMatch.Groups[1].Value;
             }
+            var phaseDurations = new {
+                service_query = RepairStageDurationMs(stages, "service_start", "service_end"),
+                scheduled_task_query = RepairStageDurationMs(stages, "task_start", "task_end"),
+                payload = RepairStageDurationMs(stages, "payload_start", "payload_end"),
+                installer = RepairStageDurationMs(stages, "installer_start", "installer_end"),
+                persistence = RepairStageDurationMs(stages, "persist_start", "persist_end"),
+                state = RepairStageDurationMs(stages, "state_start", "state_end"),
+            };
             Console.WriteLine("REPAIR_TEST_DIAGNOSTIC=" + JsonSerializer.Serialize(new { stage = diagnosticStage, elapsed_ms = scenarioClock.ElapsedMilliseconds,
+                runner_timeout_ms = RepairRunnerHarnessBudget.TimeoutMilliseconds, phase_durations_ms = phaseDurations,
                 runner_exit_code = runnerExitCode, timed_out = runnerTimedOut, expected_installer_exit = installerExitCode, installer_exit_code = installerCode,
                 status, error_code = errorCode, tray_task_status = trayStatus, state_status = stateStatus, external_runner_active = active, stages, stderr_category = stderrCategory, runner_category = runnerCategory, runner_exception_type = runnerExceptionType,
                 installer_entered = File.Exists(Path.Combine(runnerDir, "fixture-installer-entered.txt")),
@@ -2104,6 +2121,21 @@ exit " + installerExitCode.ToString(System.Globalization.CultureInfo.InvariantCu
         catch { Console.WriteLine("REPAIR_TEST_DIAGNOSTIC={\"category\":\"diagnostic_unavailable\"}"); }
         if (diagnosticStage.EndsWith(":failed", StringComparison.Ordinal)) DeleteTempDir(root);
     }
+}
+
+static long? RepairStageDurationMs(string[] stages, string startStage, string endStage)
+{
+    static long? Timestamp(string[] values, string name)
+    {
+        string? row = values.FirstOrDefault(item => item.StartsWith(name + ":", StringComparison.Ordinal));
+        if (row is null) return null;
+        int separator = row.LastIndexOf(':');
+        return long.TryParse(row.AsSpan(separator + 1), out long value) ? value : null;
+    }
+
+    long? start = Timestamp(stages, startStage);
+    long? end = Timestamp(stages, endStage);
+    return start.HasValue && end.HasValue && end.Value >= start.Value ? end.Value - start.Value : null;
 }
 
 static string QuoteArg(string value)
@@ -2217,4 +2249,13 @@ sealed class WinRmContractHttpFactory : IHttpClientFactory
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") };
         }
     }
+}
+
+static class RepairRunnerHarnessBudget
+{
+    // Hosted-runner evidence: Get-Service took 8.8s, Get-ScheduledTask had only
+    // begun at 18.2s, and the fixture was still waiting at 30s. Keep this real
+    // PowerShell integration test bounded while allowing those host inspections
+    // to finish. This does not alter an operational timeout in the agent/runner.
+    internal const int TimeoutMilliseconds = 60_000;
 }

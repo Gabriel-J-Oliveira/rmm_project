@@ -35,6 +35,21 @@ TASKS = [
         'dry_run': True,
         'options': {},
     },
+    {
+        'name': 'reconcile_software_publisher_policies',
+        'dry_run': True,
+        'options': {'limit': 200},
+    },
+    {
+        'name': 'process_software_deployment_campaigns',
+        'dry_run': True,
+        'options': {'limit': 25},
+    },
+    {
+        'name': 'process_printer_operation_campaigns',
+        'dry_run': True,
+        'options': {'limit': 25},
+    },
 ]
 
 

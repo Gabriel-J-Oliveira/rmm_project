@@ -25,21 +25,67 @@ sujeitos à reconciliação normal, sem cancelamento retroativo.
 Os alvos anteriormente aprovados não voltam a entrar em campanhas complementares,
 e jobs ativos impedem seleção pelo avaliador existente. Um alvo offline já
 incluído na campanha original continua sob despacho normal; novos alvos offline
-aguardam heartbeat antes da seleção complementar. Nenhum retry automático é
-introduzido. Se a publicação não abriu campanha original, não há aprovação de
-campanha a reutilizar: o operador precisa aprovar uma primeira campanha pelo fluxo
-existente. O aprovador deve continuar autorizado a criar e alterar campanhas.
+aguardam heartbeat antes da seleção complementar. No 07B-2 não havia retry
+automático. Se a publicação não teve desktops elegíveis, a campanha-âncora vazia
+é criada e aprovada/auditada no mesmo fluxo de publicação Stable, desde que o
+publicador também esteja autorizado a gerir campanhas. O aprovador deve continuar
+autorizado a criar e alterar campanhas.
 Quando a campanha original foi aprovada para grupos específicos, as rodadas
 herdam esse mesmo recorte.
-**Escopo desta entrega:** campanhas com conjunto fixo de alvos. A cobertura contínua dos desktops cadastrados ou tornados elegíveis após a publicação é um incremento complementar. O retorno de um alvo offline já incluído na campanha não depende desse incremento.
+
+## RC49-07B-3 — retries e reconciliação
+
+Execução Stable registra cada AgentJob como uma tentativa imutável no ledger
+`AgentRolloutAttempt`; o vínculo histórico `AgentRolloutTarget.agent_job` não é
+reescrito. A evidência de retry é um recibo final vinculado ao AgentJob, alvo,
+endpoint e contrato de rollout exatos, sem recibos conflitantes. Somente o erro
+pré-execução explícito `UPDATE_DOWNLOAD_FAILED` autoriza retry de download;
+resultados de espaço insuficiente entram em `awaiting_condition` e exigem
+inventário recente que comprove espaço livre no volume de sistema usado pelo
+updater. Falhas genéricas de rede não provam que a execução não começou e não
+são reenviadas automaticamente. Erros de assinatura/identidade, binding
+inválido, conflitos tardios de recibo e rollback prevalecem sobre retry
+previamente agendado.
+O limite é uma tentativa inicial e três adicionais, com delays configuráveis em
+`NIGHTOWL_STABLE_ROLLOUT_RETRY_DELAYS_SECONDS` (padrão 900, 3600 e 14400
+segundos). Timeout, ACK perdido, binding/identidade inválida, conflito de
+recibo, assinatura inválida e estado incerto não recebem retry cego e ficam
+aguardando reconciliação. Rollback exige intervenção; falha permanente e
+esgotamento permanecem falhas terminais sujeitas à política existente de
+auto-pause.
+
+Enquanto aguarda backoff ou recuperação comprovada de espaço, o target permanece
+não terminal, a wave não pode concluir, e métricas expõem separadamente o histórico
+das tentativas e a falha terminal. `retry_ready` só é despachável enquanto o
+recibo de suporte continuar válido; depois do backoff ou recuperação da condição,
+não depende de `retry_after`. O runner só reabilita retry de campanha Stable que
+continua `running`; pausas manuais/segurança e abortos bloqueiam o despacho.
+Campanhas originais e complementares revalidam que a release ainda é a Stable
+aplicável. Cada retry cria outro job/ledger attempt sob os locks do
+runner/campanha/target; revalidação normal de release, endpoint, política e lote
+continua obrigatória.
+
+Se um target anteriormente selecionado alcançar a versão esperada por outro
+caminho, a reconciliação registra `already_current` somente quando heartbeat
+recente, identidade online, lifecycle instalado, versão correspondente e saúde
+operacional confirmada concordarem. Isso satisfaz a cobertura, mas não atribui a
+instalação à campanha nem altera o AgentJob histórico.
+
+Se uma release Stable for publicada sem desktops elegíveis, `start_on_publication`
+cria uma campanha-âncora vazia, completed e aprovada/auditada pelo publicador com
+permissão de campanhas. Não há wave nem despacho; endpoints elegíveis posteriores
+entram por rodadas complementares sob essa autorização. Abortos nunca são
+recriados; campanhas não concluídas bloqueiam rodadas complementares.
+**Escopo histórico da PR #75 (07A):** campanhas com conjunto fixo de alvos. A cobertura contínua foi implementada em 07B-2 por rodadas complementares; o texto acima sobre campanha-âncora e seleção posterior descreve o código integrado mais recente.
 
 ## Atualização de desenvolvimento 07B — 27/11/2026
 
 A seção inicial acima documenta a **PR #75 (07A)** com alvos fixos. Não interpretar a afirmação histórica de ausência de catch-up como situação geral do código em desenvolvimento.
 
 - **07B-1 integrada, PR #79:** `AgentRolloutCoverageRound` e migration `agents.0059_stable_coverage_round` preservam o cohort/snapshot original, sem reabrir campanhas concluídas ou abortadas.
-- **07B-2 integrada #83:** merge `97a5f61518edf9d686f21dc84a23488f7dcb4770`, CI 5/5 run 46042230821. Migration 0063 depende de 0062 operações. Campanhas complementares, sem retries generalizados.
-- Codex 1: 07B-3 retries/reconciliação no runner existente. Execução inicial + até 3 retries adicionais, backoff configurável 15 min, 1 h, 4 h após falha recuperável; offline/condição temporária aguardam sem consumir tentativa. Comunicação/download só permitem retry se não execução comprovada ou estado reconciliado; não reenviar cegamente resultado ambíguo. Reconciliar identidade, recibo, versão, heartbeat e saúde; distinguir already_current de atualização comprovada. Assinatura/identidade inválida, rollback ou falha permanente bloqueiam e alertam; esgotamento requer intervenção. Revalidar release vigente, aprovação, pausa/aborto, exclusões e lotes; não reabrir campanhas concluídas nem duplicar jobs. Verificar release sem elegíveis iniciais e ingresso posterior sem contornar aprovação. Depois 07B-4 UI agregada de cobertura, rodadas e tentativas.
+- **07B-2 integrada, PR #83:** merge `97a5f61518edf9d686f21dc84a23488f7dcb4770`, migration 0063.
+- **07B-3 em revisão final, PR #87:** ledger imutável de jobs/tentativas, retry conservador 15m/1h/4h, limite de três retries; recibos exatos sem conflito, hard stops prevalecem sobre retries agendados, recuperação de espaço revalidada no volume de sistema e `already_current` exige saúde confirmada. Na revisão de 30/11, a migration 0067 também foi corrigida para reinstalar os guards de target/wave após a reconstrução SQLite da tabela. O CI é reexecutado após essa correção.
+- **07B-4 futura:** interface/observabilidade agregada das rodadas, tentativas e exclusões.
 - Stable continua opt-in com `NIGHTOWL_STABLE_DESKTOP_ROLLOUT_ENABLED=False` por padrão, restrito a desktops físicos Windows elegíveis no `stable-desktops`. 100% significa cobertura ao longo do tempo dos **elegíveis**, não instalação simultânea nem inclusão de VMs/servidores. Despacho, publicação em massa e mudanças em endpoints ainda não autorizados por este documento.
 
 [Handoff central](rc49-handoff-contexto-20261127.md) | [Codex 1](rc49-codex1-handoff-20261127.md).

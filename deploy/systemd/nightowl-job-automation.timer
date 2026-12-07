@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the NightOwl backend automation scheduler every 30 seconds
+
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+Persistent=false
+Unit=nightowl-job-automation.service
+
+[Install]
+WantedBy=timers.target

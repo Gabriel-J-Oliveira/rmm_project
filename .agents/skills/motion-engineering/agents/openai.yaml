@@ -1,0 +1,5 @@
+interface:
+  display_name: "Motion Engineering"
+  short_description: "Implement animation with the existing project stack"
+policy:
+  allow_implicit_invocation: true

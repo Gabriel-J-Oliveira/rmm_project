@@ -10,7 +10,7 @@ from django.contrib.auth import authenticate
 from django.core.exceptions import ValidationError
 from django.core.cache import cache
 from django.http import HttpResponse
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.db.models import Q
 from django.urls import reverse
 from django.utils.dateparse import parse_datetime
@@ -937,6 +937,10 @@ def _collection_payload_has_semantic_content(job_type, collection):
         return bool({'reboot_pending', 'reboot_pending_reasons', 'pending_updates_count',
                      'installed_hotfixes', 'installed_hotfix_count',
                      'last_windows_update_check', 'last_windows_update_install'} & collection.keys())
+    if job_type == AgentJob.TYPE_COLLECT_PRINTERS:
+        return (collection.get('schema_version') == 1 and collection.get('read_only') is True
+                and collection.get('collection_status') in {'available', 'not_present', 'unavailable', 'partial', 'failed'}
+                and isinstance(collection.get('printers'), list))
     return False
 
 
@@ -1169,6 +1173,10 @@ class AgentHeartbeatView(APIView):
                     raw_payload=request.data,
                 )
                 machine.refresh_from_db(fields=['machine_id'])
+                from .software_publisher_policy import reconcile_policy_sync_heartbeat
+                transaction.on_commit(
+                    lambda: reconcile_policy_sync_heartbeat(machine.pk, snapshot.pk), robust=True,
+                )
                 transaction.on_commit(lambda: reconcile_pending_deployment_heartbeat(machine, snapshot), robust=True)
                 from dashboard.remote_install import reconcile_remote_install_heartbeat
                 transaction.on_commit(lambda: reconcile_remote_install_heartbeat(machine, snapshot), robust=True)
@@ -1383,6 +1391,13 @@ class AgentJobsPullView(APIView):
         machine = authenticate_agent_token(request)
         now = timezone.now()
         protocol_v2 = request.headers.get('X-NightOwl-Job-Protocol') == '2'
+        # Printer dispatch and campaign controls share one lock. Acquire it
+        # before the endpoint row so an individual job cannot race campaign
+        # admission and a campaign job cannot escape concurrent pause/cancel.
+        if machine.jobs.filter(job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+                payload__action_id='printer_profile_operation', status=AgentJob.STATUS_QUEUED).exists():
+            from .printer_campaigns import lock_printer_scheduler_state
+            lock_printer_scheduler_state()
         # The result endpoint locks job then endpoint. Skip a busy endpoint here
         # so a concurrent result cannot form the inverse lock cycle.
         machine = AgentMachine.objects.select_for_update(skip_locked=True).filter(pk=machine.pk).first()
@@ -1398,6 +1413,9 @@ class AgentJobsPullView(APIView):
             job.finished_at = now
             job.error_message = 'Job expirou antes do pull do agente.'
             job.save(update_fields=['status', 'finished_at', 'error_message', 'updated_at'])
+            if job.job_type == AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY:
+                from .software_publisher_policy import _policy_revision_status_for_job
+                _policy_revision_status_for_job(job)
             if job.job_type == AgentJob.TYPE_UNINSTALL_AGENT:
                 uninstall_request = getattr(job, 'uninstall_request', None)
                 if uninstall_request and uninstall_request.status in {
@@ -1452,6 +1470,18 @@ class AgentJobsPullView(APIView):
             candidates = candidates.filter(job_type=AgentJob.TYPE_UNINSTALL_AGENT, payload__verified_removal=True)
         candidate_rows = list(candidates.order_by('queued_at').values(
             'pk', 'job_type', 'status', 'agent_release_id', 'payload')[:5])
+        from .models import AutomationDefinition, AutomationOccurrence
+        automation_refs = list(AutomationOccurrence.objects.filter(
+            job_id__in=[row['pk'] for row in candidate_rows],
+            definition__intelligent_policy__isnull=False).values('job_id', 'definition_id'))
+        automation_definition_ids = {row['definition_id'] for row in automation_refs}
+        definition_query = AutomationDefinition.objects.filter(pk__in=automation_definition_ids).order_by('pk')
+        locked_definitions = (definition_query.select_for_update(skip_locked=True).all()
+                              if connection.features.has_select_for_update_skip_locked
+                              else definition_query.select_for_update())
+        locked_definition_ids = set(locked_definitions.values_list('pk', flat=True))
+        deferred_automation_job_ids = {row['job_id'] for row in automation_refs
+                                       if row['definition_id'] not in locked_definition_ids}
         rollout_refs = {}
         for row in candidate_rows:
             if row['job_type'] != AgentJob.TYPE_UPDATE_AGENT or row['status'] != AgentJob.STATUS_QUEUED:
@@ -1502,9 +1532,15 @@ class AgentJobsPullView(APIView):
             .filter(key_id__in=key_ids).order_by('key_id')
         }
         jobs = list(candidates.filter(pk__in=[row['pk'] for row in candidate_rows])
-                    .select_for_update(skip_locked=True).order_by('queued_at'))
+                    .select_related('automation_occurrence')
+                    .select_for_update(skip_locked=True, of=('self',)).order_by('queued_at'))
         response_jobs = []
         for job in jobs:
+            if job.pk in deferred_automation_job_ids:
+                continue
+            from .restart_management import has_active_restart, job_mutates_endpoint
+            if job_mutates_endpoint(job) and has_active_restart(machine):
+                continue
             removal = None
             if job.job_type == AgentJob.TYPE_UNINSTALL_AGENT and job.payload.get('verified_removal') is True:
                 from .agent_removal import removal_block_reason, removal_identity_matches
@@ -1585,6 +1621,9 @@ class AgentJobsPullView(APIView):
                     job.error_code = 'ACTION_AUTHORIZATION_REVOKED'
                     job.finished_at = now
                     job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
+                    if isinstance(job.payload, dict) and job.payload.get('action_id') == 'windows_restart':
+                        from .restart_management import block_restart_job
+                        block_restart_job(job, 'restart_authorization_or_capability_revoked')
                     create_audit_event(event_type='job.cancelled', title='Acao operacional bloqueada',
                         description='Autorizacao, capacidade ou contrato invalido.', endpoint=machine,
                         actor_type=AuditEvent.ACTOR_SYSTEM, actor_name='Sistema', metadata={'job_id': str(job.pk)})
@@ -1592,13 +1631,21 @@ class AgentJobsPullView(APIView):
             if not protocol_v2 and hasattr(job,'automation_occurrence'):
                 continue
             from .automation import validate_scheduled_dispatch
+            from .execution_policies import AutomationDispatchDeferred
             try:
                 validate_scheduled_dispatch(job)
+            except AutomationDispatchDeferred:
+                # A paused policy or condition changed before pull. Keep the
+                # same queued job for an in-window reevaluation; never deliver it.
+                continue
             except (PermissionError, ValueError):
                 job.status=AgentJob.STATUS_CANCELLED
                 job.error_code='AUTOMATION_AUTHORIZATION_REVOKED'
                 job.finished_at=now
                 job.save(update_fields=['status','error_code','finished_at','updated_at'])
+                if isinstance(job.payload, dict) and job.payload.get('action_id') == 'windows_restart':
+                    from .restart_management import block_restart_job
+                    block_restart_job(job, 'restart_policy_authorization_revoked')
                 create_audit_event(event_type='job.cancelled',title='Autorizacao de automacao revogada',
                     description='Identidade, permissao ou capacidade deixou de ser valida.',endpoint=machine,
                     actor_type=AuditEvent.ACTOR_SYSTEM,actor_name='Sistema',metadata={'job_id':str(job.pk)})
@@ -1607,6 +1654,14 @@ class AgentJobsPullView(APIView):
                     and isinstance(job.payload, dict) and job.payload.get('schema_version') == 2):
                 if not protocol_v2:
                     # Do not expose the versioned envelope to a legacy pull client.
+                    continue
+                from .models import SoftwareDeploymentAttempt
+                is_campaign_job = SoftwareDeploymentAttempt.objects.filter(job=job).exists()
+                if is_campaign_job and not (
+                        getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False)
+                        and getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED', False)):
+                    # Keep authorized-but-not-enabled campaign jobs queued. The
+                    # campaign operator can still pause/cancel them safely.
                     continue
                 if not getattr(settings, 'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', False):
                     # B1 may persist an authorized, expiring operation while dispatch
@@ -1617,9 +1672,14 @@ class AgentJobsPullView(APIView):
                 try:
                     validate_internal_payload(job.job_type, job.payload)
                     validate_software_operation_dispatch(job, endpoint=machine)
-                except (PermissionError, ValueError):
+                except (PermissionError, ValueError) as exc:
+                    code = getattr(exc, 'code', '')
+                    error_code = {
+                        'software_campaign_paused': 'SOFTWARE_CAMPAIGN_PAUSED',
+                        'software_campaign_cancelled': 'SOFTWARE_CAMPAIGN_CANCELLED',
+                    }.get(code, 'SOFTWARE_OPERATION_AUTHORIZATION_REVOKED')
                     job.status = AgentJob.STATUS_CANCELLED
-                    job.error_code = 'SOFTWARE_OPERATION_AUTHORIZATION_REVOKED'
+                    job.error_code = error_code
                     job.finished_at = now
                     job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
                     create_audit_event(
@@ -1633,9 +1693,81 @@ class AgentJobsPullView(APIView):
                                   'operation_id': str(job.payload.get('operation_id', ''))},
                     )
                     continue
-            elif job.job_type in ('collect_services','install_software'):
+                if is_campaign_job:
+                    from .models import SoftwareDeploymentAttempt
+                    from .software_deployment_campaigns import campaign_retry_dispatch_authorized
+                    campaign_attempt = (SoftwareDeploymentAttempt.objects
+                        .select_related('target', 'target__campaign')
+                        .filter(job=job).first())
+                    if campaign_attempt and campaign_attempt.ordinal > 1 \
+                            and not campaign_retry_dispatch_authorized(campaign_attempt, now):
+                        # A retry's original receipt proof is held and checked
+                        # again in this pull transaction. If a conflicting ACK
+                        # appeared after job materialization, do not dispatch it.
+                        job.status = AgentJob.STATUS_CANCELLED
+                        job.error_code = 'SOFTWARE_CAMPAIGN_RETRY_EVIDENCE_INVALID'
+                        job.finished_at = now
+                        job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
+                        create_audit_event(
+                            event_type='software_campaign.retry_dispatch_blocked',
+                            title='Retry de software bloqueado antes do despacho',
+                            description='A evidência original de falha recuperável deixou de ser válida.',
+                            severity=AuditEvent.SEVERITY_WARNING,
+                            actor_type=AuditEvent.ACTOR_SYSTEM,
+                            actor_name='Sistema', endpoint=machine,
+                            metadata={'job_id': str(job.pk),
+                                      'attempt_id': str(campaign_attempt.pk),
+                                      'campaign_id': str(campaign_attempt.target.campaign_id)},
+                        )
+                        continue
+            if job.job_type == AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY:
+                if not protocol_v2 or not getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SYNC_ENABLED', False):
+                    continue
+                from .software_publisher_policy import validate_policy_job_for_dispatch, PublisherPolicyError
+                try:
+                    validate_policy_job_for_dispatch(job, machine)
+                except (PublisherPolicyError, ValueError):
+                    job.status = AgentJob.STATUS_CANCELLED
+                    job.error_code = 'PUBLISHER_POLICY_AUTHORIZATION_REVOKED'
+                    job.finished_at = now
+                    job.save(update_fields=['status', 'error_code', 'finished_at', 'updated_at'])
+                    from .software_publisher_policy import _policy_revision_status_for_job
+                    _policy_revision_status_for_job(job)
+                    create_audit_event(event_type='software_publisher.sync_blocked',
+                        title='Sincronização de confiança bloqueada',
+                        description='Identidade, capability, revisão ou escopo deixou de ser válido antes do pull.',
+                        severity=AuditEvent.SEVERITY_WARNING, actor_type=AuditEvent.ACTOR_SYSTEM,
+                        actor_name='Sistema', endpoint=machine,
+                        metadata={'job_id': str(job.pk), 'job_type': job.job_type})
+                    continue
+            elif (job.job_type in ('collect_services', AgentJob.TYPE_COLLECT_PRINTERS)
+                  or (job.job_type == 'install_software'
+                      and not (isinstance(job.payload, dict) and job.payload.get('schema_version') == 2))):
                 from .internal_jobs import validate_internal_payload, internal_capability, required_internal_capability
-                flag = 'NIGHTOWL_SERVICE_COLLECTION_ENABLED' if job.job_type=='collect_services' else 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED'
+                flag = ({'collect_services': 'NIGHTOWL_SERVICE_COLLECTION_ENABLED',
+                         AgentJob.TYPE_COLLECT_PRINTERS: 'NIGHTOWL_PRINTER_INVENTORY_ENABLED'}
+                        .get(job.job_type, 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED'))
+                if job.job_type == AgentJob.TYPE_COLLECT_PRINTERS:
+                    # Legacy pull clients cannot consume this typed job; leave
+                    # it queued for a v2 pull instead of changing its state.
+                    if not protocol_v2:
+                        continue
+                    from .printer_inventory import validate_printer_inventory_dispatch
+                    try:
+                        validate_printer_inventory_dispatch(job, machine, protocol_v2=protocol_v2)
+                    except ValueError as exc:
+                        job.status = AgentJob.STATUS_CANCELLED
+                        job.error_code = 'PRINTER_INVENTORY_AUTHORIZATION_REVOKED'
+                        job.error_message = str(exc)
+                        job.finished_at = now
+                        job.save(update_fields=['status', 'error_code', 'error_message', 'finished_at', 'updated_at'])
+                        create_audit_event(event_type='job.cancelled', title='Consulta de impressoras cancelada',
+                            description='A identidade, permissão, flag ou capability mudou antes do despacho.',
+                            severity=AuditEvent.SEVERITY_WARNING, actor_type=AuditEvent.ACTOR_SYSTEM,
+                            actor_name='Sistema', endpoint=machine,
+                            metadata={'job_id': str(job.pk), 'job_type': job.job_type,
+                                      'reason_code': str(exc)[:100]})
+                        continue
                 if job.job_type == 'collect_services':
                     from .service_collection_policy import service_collection_endpoint_allowed
                     allowed, _ = service_collection_endpoint_allowed(
@@ -1694,6 +1826,12 @@ class AgentJobsPullView(APIView):
             job.dispatched_at = now
             job.started_at = None if protocol_v2 else now
             job.save(update_fields=['status', 'dispatched_at', 'started_at', 'updated_at'])
+            if job.job_type == AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY:
+                from .models import SoftwarePublisherPolicyRevision
+                revision = getattr(job, 'software_publisher_policy_revision', None)
+                if revision:
+                    revision.status = SoftwarePublisherPolicyRevision.STATUS_SENT
+                    revision.save(update_fields=['status'])
             if job.job_type == AgentJob.TYPE_UNINSTALL_AGENT:
                 uninstall_request = getattr(job, 'uninstall_request', None)
                 if uninstall_request and uninstall_request.status in {
@@ -1717,6 +1855,22 @@ class AgentJobsPullView(APIView):
             if removal:
                 from .agent_removal import removal_receipt_token
                 parameters['removal_receipt_token'] = removal_receipt_token(removal)
+            job_payload = job.payload if isinstance(job.payload, dict) else {}
+            is_software_v2 = (
+                job.job_type == AgentJob.TYPE_INSTALL_SOFTWARE
+                and job_payload.get('schema_version') == 2
+            )
+            if is_software_v2:
+                # EXE stores its approved operation timeout on the job row so
+                # the immutable v2 payload remains unchanged. MSI v2 retains
+                # its historical 1800-second pull default when that column is null.
+                pull_timeout_seconds = job.timeout_seconds or job_payload.get('timeout_seconds') or 1800
+            else:
+                # Native jobs use the catalog timeout only when materialized to
+                # that exact contract; older queued jobs retain their wire default.
+                from .native_actions import materialized_action_timeout
+                pull_timeout_seconds = (materialized_action_timeout(job)
+                    or job_payload.get('timeout_seconds') or 300)
             response_jobs.append({
                 'id': str(job.id),
                 'job_id': str(job.id),
@@ -1725,7 +1879,7 @@ class AgentJobsPullView(APIView):
                 'payload': parameters,
                 'parameters': parameters,
                 'created_at': job.created_at.isoformat(),
-                'timeout_seconds': job.payload.get('timeout_seconds') or 300,
+                'timeout_seconds': pull_timeout_seconds,
                 'attempt': job.attempt or 1,
                 'max_attempts': job.payload.get('max_attempts') or 1,
                 'priority': job.payload.get('priority') or 0,
@@ -1815,7 +1969,7 @@ class AgentJobsResultView(APIView):
             if job is not None and job_status == AgentJob.STATUS_COMPLETED:
                 if job.job_type in {AgentJob.TYPE_FORCE_INVENTORY, AgentJob.TYPE_COLLECT_DISKS,
                                     AgentJob.TYPE_COLLECT_SOFTWARE, AgentJob.TYPE_COLLECT_SECURITY,
-                                    AgentJob.TYPE_WINDOWS_UPDATE_SCAN}:
+                                    AgentJob.TYPE_WINDOWS_UPDATE_SCAN, AgentJob.TYPE_COLLECT_PRINTERS}:
                     result = _payload_result(payload)
                     validate_runtime_identity(machine, result)
                     if isinstance(result.get('output'), dict):
@@ -1860,17 +2014,6 @@ class AgentJobsResultView(APIView):
                 },
                 status=status.HTTP_404_NOT_FOUND,
             )
-        if (job is not None and job.job_type == AgentJob.TYPE_INSTALL_SOFTWARE
-                and isinstance(job.payload, dict) and job.payload.get('schema_version') == 2):
-            freeform = ('stdout', 'stderr', 'error_message')
-            error_code = payload.get('error_code')
-            result = _payload_result(payload)
-            result_error_code = result.get('error_code') if isinstance(result, dict) else None
-            if (any(payload.get(field) not in (None, '') for field in freeform)
-                    or (error_code not in (None, '') and not re.fullmatch(r'[A-Z][A-Z0-9_]{0,79}', str(error_code), re.ASCII))
-                    or (result_error_code not in (None, '') and not re.fullmatch(
-                        r'[A-Z][A-Z0-9_]{0,79}', str(result_error_code), re.ASCII))):
-                return Response({'error': 'software_operation_result_invalid'}, status=400)
         expected_update_restart = _is_expected_update_restart_interruption(job, job_status, payload)
         if expected_update_restart:
             payload = _coerce_expected_update_restart_payload(payload)
@@ -1892,6 +2035,34 @@ class AgentJobsResultView(APIView):
             )
         receipt = None
         late_rollback = _is_late_update_rollback_resolution(job, job_status, payload)
+        windows_update_late_resolution = False
+        printer_operation_late_resolution = False
+        if (job is not None and job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION
+                and isinstance(job.payload, dict)
+                and job.payload.get('action_id') in {'windows_update_install', 'disk_cleanup'}
+                and job_status == AgentJob.STATUS_COMPLETED):
+            from .operational_actions import validate_completion
+            try:
+                validate_completion(job, _payload_result(payload))
+            except ValueError:
+                return Response({'error': 'action_confirmation_invalid'}, status=400)
+            windows_update_late_resolution = bool(
+                result_id and (job.dispatched_at or job.started_at)
+                and job.status in {AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED,
+                                   AgentJob.STATUS_EXPIRED, AgentJob.STATUS_FAILED,
+                                   AgentJob.STATUS_CANCELLED})
+        if (job is not None and job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION
+                and isinstance(job.payload, dict)
+                and job.payload.get('action_id') == 'printer_profile_operation'
+                and job_status == AgentJob.STATUS_COMPLETED):
+            from .operational_actions import validate_completion
+            from .printer_operations import can_accept_late_result
+            try:
+                validate_completion(job, _payload_result(payload))
+            except ValueError:
+                return Response({'error': 'action_confirmation_invalid'}, status=400)
+            printer_operation_late_resolution = bool(
+                result_id and can_accept_late_result(job, _payload_result(payload)))
         if result_id:
             receipt = AgentJobResultReceipt.objects.filter(result_id=result_id).select_related('job', 'endpoint').first()
             if receipt:
@@ -1909,10 +2080,14 @@ class AgentJobsResultView(APIView):
                     same_job_progression = (
                         job is not None
                         and receipt.job_id == job.id
+                        and receipt.conflict_count == 0
+                        and receipt.last_conflict_at is None
                         and (
                             job.status not in RESULT_FINAL_STATUSES
                             or _is_update_interrupted_resolution(job, job_status)
                             or late_rollback
+                            or windows_update_late_resolution
+                            or printer_operation_late_resolution
                         )
                         and job_status in RESULT_FINAL_STATUSES
                     )
@@ -1977,6 +2152,23 @@ class AgentJobsResultView(APIView):
                           'job_status': job.status, 'reason': 'software_operation_not_dispatched'},
             )
             return Response({'error': 'software_operation_not_dispatched'}, status=status.HTTP_409_CONFLICT)
+        software_operation_error_code = ''
+        if (job is not None and job.job_type == AgentJob.TYPE_INSTALL_SOFTWARE
+                and isinstance(job.payload, dict) and job.payload.get('schema_version') == 2):
+            freeform = ('stdout', 'stderr', 'error_message')
+            result = _payload_result(payload)
+            if any(payload.get(field) not in (None, '') for field in freeform):
+                return Response({'error': 'software_operation_result_invalid'}, status=400)
+            if job_status in {
+                AgentJob.STATUS_FAILED, AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED,
+                AgentJob.STATUS_UNSUPPORTED, AgentJob.STATUS_INVALID_PARAMETERS,
+                AgentJob.STATUS_EXPIRED, AgentJob.STATUS_CANCELLED,
+            }:
+                from .software_operation_contract import validate_software_operation_failure
+                try:
+                    software_operation_error_code = validate_software_operation_failure(job, result)
+                except ValueError:
+                    return Response({'error': 'software_operation_result_invalid'}, status=400)
         if job:
             incoming_status = job_status if job_status in dict(AgentJob.STATUS_CHOICES) else AgentJob.STATUS_FAILED
             if job.job_type == 'operational_action' and incoming_status == AgentJob.STATUS_COMPLETED:
@@ -1985,7 +2177,7 @@ class AgentJobsResultView(APIView):
                     validate_completion(job, _payload_result(payload))
                 except ValueError:
                     return Response({'error': 'action_confirmation_invalid'}, status=400)
-            if job.job_type in ('collect_services','install_software') and incoming_status==AgentJob.STATUS_COMPLETED:
+            if job.job_type in ('collect_services', AgentJob.TYPE_COLLECT_PRINTERS, 'install_software') and incoming_status == AgentJob.STATUS_COMPLETED:
                 from .internal_jobs import validate_internal_completion
                 try:
                     validate_internal_completion(job,_payload_result(payload))
@@ -1999,6 +2191,7 @@ class AgentJobsResultView(APIView):
                     return Response({'error': 'telemetry_confirmation_invalid'}, status=status.HTTP_400_BAD_REQUEST)
             if job.status in RESULT_FINAL_STATUSES and not (
                 _is_update_interrupted_resolution(job, incoming_status) or late_rollback
+                or windows_update_late_resolution or printer_operation_late_resolution
             ):
                 logger.info(
                     'job.result.ignored_final_job endpoint_id=%s job_id=%s current_status=%s incoming_status=%s',
@@ -2095,7 +2288,14 @@ class AgentJobsResultView(APIView):
             job.correlation_id = payload.get('correlation_id') or job.correlation_id
             job.attempt = payload.get('attempt') or job.attempt or 1
             job.timeout_seconds = payload.get('timeout_seconds') or job.timeout_seconds
-            job.error_code = payload.get('error_code') or (job.result.get('error_code') if isinstance(job.result, dict) else '') or ''
+            nested_output = job.result.get('output') if isinstance(job.result, dict) else None
+            job.error_code = (
+                payload.get('error_code')
+                or (job.result.get('error_code') if isinstance(job.result, dict) else '')
+                or (nested_output.get('error_code') if isinstance(nested_output, dict) else '')
+                or software_operation_error_code
+                or ''
+            )
             job.output_truncated = bool(payload.get('output_truncated') or (job.result.get('output_truncated') if isinstance(job.result, dict) else False))
             job.result_received_at = timezone.now()
             job.save(update_fields=[
@@ -2117,6 +2317,30 @@ class AgentJobsResultView(APIView):
                 'result_received_at',
                 'updated_at',
             ])
+            if (job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION and isinstance(job.payload, dict)
+                    and job.payload.get('action_id') == 'windows_restart'
+                    and isinstance(job.payload.get('restart_context'), dict)):
+                from .restart_management import reconcile_restart_job, reconcile_restart_job_failure
+                if job.status == AgentJob.STATUS_COMPLETED:
+                    reconcile_restart_job(job, job.result)
+                elif job.status in {AgentJob.STATUS_FAILED, AgentJob.STATUS_TIMED_OUT,
+                                    AgentJob.STATUS_INTERRUPTED, AgentJob.STATUS_CANCELLED}:
+                    reconcile_restart_job_failure(job)
+            if (job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION and job.status == AgentJob.STATUS_COMPLETED
+                    and isinstance(job.payload, dict) and job.payload.get('action_id') in {'windows_update_install', 'disk_cleanup'}
+                    and isinstance(job.payload.get('policy_context'), dict)):
+                from .execution_policies import record_local_condition_result
+                record_local_condition_result(job, job.result)
+            elif (job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION
+                    and job.status in {AgentJob.STATUS_FAILED, AgentJob.STATUS_TIMED_OUT,
+                                       AgentJob.STATUS_INTERRUPTED, AgentJob.STATUS_CANCELLED}
+                    and isinstance(job.payload, dict) and job.payload.get('action_id') in {'windows_update_install', 'disk_cleanup'}
+                    and isinstance(job.payload.get('policy_context'), dict)):
+                from .execution_policies import record_windows_update_policy_job_failure
+                record_windows_update_policy_job_failure(job)
+            if job.job_type == AgentJob.TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY and job.status in RESULT_FINAL_STATUSES:
+                from .software_publisher_policy import record_policy_sync_result
+                record_policy_sync_result(job, payload)
             if job.status == AgentJob.STATUS_COMPLETED and isinstance(job.result, dict):
                 collection_type = {
                     AgentJob.TYPE_FORCE_INVENTORY: 'full_inventory',
@@ -2124,6 +2348,7 @@ class AgentJobsResultView(APIView):
                     AgentJob.TYPE_COLLECT_SECURITY: 'security',
                     AgentJob.TYPE_COLLECT_SOFTWARE: 'software',
                     AgentJob.TYPE_WINDOWS_UPDATE_SCAN: 'patches',
+                    AgentJob.TYPE_COLLECT_PRINTERS: 'printer_inventory',
                 }.get(job.job_type)
                 if collection_type:
                     try:

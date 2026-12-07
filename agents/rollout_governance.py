@@ -12,7 +12,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .fleet_policy import PolicyContractError
-from .models import AgentOperationalStatus, AgentRolloutCampaign, AgentRolloutTarget, AgentRolloutWave, AuditEvent
+from .models import AgentOperationalStatus, AgentRolloutAttempt, AgentRolloutCampaign, AgentRolloutTarget, AgentRolloutWave, AuditEvent
 from .rollout_models import default_auto_pause_policy
 from .rollout_planning import (
     build_rollout_planning_context,
@@ -63,13 +63,21 @@ def observation_elapsed_seconds(wave, *, now):
 
 
 def build_wave_observation_summary(campaign, wave, *, now):
-    targets = list(AgentRolloutTarget.objects.filter(campaign=campaign, wave=wave, state='succeeded')
+    targets = list(AgentRolloutTarget.objects.filter(campaign=campaign, wave=wave, state__in=['succeeded', 'already_current'])
                    .select_related('endpoint', 'agent_job').order_by('endpoint_id', 'pk'))
+    attempts = {}
+    if campaign.release_snapshot.get('stable_desktop_profile'):
+        for attempt in AgentRolloutAttempt.objects.filter(
+            target_id__in=[target.pk for target in targets]
+        ).select_related('job').order_by('ordinal'):
+            attempts[attempt.target_id] = attempt
     statuses = {item.endpoint_id: item for item in AgentOperationalStatus.objects.filter(
         endpoint_id__in=[target.endpoint_id for target in targets])}
     risks = []
     for target in targets:
         endpoint = target.endpoint
+        attempt = attempts.get(target.pk)
+        attributed_job_id = attempt.job_id if attempt else target.agent_job_id
         reason = ''
         if not endpoint.is_active:
             reason = 'observation_endpoint_inactive'
@@ -85,11 +93,18 @@ def build_wave_observation_summary(campaign, wave, *, now):
             reason = 'observation_version_drift'
         else:
             status = statuses.get(endpoint.pk)
-            if status and status.health_indicator in {'critical', 'offline'}:
+            external_current = target.state == 'already_current'
+            if (external_current and (not status or status.health_indicator not in {'healthy', 'attention'}
+                    or not status.last_heartbeat_at or status.last_heartbeat_at > now
+                    or (now - status.last_heartbeat_at).total_seconds() > campaign.freshness_seconds
+                    or not status.installed_version
+                    or compare_versions(status.installed_version, campaign.release.version) != 0)):
+                reason = 'observation_external_health_unconfirmed'
+            elif status and status.health_indicator in {'critical', 'offline'}:
                 reason = 'observation_health_critical'
             elif status and status.installed_version and compare_versions(status.installed_version, campaign.release.version) != 0:
                 reason = 'observation_version_drift'
-            elif status and status.update_job_id and str(status.update_job_id) != str(target.agent_job_id):
+            elif not external_current and status and status.update_job_id and str(status.update_job_id) != str(attributed_job_id):
                 reason = 'observation_operational_job_mismatch'
         if reason:
             risks.append({'target_id': str(target.pk), 'endpoint_id': str(endpoint.pk), 'reason_code': reason})
@@ -144,10 +159,10 @@ def evaluate_rollout_governance(campaign, *, now=None, summary=None):
                 return base
     if wave.state == 'running':
         waiting = any(item['wave_id'] == str(wave.pk) and item['classification'].startswith('waiting_') for item in summary['targets'])
+        covered = metrics.get('succeeded', 0) + metrics.get('already_current', 0)
         complete = (
-            metrics.get('dispatched') == wave.target_count
-            and metrics.get('terminal') == wave.target_count
-            and metrics.get('succeeded') == wave.target_count
+            metrics.get('terminal') == wave.target_count
+            and covered == wave.target_count
             and not waiting and not metrics.get('stalled')
         )
         if complete:
@@ -171,7 +186,7 @@ def evaluate_rollout_governance(campaign, *, now=None, summary=None):
             campaign_clean = (
                 campaign_metrics.get('eligible_initial') == campaign.eligible_count
                 and campaign_metrics.get('terminal') == campaign.eligible_count
-                and campaign_metrics.get('succeeded') == campaign.eligible_count
+                and campaign_metrics.get('succeeded', 0) + campaign_metrics.get('already_current', 0) == campaign.eligible_count
                 and not any(campaign_metrics.get(key, 0) for key in (
                     'failed', 'rolled_back', 'cancelled', 'rollback_failed',
                     'receipt_conflict', 'binding_invalid', 'stalled',

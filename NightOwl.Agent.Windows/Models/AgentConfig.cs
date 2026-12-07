@@ -17,6 +17,18 @@ public sealed class AgentConfig
     [JsonPropertyName("softwareCatalogSha256")]
     public string SoftwareCatalogSha256 { get; set; } = "";
 
+    // Versioned MSI operations are independent of the legacy catalog gate and remain off by default.
+    [JsonPropertyName("softwareMsiOperationsEnabled")]
+    public bool SoftwareMsiOperationsEnabled { get; set; }
+    [JsonPropertyName("softwareMsiTrustedPublisherSha256")]
+    public List<string> SoftwareMsiTrustedPublisherSha256 { get; set; } = new();
+    [JsonPropertyName("softwareMsiMaxArtifactBytes")]
+    public long SoftwareMsiMaxArtifactBytes { get; set; } = 1024L * 1024 * 1024;
+
+    // EXE execution is separately opt-in; publisher pins are shared with MSI policy.
+    [JsonPropertyName("softwareExeOperationsEnabled")]
+    public bool SoftwareExeOperationsEnabled { get; set; }
+
     [JsonPropertyName("machineId")]
     public string MachineId { get; set; } = "";
 
@@ -95,6 +107,7 @@ public sealed class AgentConfig
     {
         "ping",
         "collect_services",
+        "collect_printers",
         "collect_logs",
         "collect_disks",
         "collect_software",
@@ -103,6 +116,7 @@ public sealed class AgentConfig
         "force_inventory",
         "update_agent",
         "update_trusted_release_keys",
+        "sync_software_publisher_policy",
         "repair_agent",
         "uninstall_agent",
         "restart_agent",
@@ -131,6 +145,9 @@ public sealed class AgentConfig
     public string TerminalShell { get; set; } = "powershell51";
     [JsonPropertyName("allowedOperationalActions")]
     public List<string> AllowedOperationalActions { get; set; } = new();
+
+    [JsonPropertyName("windowsUpdateInstallEnabled")]
+    public bool WindowsUpdateInstallEnabled { get; set; } = false;
 
     [JsonPropertyName("approvedScriptsEnabled")]
     public bool ApprovedScriptsEnabled { get; set; } = false;

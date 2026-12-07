@@ -16,15 +16,18 @@ public sealed class JobExecutor
     private readonly JobExecutionPolicy _policy;
     private readonly TelemetryConfigurationService? _telemetryConfiguration;
     private readonly OperationalActions _operationalActions;
+    private readonly AgentApiClient? _api;
 
     public JobExecutor(WindowsInventoryCollector collector, JsonlLogger logger, JobExecutionPolicy policy,
-        TelemetryConfigurationService? telemetryConfiguration = null, OperationalActions? operationalActions = null)
+        TelemetryConfigurationService? telemetryConfiguration = null, OperationalActions? operationalActions = null,
+        AgentApiClient? api = null)
     {
         _collector = collector;
         _logger = logger;
         _policy = policy;
         _telemetryConfiguration = telemetryConfiguration;
         _operationalActions = operationalActions ?? new OperationalActions();
+        _api = api;
     }
 
     public async Task<JobExecutionResult> ExecuteAsync(AgentConfig config, AgentJobRequest job, CancellationToken ct)
@@ -69,6 +72,43 @@ public sealed class JobExecutor
 
         try
         {
+            using IDisposable? mutationLease = await RestartOperationGuard.EnterJobAsync(config, job, jobToken);
+            if (job.Type == "sync_software_publisher_policy")
+            {
+                SoftwarePublisherPolicyStore.Apply(config, job);
+                stopwatch.Stop();
+                JobExecutionResult synced = new()
+                {
+                    JobId = job.Id, Status = "completed", StartedAt = started, FinishedAt = DateTimeOffset.UtcNow,
+                    DurationSeconds = Math.Round(stopwatch.Elapsed.TotalSeconds, 3), ExitCode = 0,
+                    Stdout = "policy_applied", Stderr = "",
+                    Result = new { type = job.Type, schema_version = 1, status = "applied",
+                        sequence = GetPayloadInt(job, "sequence", 0),
+                        policy_sha256 = GetPayloadString(job, "policy_sha256", ""), machine_id = config.MachineId }
+                };
+                synced = LimitResult(config, job, synced);
+                _policy.MarkFinal(config, job, synced);
+                await _logger.LogAsync("software.publisher_policy.applied", "Publisher trust policy applied.",
+                    BuildJobLog(job, synced.Status, "", synced.DurationSeconds, decision.TimeoutSeconds), ct);
+                return synced;
+            }
+            if (job.Type == "install_software" && GetPayloadInt(job, "schema_version", 1) == 2)
+            {
+                SoftwareInstallation installation = new();
+                JobExecutionResult operationResult = _api is null
+                    ? new JobExecutionResult { JobId = job.Id, Status = "failed", StartedAt = started,
+                        FinishedAt = DateTimeOffset.UtcNow, ExitCode = 1, Stdout = "", Stderr = "", ErrorMessage = "",
+                        Result = new { type = "install_software", error_code = "SOFTWARE_TRANSPORT_UNAVAILABLE", machine_id = config.MachineId } }
+                    : await installation.ExecuteV2Async(config, job, _api, started, jobToken, ct);
+                stopwatch.Stop();
+                operationResult = LimitResult(config, job, operationResult);
+                _policy.MarkFinal(config, job, operationResult, ExtractErrorCode(operationResult));
+                await _logger.LogAsync(operationResult.Status == "completed" ? "job.completed" : "job.failed",
+                    "Typed MSI operation finished.", BuildJobLog(job, operationResult.Status, ExtractErrorCode(operationResult),
+                        operationResult.DurationSeconds, decision.TimeoutSeconds), ct,
+                    operationResult.Status == "completed" ? "info" : "warning");
+                return operationResult;
+            }
             if (job.Type == "configure_telemetry")
             {
                 if (_telemetryConfiguration is null) throw new InvalidOperationException("Telemetry configuration unavailable.");
@@ -110,14 +150,29 @@ public sealed class JobExecutor
             ApprovedScriptExecution? script = null;
             if (job.Type == "operational_action" && OperationalActions.Validate(config, job).Id == "run_approved_script")
                 script = await ApprovedScripts.ExecuteAsync(config, job, jobToken);
+            bool windowsUpdateInstall = job.Type == "operational_action"
+                && GetPayloadString(job, "action_id", "") == "windows_update_install";
+            bool printerProfileOperation = job.Type == "operational_action"
+                && GetPayloadString(job, "action_id", "") == "printer_profile_operation";
+            bool diskCleanupMutation = false;
+            if (job.Type == "operational_action" && GetPayloadString(job, "action_id", "") == "disk_cleanup"
+                && job.Payload.TryGetValue("parameters", out object? cleanupParameters) && cleanupParameters is not null)
+            {
+                JsonElement cleanup = JsonSerializer.SerializeToElement(cleanupParameters);
+                diskCleanupMutation = cleanup.TryGetProperty("mode", out JsonElement cleanupMode)
+                    && cleanupMode.ValueKind == JsonValueKind.String
+                    && cleanupMode.GetString() is "execute" or "policy";
+            }
+            bool preserveMutationResultAfterCancellation = windowsUpdateInstall || printerProfileOperation || diskCleanupMutation;
             object result = script?.Output ?? (job.Type switch
             {
-                "operational_action" => await RunCollectionAsync("operational_action", () => _operationalActions.Execute(config, job, jobToken), jobToken),
+                "operational_action" => await RunCollectionAsync("operational_action", () => _operationalActions.Execute(config, job, jobToken),
+                    jobToken, preserveResultAfterCancellation: preserveMutationResultAfterCancellation),
                 "force_inventory" => await RunCollectionAsync("inventory", () => _collector.BuildCollectPayload(config), jobToken),
                 "collect_disks" => new { disks = await RunCollectionAsync("disks", _collector.GetDisks, jobToken), collected_at = DateTimeOffset.UtcNow },
                 "collect_software" => new { installed_software = await RunCollectionAsync("software", _collector.GetSoftware, jobToken), collected_at = DateTimeOffset.UtcNow },
                 "collect_security" => await RunCollectionAsync("security", _collector.GetSecurity, jobToken),
-                "windows_update_scan" => await RunCollectionAsync("patches", _collector.GetPatchStatus, jobToken),
+                "windows_update_scan" => await RunCollectionAsync("patches", () => _collector.GetPatchStatus(config.MachineId), jobToken),
                 "collect_logs" => CollectLogs(config, job),
                 "ping" => await RunPingAsync(config, job, jobToken),
                 "collect_services" => await RunCollectionAsync("services", () =>
@@ -139,6 +194,7 @@ public sealed class JobExecutor
                         : WindowsServicesCollector.Collect(
                             job.Payload.TryGetValue("names",out object? names) ? JsonSerializer.Deserialize<string[]>(JsonSerializer.Serialize(names))! : Array.Empty<string>(),
                             GetPayloadInt(job,"limit",50),GetPayloadBool(job,"include_details",false)), jobToken),
+                "collect_printers" => await RunCollectionAsync("printers", () => WindowsPrinterInventoryCollector.Collect(config.MachineId), jobToken),
                 "install_software" => await new SoftwareInstallation().InstallAsync(config,GetPayloadString(job,"package_id",""),jobToken),
                 _ => throw new NotSupportedException("unsupported_job_type")
             });
@@ -158,7 +214,8 @@ public sealed class JobExecutor
             };
             completed = LimitResult(config, job, completed);
             _policy.MarkFinal(config, job, completed);
-            await _logger.LogAsync("job.completed", "Job completed.", BuildJobLog(job, completed.Status, "", completed.DurationSeconds, decision.TimeoutSeconds), ct);
+            await _logger.LogAsync("job.completed", "Job completed.", BuildJobLog(job, completed.Status, "", completed.DurationSeconds, decision.TimeoutSeconds),
+                preserveMutationResultAfterCancellation && jobToken.IsCancellationRequested ? CancellationToken.None : ct);
             return completed;
         }
         catch (Exception) when (job.Type == "configure_telemetry")
@@ -191,6 +248,17 @@ public sealed class JobExecutor
             _policy.MarkFinal(config, job, failed, ex.Message);
             await _logger.LogAsync("job.failed", "Approved script failed.",
                 BuildJobLog(job, failed.Status, ex.Message, failed.DurationSeconds, decision.TimeoutSeconds), CancellationToken.None, "error");
+            return failed;
+        }
+        catch (PrinterOperationFailure ex)
+        {
+            stopwatch.Stop();
+            JobExecutionResult failed = BuildFailure(config, job, started, stopwatch, JobFinalStatuses.Failed,
+                ex.ErrorCode, ex.ErrorCode, ex.ErrorCode);
+            _policy.MarkFinal(config, job, failed, ex.ErrorCode);
+            await _logger.LogAsync("printer.operation.failed", ex.ErrorCode,
+                BuildJobLog(job, failed.Status, ex.ErrorCode, failed.DurationSeconds, decision.TimeoutSeconds),
+                CancellationToken.None, "warning");
             return failed;
         }
         catch (Exception ex)
@@ -232,7 +300,8 @@ public sealed class JobExecutor
         return new { source, lines, log_path = Path.GetFileName(logPath), output_truncated = truncated };
     }
 
-    private async Task<T> RunCollectionAsync<T>(string section, Func<T> collect, CancellationToken ct)
+    private async Task<T> RunCollectionAsync<T>(string section, Func<T> collect, CancellationToken ct,
+        bool preserveResultAfterCancellation = false)
     {
         await _logger.LogAsync($"collection.{section}.started", $"{section} collection started by job.", null, ct);
         Task<T>? task = null;
@@ -240,7 +309,8 @@ public sealed class JobExecutor
         {
             task = Task.Run(() => { using var scope=WindowsInventoryCollector.WithJobCancellation(ct); return collect(); }, ct);
             T result = await task.WaitAsync(ct);
-            await _logger.LogAsync($"collection.{section}.completed", $"{section} collection completed by job.", null, ct);
+            await _logger.LogAsync($"collection.{section}.completed", $"{section} collection completed by job.", null,
+                preserveResultAfterCancellation && ct.IsCancellationRequested ? CancellationToken.None : ct);
             return result;
         }
         catch (OperationCanceledException) when (task is not null && !task.IsCompleted)
@@ -248,8 +318,24 @@ public sealed class JobExecutor
             await _logger.LogAsync($"collection.{section}.cancel_pending", $"{section} collection did not respond immediately to cancellation.", null, CancellationToken.None, "warning");
             // Cancellation is not proof that a synchronous collector has stopped.
             // Keep ownership until its real completion; independent dispatch stays alive.
+            if (preserveResultAfterCancellation)
+            {
+                T lateResult = await task;
+                await _logger.LogAsync($"collection.{section}.completed_after_timeout",
+                    $"{section} synchronous operation completed after its timeout signal.", null,
+                    CancellationToken.None, "warning");
+                return lateResult;
+            }
             try { await task; } catch (Exception) { }
             throw;
+        }
+        catch (OperationCanceledException) when (preserveResultAfterCancellation && task?.IsCompletedSuccessfully == true)
+        {
+            T lateResult = await task;
+            await _logger.LogAsync($"collection.{section}.completed_after_timeout",
+                $"{section} completed with a preserved mutation result at the cancellation boundary.", null,
+                CancellationToken.None, "warning");
+            return lateResult;
         }
         catch (Exception ex)
         {

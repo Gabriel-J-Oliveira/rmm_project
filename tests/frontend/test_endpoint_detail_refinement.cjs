@@ -17,6 +17,14 @@ assert(!base.includes("endpoint_detail_refinement.css"), "refinement stylesheet 
 assert(template.includes("block icon_script"), "endpoint detail overrides the global icon loader");
 assert(template.includes("vendor/lucide/1.71.0/lucide.min.js"), "endpoint detail uses the pinned local Lucide build");
 assert(!template.includes("unpkg.com/lucide"), "endpoint detail does not load executable icon code remotely");
+assert(template.includes("data-restart-history-list") && template.includes("data-restart-history-refresh"),
+  "restart history and explicit refresh control are present in the endpoint task tab");
+assert(js.includes("/api/agent/restart-management/") && js.includes("/approve/") && js.includes("/cancel/"),
+  "restart history uses the authenticated read API and audited approval/cancel routes");
+assert(js.includes("X-CSRFToken") && js.includes("window.confirm"),
+  "restart decisions preserve CSRF and explicit confirmation");
+assert(css.includes("@media (max-width: 600px)") && css.includes("endpoint-restart-history__controls"),
+  "restart controls collapse for narrow mobile layouts");
 assert(base.includes("block icon_script"), "base page keeps the global icon loader as an overridable extension point");
 
 for (const action of ["update_agent", "repair_agent"]) {

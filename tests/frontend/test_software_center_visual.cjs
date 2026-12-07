@@ -27,7 +27,7 @@ const {chromium} = require('playwright');
         });
         await page.goto(server + '/software/');
         assert.equal(await page.getByRole('heading', {name: 'Central de Softwares'}).count(), 1);
-        assert.equal(await page.getByRole('tab').count(), 2);
+        assert.equal(await page.getByRole('tab').count(), 5);
         await page.getByText('Visual App', {exact: true}).waitFor();
         assert.equal(await page.locator('[data-software-inventory] .software-collected-card').count(), 2);
         assert.equal(await page.getByText('Visual Vendor', {exact: true}).count(), 1);
@@ -43,6 +43,16 @@ const {chromium} = require('playwright');
         await page.locator('[data-software-search-clear]').click();
         await page.getByText('Visual App', {exact: true}).waitFor();
         await page.screenshot({path: path.join(out, 'software-inventory-desktop.png'), fullPage: true});
+
+        await page.getByRole('tab', {name: 'Publishers confiáveis'}).click();
+        await page.getByRole('heading', {name: 'Publishers confiáveis'}).waitFor();
+        await page.getByText('Nenhum publisher cadastrado. Não há dados demonstrativos.', {exact: true}).waitFor();
+        await page.getByText(/Reconciliação pelo timer de manutenção existente: desabilitada; padrão seguro/).waitFor();
+        await page.getByRole('button', {name: 'Cadastrar certificado'}).click();
+        assert.equal(await page.locator('[data-publisher-replacement]').count(), 1,
+            'Certificate renewal links to an existing publisher record explicitly.');
+        assert.equal(await page.locator('[data-publisher-replacement] option').count(), 1,
+            'The empty synthetic fixture must not invent prior publishers.');
 
         await page.getByRole('tab', {name: 'Uploads'}).click();
         await page.getByRole('heading', {name: 'Instaladores cadastrados'}).waitFor();
@@ -127,10 +137,42 @@ const {chromium} = require('playwright');
         assert.equal((await replaceResponse).status(), 200);
         await drawer.locator('dd').filter({hasText: 'e2e-package.exe'}).waitFor();
         await drawer.locator('.software-detail-grid').getByText('Rascunho', {exact: true}).waitFor();
+        const exeProfileForm = drawer.locator('[data-package-form="profile"]');
+        await exeProfileForm.locator('input[name="install_enabled"]').check();
+        await exeProfileForm.locator('textarea[name="install_arguments"]').fill('["/vendor-silent", "install"]');
+        await exeProfileForm.locator('input[name="install_timeout_seconds"]').fill('180');
+        await exeProfileForm.locator('textarea[name="install_accepted_exit_codes"]').fill('[0, 3010]');
+        await exeProfileForm.locator('textarea[name="install_reboot_exit_codes"]').fill('[3010]');
+        await exeProfileForm.locator('input[name="detection_registry_key"]').fill('SOFTWARE\\Vendor\\App');
+        await exeProfileForm.locator('input[name="detection_registry_value_name"]').fill('DisplayVersion');
+        await exeProfileForm.locator('input[name="expected_version"]').fill('2.0.0');
+        await exeProfileForm.locator('input[name="reason"]').fill('Perfil EXE específico do fornecedor para fixture visual');
+        const profileRevisionBeforeSave = await drawer.getAttribute('data-package-revision');
+        const exeProfileResponse = page.waitForResponse(response => response.url().endsWith('/profile/') && response.request().method() === 'POST');
+        await exeProfileForm.getByRole('button', {name: 'Salvar perfil como rascunho'}).click();
+        const savedExeProfileResponse = await exeProfileResponse;
+        assert.equal(savedExeProfileResponse.status(), 200);
+        const profilePayload = await savedExeProfileResponse.json();
+        assert.ok(profilePayload.item && profilePayload.item.revision > Number(profileRevisionBeforeSave), 'Saving an execution profile must advance the package revision');
+        await page.waitForFunction(expectedRevision => {
+            const currentDrawer = document.querySelector('[data-software-drawer]');
+            return currentDrawer && currentDrawer.dataset.packageRevision === String(expectedRevision);
+        }, profilePayload.item.revision);
+        await drawer.locator('[data-profile-state="draft"]').waitFor();
+        assert.equal(await exeProfileForm.locator('input[name="update_enabled"]').isChecked(), false,
+            'The EXE profile allows install without requiring update configuration');
+        assert.equal(await exeProfileForm.locator('input[name="uninstall_enabled"]').isChecked(), false,
+            'The EXE profile allows install without requiring uninstall configuration');
         const replacementHash = await drawer.locator('.software-mono').textContent();
         assert.notEqual(replacementHash, firstHash, 'Replacement must receive a new server-computed hash');
+        const packageLinkId = await uploadGrid.getByRole('link', {name: 'E2E Package MSI'}).getAttribute('data-package-details');
+        assert.equal(await drawer.getAttribute('data-package-id'), packageLinkId, 'The open drawer must retain the package identity after profile edits');
         await drawer.locator('[data-package-reason]').fill('Teste de revogação');
+        assert.equal(await drawer.locator('[data-package-action="revoke"]').isDisabled(), false);
+        const revokeResponse = page.waitForResponse(response => response.url().endsWith('/revoke/') && response.request().method() === 'POST');
         await drawer.locator('[data-package-action="revoke"]').click();
+        const revoked = await revokeResponse;
+        assert.equal(revoked.status(), 200, 'Package revocation response: ' + await revoked.text());
         await drawer.locator('.software-detail-grid').getByText('Revogado', {exact: true}).waitFor();
         await drawer.locator('[data-software-drawer-close]').click();
         await uploadGrid.locator('.software-upload-card').filter({hasText: 'Visual Installer'}).click({position: {x: 20, y: 15}});
@@ -141,13 +183,145 @@ const {chromium} = require('playwright');
         await drawer.getByText('Não verificada', {exact: true}).waitFor();
         await drawer.getByText('Instalador aprovado', {exact: true}).waitFor();
         await page.screenshot({path: path.join(out, 'software-uploads-desktop.png'), fullPage: true});
+        await drawer.locator('[data-software-drawer-close]').click();
+        const campaignsTab = page.getByRole('tab', {name: 'Distribuição'});
+        await campaignsTab.click();
+        await page.getByRole('heading', {name: 'Campanhas de software'}).waitFor();
+        await page.getByText(/Campanhas desabilitadas por configuração/).waitFor();
+        assert.equal(await page.locator('[data-campaign-preview]').isDisabled(), true,
+            'Campaign creation remains disabled when the server flag is off');
+        await page.screenshot({path: path.join(out, 'software-campaigns-desktop.png'), fullPage: true});
+
+        const printerProfilesTab = page.getByRole('tab', {name: 'Perfis de impressão'});
+        const printerProfilesResponse = page.waitForResponse(response =>
+            response.url().endsWith('/software/printer-profiles/') && response.request().method() === 'GET');
+        await printerProfilesTab.click();
+        await page.getByRole('heading', {name: 'Catálogo de perfis de impressão'}).waitFor();
+        const printerProfilesPayload = await (await printerProfilesResponse).json();
+        assert.equal(printerProfilesPayload.items.length, 2, 'The API returns both persisted synthetic profile fixtures');
+        const printerProfileGrid = page.locator('[data-printer-profiles-list]');
+        await page.waitForFunction(() => document.querySelectorAll('[data-printer-profiles-list] .printer-profile-card').length === 2);
+        assert.equal(await printerProfileGrid.locator('.printer-profile-card').count(), 2);
+        assert.equal(await printerProfileGrid.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length), 2,
+            'Printer profiles use two columns on desktop');
+        await printerProfileGrid.getByRole('button', {name: 'Finance Queue'}).click();
+        await page.locator('[data-software-drawer]').getByText('Fila compartilhada UNC · \\\\print01.example.test\\Finance').waitFor();
+        await page.locator('[data-software-drawer]').getByText('Histórico imutável').waitFor();
+        await page.locator('[data-software-drawer-close]').click();
+        await page.getByRole('button', {name: 'Novo perfil'}).click();
+        const printerForm = page.locator('[data-printer-profile-form]');
+        await printerForm.locator('input[name="friendly_name"]').fill('Desktop Test Queue');
+        await printerForm.locator('input[name="reason"]').fill('Cadastro de teste visual');
+        await printerForm.locator('[data-connection-type]').selectOption('tcp_ip');
+        assert.equal(await printerForm.locator('[data-connection-ip]').isVisible(), true);
+        assert.equal(await printerForm.locator('[data-connection-unc]').isVisible(), false);
+        await printerForm.locator('input[name="address"]').fill('192.0.2.90');
+        await printerForm.locator('input[name="queue_name"]').fill('Desktop Queue RAW');
+        await printerForm.locator('[name="protocol"]').selectOption('raw');
+        assert.equal(await printerForm.locator('[data-raw-parameters]').isVisible(), true);
+        assert.equal(await printerForm.locator('[data-lpr-parameters]').isVisible(), false);
+        await printerForm.locator('input[name="raw_port"]').fill('9100');
+        await printerForm.locator('input[name="driver_name"]').fill('Test Universal Driver');
+        await printerForm.locator('[name="driver_strategy"]').selectOption('preinstalled');
+        assert.equal(await printerForm.locator('[name="architecture"]').getAttribute('required'), '',
+            'A preinstalled driver profile requires its target architecture');
+        await printerForm.locator('[name="architecture"]').selectOption('x64');
+        const profileCreateResponse = page.waitForResponse(response => response.url().endsWith('/software/printer-profiles/create/') && response.request().method() === 'POST');
+        await printerForm.getByRole('button', {name: 'Salvar como nova revisão'}).click();
+        const createdProfile = await profileCreateResponse;
+        assert.equal(createdProfile.status(), 200, 'Profile create response: ' + await createdProfile.text());
+        await printerProfileGrid.getByRole('button', {name: 'Desktop Test Queue'}).waitFor();
+        await page.getByRole('button', {name: 'Novo perfil'}).click();
+        const lprForm = page.locator('[data-printer-profile-form]');
+        await lprForm.locator('input[name="friendly_name"]').fill('LPR Test Queue');
+        await lprForm.locator('input[name="reason"]').fill('Cadastro de teste visual LPR');
+        await lprForm.locator('[data-connection-type]').selectOption('tcp_ip');
+        await lprForm.locator('input[name="address"]').fill('192.0.2.91');
+        await lprForm.locator('input[name="queue_name"]').fill('Desktop Queue LPR');
+        await lprForm.locator('[name="protocol"]').selectOption('lpr');
+        assert.equal(await lprForm.locator('[data-lpr-parameters]').isVisible(), true);
+        assert.equal(await lprForm.locator('[data-raw-parameters]').isVisible(), false);
+        await lprForm.locator('input[name="lpr_port"]').fill('515');
+        await lprForm.locator('input[name="lpr_queue_name"]').fill('RemoteFollowMe');
+        await lprForm.locator('input[name="lpr_byte_counting"]').check();
+        await lprForm.locator('input[name="driver_name"]').fill('Test Universal Driver');
+        await lprForm.locator('[name="driver_strategy"]').selectOption('preinstalled');
+        await lprForm.locator('[name="architecture"]').selectOption('x64');
+        const lprCreateResponse = page.waitForResponse(response => response.url().endsWith('/software/printer-profiles/create/') && response.request().method() === 'POST');
+        await lprForm.getByRole('button', {name: 'Salvar como nova revisão'}).click();
+        const createdLpr = await lprCreateResponse;
+        assert.equal(createdLpr.status(), 200, 'LPR profile create response: ' + await createdLpr.text());
+        await printerProfileGrid.getByRole('button', {name: 'LPR Test Queue'}).waitFor();
+        await printerProfileGrid.getByRole('button', {name: 'LPR Test Queue'}).click();
+        await page.locator('[data-software-drawer]').getByText(/LPR · porta 515 · fila remota RemoteFollowMe · byte counting ativado/).waitFor();
+        await page.locator('[data-software-drawer-close]').click();
+        await page.screenshot({path: path.join(out, 'printer-profiles-desktop.png'), fullPage: true});
+        assert.equal(await page.locator('[data-printer-profile-approve]').count(), 0,
+            'Profile list does not present operational or hidden approval actions without opening the draft');
+
+        const printerCampaignRoot = page.locator('[data-printer-campaign-root]');
+        await printerCampaignRoot.scrollIntoViewIfNeeded();
+        await printerCampaignRoot.locator('[data-campaign-profile]').selectOption({label: 'Finance Queue · revisão 1'});
+        await printerCampaignRoot.locator('[data-campaign-endpoint-query]').fill('LAB-PRINTER-CAMPAIGN');
+        await printerCampaignRoot.locator('[data-campaign-endpoint-search]').click();
+        const campaignEndpoint = printerCampaignRoot.locator('[data-campaign-endpoint="' + process.env.NIGHTOWL_E2E_PRINTER_ENDPOINT + '"]');
+        await campaignEndpoint.waitFor();
+        await campaignEndpoint.check();
+        const previewResponse = page.waitForResponse(response => response.url().endsWith('/software/printer-campaigns/preview/') && response.request().method() === 'POST');
+        await printerCampaignRoot.locator('[data-printer-campaign-preview]').click();
+        const previewResult = await previewResponse;
+        assert.equal(previewResult.status(), 200);
+        const previewData = await previewResult.json();
+        assert.equal(previewData.targets[0].state, 'ready', 'Preview keeps the machine-readable eligibility state');
+        assert.match(await printerCampaignRoot.locator('[data-printer-campaign-preview-result]').innerText(), /A prévia não materializa jobs/);
+        const previewText = await printerCampaignRoot.locator('[data-printer-campaign-preview-result]').innerText();
+        assert.match(previewText, /Pronto/, 'Preview presents the translated eligibility state');
+        assert.match(previewText, /1 Pronto/, 'Preview summary presents the translated eligibility count');
+        assert.doesNotMatch(previewText, /\bready\b/i, 'Preview does not expose the internal state label');
+        await printerCampaignRoot.locator('[data-campaign-confirm-check]').check();
+        await printerCampaignRoot.locator('[data-campaign-reason]').fill('Campanha sintética de validação visual');
+        const campaignCreate = page.waitForResponse(response => response.url().endsWith('/software/printer-campaigns/create/') && response.request().method() === 'POST');
+        await printerCampaignRoot.locator('[data-campaign-create]').click();
+        const campaignCreateResponse = await campaignCreate;
+        assert.equal(campaignCreateResponse.status(), 201);
+        const createdCampaign = await campaignCreateResponse.json();
+        assert.equal(createdCampaign.campaign.state, 'running', 'Campaign API keeps the machine-readable state');
+        const printerCampaignCard = printerCampaignRoot.locator('[data-printer-campaign-list] [data-printer-campaign-open]');
+        await printerCampaignCard.waitFor();
+        const campaignCardText = await printerCampaignCard.innerText();
+        assert.match(campaignCardText, /Em execução/, 'Campaign card presents the translated state');
+        assert.doesNotMatch(campaignCardText, /\brunning\b/i, 'Campaign card does not expose the internal state label');
+        await printerCampaignCard.click();
+        await page.locator('[data-software-drawer]').getByText(/Página 1 de 1 · 1 alvos/).waitFor();
+        await page.screenshot({path: path.join(out, 'printer-campaigns-desktop.png'), fullPage: true});
+        await page.locator('[data-software-drawer-close]').click();
+        await page.setViewportSize({width: 390, height: 844});
+        const campaignColumns = await printerCampaignRoot.locator('[data-printer-campaign-list]').evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
+        assert.equal(campaignColumns, 1, 'Printer campaign cards collapse to one mobile column');
+        const printerCampaignBounds = await page.locator('[data-software-root]').evaluate(node => ({width: node.clientWidth, scroll: node.scrollWidth}));
+        assert.ok(printerCampaignBounds.scroll <= printerCampaignBounds.width + 1,
+            'Printer campaign UI must not overflow horizontally on mobile: ' + JSON.stringify(printerCampaignBounds));
+        await page.screenshot({path: path.join(out, 'printer-campaigns-mobile.png'), fullPage: true});
+        await campaignsTab.click();
         await page.keyboard.press('Escape');
 
         await page.setViewportSize({width: 390, height: 844});
+        assert.equal(await campaignsTab.getAttribute('aria-selected'), 'true',
+            'The selected campaigns panel remains active when switching to the mobile viewport');
+        await page.getByRole('heading', {name: 'Campanhas de software'}).waitFor();
+        const endpointColumns = await page.locator('[data-campaign-endpoints]').evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
+        assert.equal(endpointColumns, 1, 'Campaign endpoint selection must collapse to one mobile column');
+        const campaignBounds = await page.locator('[data-software-root]').evaluate(node => ({width: node.clientWidth, scroll: node.scrollWidth}));
+        await page.screenshot({path: path.join(out, 'software-campaigns-mobile.png'), fullPage: true});
+        assert.ok(campaignBounds.scroll <= campaignBounds.width + 1,
+            'Campaign UI must not overflow horizontally on mobile: ' + JSON.stringify(campaignBounds));
         const mobileGridColumns = await uploadGrid.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
         assert.equal(mobileGridColumns, 1, 'Uploads must use one column on mobile');
         const mobileBounds = await page.locator('[data-software-root]').evaluate(node => ({width: node.clientWidth, scroll: node.scrollWidth}));
         await page.screenshot({path: path.join(out, 'software-uploads-mobile.png'), fullPage: true});
+        const uploadsTab = page.getByRole('tab', {name: 'Uploads'});
+        await uploadsTab.scrollIntoViewIfNeeded();
+        await uploadsTab.click();
         await uploadGrid.getByRole('link', {name: 'E2E Package MSI'}).click();
         await drawer.locator('[data-profile-state="draft"]').waitFor();
         await page.screenshot({path: path.join(out, 'software-profile-mobile.png'), fullPage: true});
@@ -172,9 +346,28 @@ const {chromium} = require('playwright');
         await inventoryTab.click();
         assert.match(await inventoryTab.innerText(), /Softwares coletados/, 'The inventory tab remains labeled on mobile');
         await page.screenshot({path: path.join(out, 'software-inventory-mobile.png'), fullPage: true});
+
+        await printerProfilesTab.scrollIntoViewIfNeeded();
+        await printerProfilesTab.click();
+        const profileMobileColumns = await printerProfileGrid.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
+        assert.equal(profileMobileColumns, 1, 'Printer profiles collapse to one column on mobile');
+        const profileMobileBounds = await page.locator('[data-software-root]').evaluate(node => ({width: node.clientWidth, scroll: node.scrollWidth}));
+        await page.screenshot({path: path.join(out, 'printer-profiles-mobile.png'), fullPage: true});
+        assert.ok(profileMobileBounds.scroll <= profileMobileBounds.width + 1,
+            'Printer profile UI must not overflow horizontally on mobile: ' + JSON.stringify(profileMobileBounds));
         assert.deepEqual(errors, []);
-        assert.ok(writes.length >= 4, 'The UI must persist package operations through authenticated APIs');
-        assert.ok(writes.every(item => item.path.startsWith('/software/packages/')), 'Writes must use the package API only: ' + JSON.stringify(writes));
+        assert.ok(writes.filter(item => item.path.startsWith('/software/packages/')).length >= 4,
+            'Existing package operations must continue using the authenticated package APIs');
+        assert.equal(writes.filter(item => item.path === '/software/printer-profiles/create/').length, 2,
+            'RAW and LPR profiles must persist through the authenticated typed profile API');
+        assert.equal(writes.filter(item => item.path === '/software/printer-campaigns/preview/').length, 1,
+            'Printer campaign creation must obtain a fresh server-side eligibility preview');
+        assert.equal(writes.filter(item => item.path === '/software/printer-campaigns/create/').length, 1,
+            'Printer campaigns must use the authenticated explicit-confirmation API');
+        assert.ok(writes.every(item => item.path.startsWith('/software/packages/')
+                || item.path.startsWith('/software/printer-profiles/')
+                || item.path.startsWith('/software/printer-campaigns/')),
+            'Central Software mutations must use existing package, typed profile, or typed campaign APIs: ' + JSON.stringify(writes));
     } finally {
         await browser.close();
     }

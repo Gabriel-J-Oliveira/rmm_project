@@ -93,11 +93,12 @@ class LegacyLifecycleReconciliationTests(TestCase):
 
     def test_dry_run_does_not_write_and_apply_updates_one_endpoint_with_audit(self):
         before = list(AgentMachine.objects.values())
+        audit_count = AuditEvent.objects.count()
         result = self.command()
         self.assertEqual(result['mode'], 'dry_run')
         self.assertTrue(result['eligible_for_reconciliation'])
         self.assertEqual(before, list(AgentMachine.objects.values()))
-        self.assertFalse(AuditEvent.objects.exists())
+        self.assertEqual(AuditEvent.objects.count(), audit_count)
         result = self.command('--apply', '--reason', 'Synthetic legacy recovery')
         self.assertTrue(result['applied'])
         self.machine.refresh_from_db()
@@ -107,7 +108,7 @@ class LegacyLifecycleReconciliationTests(TestCase):
         self.assertEqual(audit.endpoint_id, self.machine.pk)
         again = self.command('--apply', '--reason', 'Synthetic legacy recovery')
         self.assertEqual(again['blockers'], ['already_installed'])
-        self.assertEqual(AuditEvent.objects.count(), 1)
+        self.assertEqual(AuditEvent.objects.count(), audit_count + 1)
 
     def test_terminal_lifecycle_survives_heartbeat_and_apply(self):
         for lifecycle in ('uninstalled', 'purged'):

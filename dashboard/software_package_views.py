@@ -14,7 +14,7 @@ from django.views.decorators.http import require_http_methods
 from agents.models import AgentJob, AuditEvent, AutomationDefinition, SoftwarePackageOperation, SoftwarePackageRecord
 from agents.software_package_storage import (
     PackageUploadError, configured_upload_limit, open_private, promote_staged,
-    private_root, stage_upload, unlink_private,
+    private_root, stage_upload, unlink_private, extract_authenticode_signer_candidates,
 )
 from agents.software_execution_profiles import (
     ExecutionProfileError, execution_profile_digest, normalize_execution_profile,
@@ -266,6 +266,8 @@ def software_package_create(request):
         if len(description) > 10000:
             raise PackageActionError('description_too_long')
         staged = stage_upload(uploaded)
+        signer_candidates = (extract_authenticode_signer_candidates(staged.path)
+                             if staged.package_type == 'exe' else [])
         from uuid import uuid4
         package_id = uuid4()
         final_key = promote_staged(staged, package_id)
@@ -278,7 +280,9 @@ def software_package_create(request):
                 last_modified_by=request.user, revision=1, size_bytes=staged.size_bytes,
                 sha256=staged.sha256, signature_status=SoftwarePackageRecord.SIGNATURE_UNKNOWN,
                 signer='', approval_status=SoftwarePackageRecord.STATUS_DRAFT, created_by=request.user,
-                metadata={'detected_format': staged.detected_format, 'authenticode': 'not_verified'},
+                metadata={'detected_format': staged.detected_format,
+                          'authenticode': 'not_verified',
+                          'signer_candidates': signer_candidates},
             )
             _audit(request, 'software_package.created', 'Instalador cadastrado', package_id=package.pk,
                    after=_snapshot(package), reason='Cadastro inicial; aprovação pendente.')
@@ -487,6 +491,8 @@ def software_package_replace(request, pk):
         payload = {'revision': request.POST.get('revision'), 'reason': request.POST.get('reason')}
         reason = _reason(payload['reason'])
         staged = stage_upload(uploaded)
+        signer_candidates = (extract_authenticode_signer_candidates(staged.path)
+                             if staged.package_type == 'exe' else [])
         now = timezone.now()
         with transaction.atomic():
             package = get_object_or_404(SoftwarePackageRecord.objects.select_for_update(), pk=pk)
@@ -517,7 +523,8 @@ def software_package_replace(request, pk):
             package.last_modified_by = request.user
             package.revision += 1
             package.metadata = {**(package.metadata or {}), 'detected_format': staged.detected_format,
-                                'authenticode': 'not_verified'}
+                                'authenticode': 'not_verified',
+                                'signer_candidates': signer_candidates}
             package.save()
             _audit(request, 'software_package.artifact_replaced', 'Instalador substituído; aprovação invalidada',
                    package_id=package.pk, before=before, after=_snapshot(package), reason=reason)

@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import secrets
 import uuid
+from datetime import time
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -2068,6 +2069,75 @@ class AuditEvent(models.Model):
         return f'{self.event_type} - {self.title}'
 
 
+class ApprovedScriptVersion(models.Model):
+    """Governance record for code-reviewed, repository-owned script bytes."""
+    STATUS_PENDING = 'pending'
+    STATUS_APPROVED = 'approved'
+    STATUS_REVOKED = 'revoked'
+    STATUS_CHOICES = [(value, value.title()) for value in
+                      (STATUS_PENDING, STATUS_APPROVED, STATUS_REVOKED)]
+
+    script_id = models.SlugField(max_length=80)
+    version = models.PositiveIntegerField()
+    name = models.CharField(max_length=120)
+    description = models.CharField(max_length=500)
+    category = models.CharField(max_length=40)
+    sha256 = models.CharField(max_length=64)
+    content_path = models.CharField(max_length=180)
+    provenance = models.CharField(max_length=220, default='')
+    trust_binding = models.CharField(max_length=40, default='signed_agent_release_bundle')
+    runtime = models.CharField(max_length=40, default='windows_powershell_5_1')
+    execution_context = models.CharField(max_length=40, default='agent_service_identity')
+    execution_modes = models.JSONField(default=list)
+    parameter_schema = models.JSONField(default=dict)
+    result_schema = models.JSONField(default=dict)
+    risk = models.CharField(max_length=16, default='low')
+    effect = models.CharField(max_length=16, default='read_only',
+                              choices=[('read_only', 'Read only'), ('mutating', 'Mutating')])
+    timeout_seconds = models.PositiveSmallIntegerField(default=15)
+    max_output_bytes = models.PositiveIntegerField(default=4096)
+    automation_approved = models.BooleanField(default=False)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                    on_delete=models.SET_NULL, related_name='approved_script_versions')
+    approved_by_snapshot = models.CharField(max_length=150, blank=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                   on_delete=models.SET_NULL, related_name='revoked_script_versions')
+    revoked_by_snapshot = models.CharField(max_length=150, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['script_id', '-version']
+        default_permissions = ()
+        constraints = [
+            models.UniqueConstraint(fields=['script_id', 'version'], name='approved_script_identity_uniq'),
+            models.CheckConstraint(condition=models.Q(version__gte=1), name='approved_script_version_positive'),
+            models.CheckConstraint(condition=models.Q(timeout_seconds__gte=1, timeout_seconds__lte=120),
+                                   name='approved_script_timeout_bounded'),
+            models.CheckConstraint(condition=models.Q(max_output_bytes__gte=256, max_output_bytes__lte=32768),
+                                   name='approved_script_output_bounded'),
+        ]
+        permissions = [
+            ('view_approvedscriptversion', 'Can view approved script library'),
+            ('approve_approvedscriptversion', 'Can approve an approved script version'),
+            ('execute_approvedscriptversion', 'Can execute approved scripts'),
+            ('revoke_approvedscriptversion', 'Can revoke an approved script version'),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                'script_id', 'version', 'name', 'description', 'category', 'sha256', 'content_path',
+                'provenance', 'trust_binding',
+                'runtime', 'execution_context', 'execution_modes', 'parameter_schema', 'result_schema', 'risk', 'effect', 'timeout_seconds',
+                'max_output_bytes', 'automation_approved').first()
+            if previous and any(previous[field] != getattr(self, field) for field in previous):
+                raise ValueError('approved_script_version_is_immutable')
+        super().save(*args, **kwargs)
+
+
 class AgentJob(models.Model):
     TYPE_FORCE_INVENTORY = 'force_inventory'
     TYPE_COLLECT_DISKS = 'collect_disks'
@@ -2083,7 +2153,9 @@ class AgentJob(models.Model):
     TYPE_RESTART_AGENT = 'restart_agent'
     TYPE_CONFIGURE_TELEMETRY = 'configure_telemetry'
     TYPE_COLLECT_SERVICES = 'collect_services'
+    TYPE_COLLECT_PRINTERS = 'collect_printers'
     TYPE_INSTALL_SOFTWARE = 'install_software'
+    TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY = 'sync_software_publisher_policy'
     TYPE_OPERATIONAL_ACTION = 'operational_action'
     TYPE_CHOICES = [
         (TYPE_FORCE_INVENTORY, 'Force inventory'),
@@ -2101,6 +2173,7 @@ class AgentJob(models.Model):
         (TYPE_CONFIGURE_TELEMETRY, 'Configure telemetry'),
         (TYPE_COLLECT_SERVICES, 'Collect services (internal)'),
         (TYPE_INSTALL_SOFTWARE, 'Install approved software (internal)'),
+        (TYPE_SYNC_SOFTWARE_PUBLISHER_POLICY, 'Synchronize software publisher trust policy (internal)'),
         (TYPE_OPERATIONAL_ACTION, 'Approved operational action'),
     ]
 
@@ -2200,6 +2273,117 @@ class AgentJob(models.Model):
         return not self.expires_at or self.expires_at > timezone.now()
 
 
+class EndpointRestartIntent(models.Model):
+    """Durable, identity-bound restart request and reconciliation state."""
+
+    MODE_INFORM = 'inform'
+    MODE_NO_USERS = 'when_no_users'
+    MODE_NOTIFY_DEFER = 'notify_defer'
+    MODE_WINDOW = 'authorized_window'
+    MODE_APPROVAL = 'technician_approval'
+    MODE_CHOICES = [(value, value) for value in (
+        MODE_INFORM, MODE_NO_USERS, MODE_NOTIFY_DEFER, MODE_WINDOW, MODE_APPROVAL)]
+
+    STATUS_PENDING_APPROVAL = 'pending_approval'
+    STATUS_QUEUED = 'queued'
+    STATUS_NOTIFIED = 'notified'
+    STATUS_DEFERRED = 'deferred'
+    STATUS_WAITING_WINDOW = 'waiting_window'
+    STATUS_APPROVED = 'approved'
+    STATUS_REBOOT_REQUESTED = 'reboot_requested'
+    STATUS_AWAITING_RETURN = 'awaiting_return'
+    STATUS_CONFIRMED = 'reboot_confirmed'
+    STATUS_REPORTED = 'reported'
+    STATUS_FAILED = 'failed'
+    STATUS_INCONCLUSIVE = 'inconclusive'
+    STATUS_CANCELLED = 'cancelled'
+    STATUS_EXPIRED = 'expired'
+    STATUS_CHOICES = [(value, value) for value in (
+        STATUS_PENDING_APPROVAL, STATUS_QUEUED, STATUS_NOTIFIED, STATUS_DEFERRED,
+        STATUS_WAITING_WINDOW, STATUS_APPROVED, STATUS_REBOOT_REQUESTED,
+        STATUS_AWAITING_RETURN, STATUS_CONFIRMED, STATUS_FAILED,
+        STATUS_INCONCLUSIVE, STATUS_CANCELLED, STATUS_EXPIRED, STATUS_REPORTED)]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    endpoint = models.ForeignKey('AgentMachine', on_delete=models.PROTECT,
+                                 related_name='restart_intents')
+    machine_id_snapshot = models.CharField(max_length=255)
+    request_id = models.UUIDField()
+    policy_context = models.JSONField(default=dict, blank=True)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL,
+                              related_name='endpoint_restart_intents')
+    actor_snapshot = models.CharField(max_length=150)
+    mode = models.CharField(max_length=24, choices=MODE_CHOICES)
+    reason = models.CharField(max_length=500)
+    maintenance_authorized = models.BooleanField(default=False)
+    window_timezone = models.CharField(max_length=80, default='America/Sao_Paulo')
+    window_start = models.TimeField(default=time(19, 0))
+    window_end = models.TimeField(default=time(23, 0))
+    notice_minutes = models.PositiveSmallIntegerField(default=15)
+    defer_minutes = models.PositiveSmallIntegerField(default=30)
+    max_deferrals = models.PositiveSmallIntegerField(default=3)
+    deferral_count = models.PositiveSmallIntegerField(default=0)
+    force = models.BooleanField(default=False)
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_QUEUED)
+    status_reason = models.CharField(max_length=80, blank=True)
+    expires_at = models.DateTimeField()
+    reconciliation_expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    next_action_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    baseline_last_boot_at = models.DateTimeField(null=True, blank=True)
+    baseline_uptime_seconds = models.BigIntegerField(null=True, blank=True)
+    reboot_requested_at = models.DateTimeField(null=True, blank=True)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                    on_delete=models.SET_NULL, related_name='endpoint_restart_intents_approved')
+    approved_by_snapshot = models.CharField(max_length=150, blank=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    evidence = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        permissions = [
+            ('request_endpoint_restart', 'Request an authorized endpoint restart'),
+            ('approve_endpoint_restart', 'Approve a pending endpoint restart'),
+            ('control_endpoint_restart', 'Cancel or defer an endpoint restart'),
+        ]
+        constraints = [
+            models.UniqueConstraint(fields=['endpoint', 'actor_snapshot', 'request_id'],
+                                    name='restart_intent_actor_request_uniq'),
+            models.UniqueConstraint(fields=['endpoint'], condition=models.Q(status__in=[
+                'pending_approval', 'queued', 'notified', 'deferred', 'waiting_window',
+                'approved', 'reboot_requested', 'awaiting_return']),
+                name='restart_one_active_per_endpoint'),
+            models.CheckConstraint(condition=models.Q(force=False), name='restart_intent_never_force'),
+            models.CheckConstraint(condition=models.Q(notice_minutes__gte=5), name='restart_notice_min_5'),
+            models.CheckConstraint(condition=models.Q(max_deferrals__lte=3), name='restart_deferrals_max_3'),
+        ]
+        indexes = [models.Index(fields=['endpoint', 'status', '-created_at']),
+                   models.Index(fields=['status', 'next_action_at'])]
+
+
+class EndpointRestartAttempt(models.Model):
+    PHASES = [(value, value) for value in ('inspect', 'notify', 'execute', 'reconcile')]
+    OUTCOMES = [(value, value) for value in (
+        'queued', 'observed', 'notified', 'deferred', 'approved', 'no_response',
+        'blocked', 'reboot_requested', 'reboot_confirmed', 'failed', 'inconclusive', 'cancelled')]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    intent = models.ForeignKey(EndpointRestartIntent, on_delete=models.PROTECT,
+                               related_name='attempts')
+    job = models.OneToOneField(AgentJob, on_delete=models.PROTECT,
+                               related_name='restart_attempt')
+    sequence = models.PositiveSmallIntegerField()
+    phase = models.CharField(max_length=16, choices=PHASES)
+    outcome = models.CharField(max_length=24, choices=OUTCOMES, default='queued')
+    evidence = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['intent', 'sequence'], name='restart_attempt_sequence_uniq')]
+        ordering = ['sequence']
+
+
 class AutomationDefinition(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=120)
@@ -2266,6 +2450,162 @@ class AutomationSchedulerHealth(models.Model):
     recovered_at = models.DateTimeField(null=True, blank=True)
     recovered_by = models.CharField(max_length=150, blank=True)
     recovery_reason = models.CharField(max_length=500, blank=True)
+
+
+class IntelligentExecutionPolicy(models.Model):
+    """Versioned policy identity attached to the existing automation runner."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    automation_definition = models.OneToOneField(
+        AutomationDefinition, on_delete=models.PROTECT, related_name='intelligent_policy')
+    description = models.TextField(blank=True, max_length=2000)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        permissions = [
+            ('execute_policy', 'Run intelligent execution policies'),
+            ('control_policy', 'Pause, resume and cancel intelligent execution policies'),
+        ]
+        ordering = ['-updated_at']
+
+
+class IntelligentExecutionPolicyRevision(models.Model):
+    """Immutable normalized policy contract used by future occurrences."""
+
+    TRIGGER_MANUAL = 'manual'
+    TRIGGER_RECURRING = 'recurring'
+    TRIGGER_CHOICES = [(TRIGGER_MANUAL, 'Manual'), (TRIGGER_RECURRING, 'Recurring')]
+    CONDITION_WAIT = 'wait'
+    CONDITION_IGNORE = 'ignore'
+    CONDITION_HANDLING_CHOICES = [(CONDITION_WAIT, 'Wait within execution window'),
+                                  (CONDITION_IGNORE, 'Ignore this occurrence')]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    policy = models.ForeignKey(IntelligentExecutionPolicy, on_delete=models.PROTECT,
+                               related_name='revisions')
+    revision = models.PositiveIntegerField()
+    name_snapshot = models.CharField(max_length=120)
+    description_snapshot = models.TextField(blank=True, max_length=2000)
+    action_id = models.CharField(max_length=80)
+    action_version = models.PositiveIntegerField()
+    parameters = models.JSONField(default=dict)
+    scope_snapshot = models.JSONField(default=list)
+    scope_spec = models.JSONField(default=dict)
+    trigger = models.CharField(max_length=16, choices=TRIGGER_CHOICES)
+    schedule_snapshot = models.JSONField(default=dict)
+    timezone_name = models.CharField(max_length=80)
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField(null=True, blank=True)
+    window_seconds = models.PositiveIntegerField()
+    conditions = models.JSONField(default=dict)
+    concurrency_limit = models.PositiveSmallIntegerField(default=1)
+    offline_policy = models.CharField(max_length=16, choices=AutomationDefinition._meta.get_field('offline_policy').choices)
+    condition_handling = models.CharField(max_length=16, choices=CONDITION_HANDLING_CHOICES)
+    snapshot_sha256 = models.CharField(max_length=64)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL,
+                                   related_name='execution_policy_revisions')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['policy_id', 'revision']
+        constraints = [
+            models.UniqueConstraint(fields=['policy', 'revision'], name='exec_policy_revision_unique'),
+            models.CheckConstraint(condition=models.Q(revision__gte=1), name='exec_policy_revision_positive'),
+            models.CheckConstraint(condition=models.Q(concurrency_limit__gte=1, concurrency_limit__lte=25),
+                                   name='exec_policy_concurrency_valid'),
+            models.CheckConstraint(condition=models.Q(window_seconds__gte=60, window_seconds__lte=86400),
+                                   name='exec_policy_window_valid'),
+        ]
+        indexes = [models.Index(fields=['policy', '-created_at'], name='exec_policy_rev_time_idx')]
+
+    def save(self, *args, **kwargs):
+        if self.pk and type(self).objects.filter(pk=self.pk).exists():
+            raise ValueError('execution_policy_revision_immutable')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError('execution_policy_revision_immutable')
+
+
+class ADComputerScopeSnapshot(models.Model):
+    STATUS_COMPLETE = 'complete'
+    STATUS_INCOMPLETE = 'incomplete'
+    STATUS_CHOICES = [(STATUS_COMPLETE, 'Complete'), (STATUS_INCOMPLETE, 'Incomplete')]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, db_index=True)
+    started_at = models.DateTimeField()
+    completed_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    configuration_sha256 = models.CharField(max_length=64)
+    content_sha256 = models.CharField(max_length=64, blank=True)
+    computers = models.JSONField(default=list)
+    groups = models.JSONField(default=list)
+    warnings = models.JSONField(default=list)
+    error_code = models.CharField(max_length=80, blank=True)
+    active = models.BooleanField(default=False, db_index=True)
+
+    class Meta:
+        ordering = ['-started_at']
+        constraints = [models.UniqueConstraint(fields=['active'], condition=models.Q(active=True),
+                                                name='ad_scope_one_active_snapshot')]
+
+    def save(self, *args, **kwargs):
+        if self.pk and type(self).objects.filter(pk=self.pk).exists():
+            previous = type(self).objects.only('status', 'started_at', 'completed_at', 'expires_at',
+                'configuration_sha256', 'content_sha256', 'computers', 'groups', 'warnings', 'error_code').get(pk=self.pk)
+            immutable_fields = ('status', 'started_at', 'completed_at', 'expires_at',
+                'configuration_sha256', 'content_sha256', 'computers', 'groups', 'warnings', 'error_code')
+            if any(getattr(previous, field) != getattr(self, field) for field in immutable_fields):
+                raise ValueError('ad_scope_snapshot_immutable')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError('ad_scope_snapshot_immutable')
+
+
+class ADComputerScopeState(models.Model):
+    SCOPE_COMPUTERS = 'computers'
+    scope_key = models.CharField(max_length=24, primary_key=True, default=SCOPE_COMPUTERS)
+    current_snapshot = models.ForeignKey(ADComputerScopeSnapshot, null=True, blank=True,
+                                         on_delete=models.SET_NULL, related_name='current_for_states')
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+    last_status = models.CharField(max_length=16, blank=True)
+    last_error_code = models.CharField(max_length=80, blank=True)
+    lease_token = models.UUIDField(null=True, blank=True)
+    lease_expires_at = models.DateTimeField(null=True, blank=True)
+
+
+class ADComputerEndpointBinding(models.Model):
+    """Explicit, audited association between an AD object and an agent identity."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    object_guid = models.CharField(max_length=36, db_index=True)
+    object_sid = models.CharField(max_length=184)
+    domain_dns = models.CharField(max_length=255)
+    endpoint = models.ForeignKey(AgentMachine, on_delete=models.PROTECT,
+                                 related_name='ad_scope_bindings')
+    endpoint_uuid_snapshot = models.UUIDField()
+    machine_id_snapshot = models.CharField(max_length=255)
+    active = models.BooleanField(default=True, db_index=True)
+    verified_at = models.DateTimeField()
+    verified_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL,
+                                    related_name='verified_ad_computer_bindings')
+    verification_reason = models.CharField(max_length=500)
+
+    class Meta:
+        ordering = ['domain_dns', 'object_guid']
+        permissions = [('manage_adcomputerscopebinding', 'Manage audited AD computer identity bindings')]
+        constraints = [
+            models.UniqueConstraint(fields=['object_guid'], condition=models.Q(active=True),
+                                    name='ad_scope_active_object_unique'),
+            models.UniqueConstraint(fields=['object_sid'], condition=models.Q(active=True),
+                                    name='ad_scope_active_sid_unique'),
+            models.UniqueConstraint(fields=['endpoint'], condition=models.Q(active=True),
+                                    name='ad_scope_active_endpoint_unique'),
+        ]
+        indexes = [models.Index(fields=['object_sid', 'active'], name='ad_scope_sid_active_idx')]
 
 
 class AgentRemovalAudit(models.Model):
@@ -2624,4 +2964,11 @@ class MaintenanceTaskResult(models.Model):
         return f'{self.task_name} - {self.status}'
 
 
-from .rollout_models import AgentRolloutCampaign, AgentRolloutCoverageRound, AgentRolloutWave, AgentRolloutTarget
+from .rollout_models import AgentRolloutAttempt, AgentRolloutCampaign, AgentRolloutCoverageRound, AgentRolloutWave, AgentRolloutTarget
+from .software_publisher_models import (SoftwarePublisherGrant, SoftwarePublisherPolicyReconciliationState,
+                                        SoftwarePublisherPolicyRevision, SoftwarePublisherRecord)
+from .software_campaign_models import (SoftwareDeploymentAttempt, SoftwareDeploymentCampaign,
+                                        SoftwareDeploymentSchedulerState, SoftwareDeploymentTarget)
+from .printer_profile_models import PrinterProfile, PrinterProfileRevision
+from .printer_campaign_models import (PrinterOperationCampaign, PrinterOperationCampaignAttempt,
+                                      PrinterOperationCampaignSchedulerState, PrinterOperationCampaignTarget)

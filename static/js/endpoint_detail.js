@@ -86,7 +86,6 @@
         restart_agent: "Reiniciar agente",
         configure_telemetry: "Configurar telemetria"
     };
-    const operationalLabels = {flush_dns: "Limpar cache DNS", query_service: "Consultar serviço", gpupdate: "Solicitar atualização de política", start_service: "Iniciar serviço", stop_service: "Parar serviço", restart_service: "Reiniciar serviço"};
 
     if (realPayloadScript && realPayloadScript.textContent) {
         try {
@@ -264,7 +263,10 @@
     function jobTypeLabel(value, job) {
         const payload = job && job.payload && typeof job.payload === "object" ? job.payload : {};
         if (value === "operational_action" && payload.action_id === "run_approved_script") return "Script aprovado: " + (payload.parameters && payload.parameters.script_id || "script");
-        if (value === "operational_action") return operationalLabels[payload.action_id] || "Ação operacional";
+        if (value === "operational_action") {
+            const action = endpointDetail && endpointDetail.nativeActions && endpointDetail.nativeActions[payload.action_id];
+            return action && action.name || "Ação operacional";
+        }
         const result = job && job.resultJson && typeof job.resultJson === "object" ? job.resultJson : {};
         const mode = String(payload.mode || result.mode || "").toLowerCase();
         if (value === "uninstall_agent" && mode === "purge") return "Purge do agente";
@@ -426,6 +428,13 @@
             },
             agentDiagnostic: agentDiagnostic,
             operationalActions: asObject(payload.operational_actions),
+            nativeActions: asArray(payload.native_actions).reduce(function (result, action) {
+                if (action && action.id) {
+                    result[action.id] = action;
+                    asArray(action.aliases).forEach(function (alias) { result[alias] = action; });
+                }
+                return result;
+            }, {}),
             activeJob: activeJob,
             activeUpdateJob: activeUpdateJob,
             uninstallRequest: maybeObject(payload.uninstall_request),
@@ -1217,7 +1226,7 @@
             '<article class="panel endpoint-dense-card"><header><h2>' + icon("badge-check") + 'Compliance</h2><span class="endpoint-health-pill ' + healthClass(patches.compliance) + '">' + escapeHtml(patches.compliance || 0) + '%</span></header>' +
             '<div class="endpoint-score-block"><strong>' + escapeHtml(patches.compliance || 0) + '</strong><span>%</span></div><div class="health-bar"><span class="health-fill ' + healthClass(patches.compliance) + '" style="width:' + escapeHtml(patches.compliance || 0) + '%"></span></div>' +
             factList([{ label: "Ultima verificacao", value: formatDate(patches.lastScan) }, { label: "Ultima instalacao", value: formatDate(patches.lastInstall) }, { label: "Pendentes", value: patches.criticalPending }, { label: "Hotfixes instalados", value: patches.installedHotfixCount }, { label: "Build Windows", value: patches.windowsBuild, mono: true }, { label: "Reboot pendente", value: patches.rebootPending ? "Sim" : "Nao" }, { label: "Motivos reboot", value: (patches.rebootReasons || []).join(", ") || "-" }]) +
-            '<div class="endpoint-remote-actions-grid">' + actionButton("windows_update_scan", "Verificar atualizacoes", "search-check") + '<button type="button" disabled title="Instalacao de patches ainda nao foi liberada">' + icon("download-cloud") + 'Instalar patches futuro</button>' + actionButton("copy_summary", "Agendar manutencao", "calendar-clock") + actionButton("copy_summary", "Criar tarefa", "list-plus") + '</div></article>' +
+            '<div class="endpoint-remote-actions-grid">' + actionButton("windows_update_scan", "Verificar atualizacoes", "search-check") + '<button type="button" data-windows-update-open>' + icon("download-cloud") + 'Instalar atualizacoes autorizadas</button>' + actionButton("copy_summary", "Agendar manutencao", "calendar-clock") + actionButton("copy_summary", "Criar tarefa", "list-plus") + '</div></article>' +
             '<article class="panel endpoint-dense-card"><header><h2>' + icon("download") + 'Patches pendentes</h2></header>' + (pending.length ? '<div class="endpoint-task-list">' + pending.map(function (patch) { return '<article><span class="severity-badge severity-' + escapeHtml(patch.severity || "info") + '">' + escapeHtml(patch.kb || "KB") + '</span><div><strong>' + escapeHtml(patch.title) + '</strong><p>' + escapeHtml(labels[patch.severity] || patch.severity || "Info") + '</p></div></article>'; }).join("") + '</div>' : emptyState("Sem patches pendentes", "A coleta read-only nao retornou atualizacoes pendentes.", "check-circle")) + '</article>' +
             '<article class="panel endpoint-dense-card endpoint-span-2"><header><h2>' + icon("history") + 'Historico recente</h2></header>' + (history.length ? '<div class="endpoint-task-list">' + history.map(function (item) { return '<article><span class="agent-version-pill agent-current">' + escapeHtml(item.status || "ok") + '</span><div><strong>' + escapeHtml(item.title) + '</strong><p>' + escapeHtml(item.when || "-") + '</p></div></article>'; }).join("") + '</div>' : emptyState("Sem historico de patches", "Nenhuma execucao registrada.", "history")) + '</article></div>';
     }
@@ -1369,18 +1378,23 @@
     function renderTasks(detail) {
         const lifecycleButtons = agentLifecycleActionButtons(detail);
         const agentManagementButtons = agentManagementActionButtons(detail);
-        const diagnosticButtons = [
-            actionButton("ping", "Ping", "activity"),
-            actionButton("collect_disks", "Coletar discos", "hard-drive"),
-            actionButton("force_inventory", "Forcar inventario", "refresh-ccw"),
-            actionButton("collect_software", "Coletar software", "package-search")
-        ];
-        const operationalButtons = Object.keys(operationalLabels).filter(function (action) {
-                return !['start_service', 'stop_service', 'restart_service'].includes(action);
-            }).map(function (action) {
-                const available = asObject(asObject(detail.operationalActions)[action]);
-                const reason = available.reason || 'Ação indisponível para este operador ou endpoint';
-                return '<div class="endpoint-action-availability"><button type="button" class="endpoint-quick-action-button" data-endpoint-action="' + escapeHtml(action) + '"' + (available.enabled ? '' : ' disabled title="' + escapeHtml(reason) + '"') + '><i data-lucide="' + escapeHtml({flush_dns:'network',query_service:'search',gpupdate:'refresh-cw',start_service:'play',stop_service:'square',restart_service:'rotate-cw'}[action] || 'circle') + '"></i><span>' + escapeHtml(operationalLabels[action]) + '</span></button>' + (available.enabled ? '' : '<small>' + escapeHtml(reason) + '</small>') + '</div>';
+        const actions = Object.values(detail.nativeActions || {}).filter(function (item) {
+            return item && item.display_in_quick_actions;
+        });
+        const diagnosticButtons = actions.filter(function (item) {
+            return item.category !== 'operations';
+        }).map(function (item) {
+            const available = asObject(item.availability);
+            const button = actionButton(item.id, item.name, item.icon);
+            if (available.enabled) return button;
+            return button.replace('<button ', '<button disabled title="' + escapeHtml(available.reason || 'Ação indisponível') + '" ');
+        });
+        const operationalButtons = actions.filter(function (item) {
+            return item.category === 'operations';
+        }).map(function (item) {
+            const available = asObject(item.availability);
+            const reason = available.reason || 'Ação indisponível para este operador ou endpoint';
+            return '<div class="endpoint-action-availability"><button type="button" class="endpoint-quick-action-button" data-endpoint-action="' + escapeHtml(item.id) + '"' + (available.enabled ? '' : ' disabled title="' + escapeHtml(reason) + '"') + '><i data-lucide="' + escapeHtml(item.icon || 'circle') + '"></i><span>' + escapeHtml(item.name) + '</span></button>' + (available.enabled ? '' : '<small>' + escapeHtml(reason) + '</small>') + '</div>';
         });
         return {
             core: renderTaskCategory("Diagnósticos", "stethoscope", diagnosticButtons, {id:"diagnostics",grid:"four"}) +
@@ -1463,6 +1477,7 @@
         const critical = target.querySelector("[data-endpoint-actions-critical]");
         const signature = JSON.stringify({
             operationalActions: detail.operationalActions || {},
+            nativeActions: detail.nativeActions || {},
             lifecycleStatus: detail.agent && detail.agent.lifecycleStatus,
             uninstallRequest: detail.uninstallRequest || null
         });
@@ -1502,7 +1517,12 @@
         Object.keys(renderers).forEach(function (name) {
             const target = panel(name);
             if (target) {
+                // The printer inventory section is server-rendered for its
+                // permission and persisted-snapshot context. Keep the live
+                // controller node while refreshing the rest of this panel.
+                const printerInventory = name === "inventory" ? target.querySelector("[data-printer-inventory]") : null;
                 target.innerHTML = renderers[name](endpointDetail);
+                if (printerInventory) target.appendChild(printerInventory);
             }
         });
         renderTaskPanel(endpointDetail);
@@ -1527,8 +1547,111 @@
         if (window.lucide && typeof window.lucide.createIcons === "function") {
             window.lucide.createIcons();
         }
-        if (activeTab === 'tasks') loadEndpointAutomationPolicies(true);
+        if (activeTab === 'tasks') {
+            loadEndpointAutomationPolicies(true);
+            loadRestartHistory();
+        }
     }
+
+    function loadRestartHistory() {
+        const list = root.querySelector('[data-restart-history-list]');
+        if (!list) return Promise.resolve();
+        const endpointId = root.dataset.endpointId || '';
+        if (!endpointId) return Promise.resolve();
+        list.replaceChildren(Object.assign(document.createElement('li'), {textContent:'Carregando histórico…'}));
+        return fetch('/api/agent/restart-management/' + encodeURIComponent(endpointId) + '/', {
+            credentials:'same-origin', headers:{'Accept':'application/json','Cache-Control':'no-cache'}, cache:'no-store'
+        }).then(async response => {
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || 'restart_history_unavailable');
+            list.replaceChildren();
+            const intents = Array.isArray(data.intents) ? data.intents : [];
+            if (!intents.length) {
+                list.append(Object.assign(document.createElement('li'), {textContent:'Nenhuma solicitação de reinicialização registrada.'}));
+                return;
+            }
+            intents.forEach(intent => {
+                const item = document.createElement('li');
+                item.className = 'endpoint-restart-history__item';
+                const heading = document.createElement('h3');
+                heading.textContent = (intent.status || 'estado desconhecido') + ' · ' + (intent.mode || 'modalidade não informada');
+                const reason = document.createElement('p');
+                reason.textContent = intent.status_reason || intent.reason || '';
+                const expiry = document.createElement('small');
+                expiry.textContent = intent.expires_at ? 'Prazo: ' + new Date(intent.expires_at).toLocaleString() : '';
+                item.append(heading, reason, expiry);
+                const attempts = Array.isArray(intent.attempts) ? intent.attempts : [];
+                if (attempts.length) {
+                    const details = document.createElement('details');
+                    const summary = document.createElement('summary');
+                    summary.textContent = 'Tentativas (' + attempts.length + ')';
+                    const rows = document.createElement('ol');
+                    attempts.forEach(attempt => {
+                        const row = document.createElement('li');
+                        const when = attempt.completed_at || attempt.created_at;
+                        row.textContent = '#' + attempt.sequence + ' · ' + attempt.phase + ' · ' + attempt.outcome
+                            + (when ? ' · ' + new Date(when).toLocaleString() : '')
+                            + ' · job ' + String(attempt.job_id || '').slice(0, 8);
+                        rows.append(row);
+                    });
+                    details.append(summary, rows);
+                    item.append(details);
+                }
+                if ((intent.status === 'pending_approval' && data.can_approve) ||
+                    (['pending_approval','queued','notified','deferred','waiting_window','approved'].includes(intent.status) && data.can_cancel)) {
+                    const form = document.createElement('form');
+                    form.className = 'endpoint-restart-history__controls';
+                    const input = document.createElement('textarea');
+                    input.required = true;
+                    input.minLength = 5;
+                    input.maxLength = 500;
+                    input.rows = 2;
+                    input.placeholder = 'Motivo obrigatório';
+                    input.setAttribute('aria-label','Motivo da decisão');
+                    form.append(input);
+                    if (intent.status === 'pending_approval' && data.can_approve) {
+                        const approve = document.createElement('button');
+                        approve.type = 'button'; approve.textContent = 'Aprovar';
+                        approve.addEventListener('click', () => submitRestartDecision(form, intent.intent_id, 'approve'));
+                        form.append(approve);
+                    }
+                    if (data.can_cancel && ['pending_approval','queued','notified','deferred','waiting_window','approved'].includes(intent.status)) {
+                        const cancel = document.createElement('button');
+                        cancel.type = 'button'; cancel.textContent = 'Cancelar solicitação';
+                        cancel.addEventListener('click', () => submitRestartDecision(form, intent.intent_id, 'cancel'));
+                        form.append(cancel);
+                    }
+                    item.append(form);
+                }
+                list.append(item);
+            });
+        }).catch(error => {
+            list.replaceChildren(Object.assign(document.createElement('li'), {
+                textContent: error.message === 'restart_forbidden' ? 'Histórico indisponível para este operador.' : 'Não foi possível carregar o histórico.'
+            }));
+        });
+    }
+
+    function submitRestartDecision(form, intentId, action) {
+        if (!form.reportValidity()) return;
+        const reason = form.querySelector('textarea').value.trim();
+        const label = action === 'approve' ? 'aprovar esta solicitação' : 'cancelar esta solicitação';
+        if (!window.confirm('Confirma ' + label + ' de reinicialização?')) return;
+        const endpoint = action === 'approve' ? '/approve/' : '/cancel/';
+        fetch('/api/agent/restart-management/intents/' + encodeURIComponent(intentId) + endpoint, {
+            method:'POST', credentials:'same-origin',
+            headers:{'Content-Type':'application/json','X-CSRFToken':getCookie('csrftoken'),'Accept':'application/json'},
+            body:JSON.stringify({reason})
+        }).then(async response => {
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || 'restart_decision_failed');
+            showToast(action === 'approve' ? 'Aprovação registrada e auditada.' : 'Solicitação cancelada e auditada.');
+            return loadRestartHistory();
+        }).catch(error => showToast('Não foi possível concluir: ' + error.message));
+    }
+
+    const restartHistoryRefresh = root.querySelector('[data-restart-history-refresh]');
+    if (restartHistoryRefresh) restartHistoryRefresh.addEventListener('click', loadRestartHistory);
 
     function fetchRealEndpointPayload() {
         const id = root.dataset.endpointId || "";
@@ -1646,12 +1769,89 @@
         reloadEndpoint(false);
     });
 
+    function openNativeActionForm(action, availability) {
+        if (!window.NightOwlNativeActionForm) {
+            showToast('Formulário de ação indisponível. Atualize a página.');
+            return;
+        }
+        const schema = JSON.parse(JSON.stringify(action.parameter_schema || {type:'object',properties:{}}));
+        if (availability && Array.isArray(availability.services) && schema.properties.service_name) {
+            schema.properties.service_name = {type:'enum',title:schema.properties.service_name.title || 'Serviço autorizado',
+                choices:availability.services};
+            schema.required = Array.from(new Set([...(schema.required || []),'service_name']));
+        }
+        const dialog = document.createElement('dialog');
+        dialog.className = 'endpoint-native-action-dialog';
+        dialog.setAttribute('aria-labelledby','endpoint-native-action-title');
+        const title = document.createElement('h2');
+        title.id = 'endpoint-native-action-title';
+        title.textContent = action.name;
+        const description = document.createElement('p');
+        description.textContent = action.description || '';
+        const form = document.createElement('form');
+        form.method = 'dialog';
+        const fields = document.createElement('div');
+        fields.className = 'endpoint-native-action-fields';
+        window.NightOwlNativeActionForm.render(fields,schema,{});
+        form.append(fields);
+        const footer = document.createElement('div');
+        footer.className = 'endpoint-native-action-footer';
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.textContent = 'Cancelar';
+        const submit = document.createElement('button');
+        submit.type = 'submit';
+        submit.textContent = action.confirmation_required ? 'Confirmar ação' : 'Continuar';
+        footer.append(cancel,submit);
+        form.append(footer);
+        dialog.append(title,description,form);
+        document.body.append(dialog);
+        const close = () => { if (dialog.open) dialog.close(); dialog.remove(); };
+        cancel.addEventListener('click',close);
+        dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
+        form.addEventListener('submit',event=>{
+            event.preventDefault();
+            if (!form.reportValidity()) return;
+            const parameters = window.NightOwlNativeActionForm.read(fields,schema);
+            submit.disabled = true;
+            if (action.category === 'operations' || action.id === 'windows_restart') {
+                const requestBody = {action_id:action.id,action_version:action.version,parameters:parameters};
+                if (action.id === 'windows_restart') requestBody.request_id = window.crypto.randomUUID();
+                fetch('/api/agent/operational-actions/' + encodeURIComponent(root.dataset.endpointId) + '/', {
+                    method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',
+                        'X-CSRFToken':getCookie('csrftoken'),'Accept':'application/json'},
+                    body:JSON.stringify(requestBody)
+                }).then(async response=>{
+                    const data=await response.json();
+                    if(!response.ok)throw new Error(data.error||'action_failed');
+                    close();
+                    showToast(action.id==='gpupdate' ? 'Solicitação enfileirada; aplicação da política ainda não confirmada.'
+                        : action.id==='windows_restart' ? 'Solicitação registrada ('+data.status+'). O reboot só será confirmado após novo boot autenticado.'
+                        : 'Ação enfileirada para o agente.');
+                    schedulePolling();
+                    return reloadEndpoint(false);
+                }).catch(error=>{submit.disabled=false;showToast('Não foi possível enfileirar a ação: '+error.message);});
+            } else {
+                createRealJob(action.id,{parameters:parameters}).then(payload=>{
+                    close();
+                    showToast((action.name||'Ação')+' enfileirada para o endpoint.');
+                    if(!endpointDetail.jobs)endpointDetail.jobs=[];
+                    if(payload.job&&!endpointDetail.jobs.some(job=>job.id===payload.job.id))endpointDetail.jobs.unshift(payload.job);
+                    renderActivePanel();schedulePolling();return reloadEndpoint(false);
+                }).catch(error=>{submit.disabled=false;showToast(error.message||'Não foi possível criar o job.');});
+            }
+        });
+        dialog.showModal();
+        cancel.focus();
+    }
+
     function createRealJob(action, options) {
         options = options || {};
         const id = root.dataset.endpointId || "";
         const body = new URLSearchParams();
         body.set("action", action || "");
         if (options.configuration) body.set("configuration", JSON.stringify(options.configuration));
+        if (options.parameters) body.set("parameters", JSON.stringify(options.parameters));
         if (options.releaseId) {
             body.set("release_id", options.releaseId);
         }
@@ -2485,39 +2685,29 @@
 
     function runEndpointAction(action, origin) {
         if (!endpointDetail) return;
-        if (Object.prototype.hasOwnProperty.call(operationalLabels, action)) {
-            const available = asObject(asObject(endpointDetail.operationalActions)[action]);
-            if (endpointDetail.source === 'mock' || !available.enabled) { showToast('Ação indisponível.'); return; }
-            const parameters = {};
-            if (['query_service', 'start_service', 'stop_service', 'restart_service'].includes(action)) {
-                const service = window.prompt('Informe o nome do serviço Windows' + (available.services && available.services.length ? ' autorizado: ' + available.services.join(', ') : ':'));
-                if (service === null) return;
-                const name = service.trim();
-                const limit = action === 'query_service' ? 256 : 128;
-                if (!/^[A-Za-z0-9_.-]+$/.test(name) || name.length > limit || (action !== 'query_service' && !(available.services || []).some(function (item) { return item.toLowerCase() === name.toLowerCase(); }))) {
-                    showToast('Nome de serviço inválido ou não autorizado.'); return;
-                }
-                parameters.service_name = name;
-            }
-            if (!window.confirm(operationalLabels[action] + (parameters.service_name ? ': ' + parameters.service_name : '') + '?')) return;
-            fetch('/api/agent/operational-actions/' + encodeURIComponent(root.dataset.endpointId) + '/', {
-                method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken'), 'Accept': 'application/json'},
-                body: JSON.stringify({action_id: action, action_version: 1, parameters: parameters})
-            }).then(async function (response) {
-                const data = await response.json();
-                if (!response.ok) throw new Error(data.error || 'action_failed');
-                showToast(action === 'gpupdate' ? 'Solicitação enfileirada; aplicação da política ainda não confirmada.' : 'Ação enfileirada para o agente.');
-                schedulePolling(); return reloadEndpoint(false);
-            }).catch(function (error) { showToast('Não foi possível enfileirar a ação: ' + error.message); });
+        const nativeAction = asObject(endpointDetail.nativeActions)[action];
+        if (nativeAction && nativeAction.category === 'operations') {
+            const availability = asObject(nativeAction.availability);
+            if (endpointDetail.source === 'mock' || !availability.enabled) { showToast(availability.reason || 'Ação indisponível.'); return; }
+            openNativeActionForm(nativeAction,availability);
             return;
         }
         if (action === "execute_check" || action === "run_cleanup") {
             showToast("Esta acao ainda esta bloqueada ate liberarmos scripts/limpeza remota com seguranca.");
             return;
         }
-        const realActions = ["force_inventory", "check_defender", "check_disk", "collect_disks", "collect_logs", "ping", "collect_software", "windows_update_scan", "update_agent", "update_trusted_release_keys", "repair_agent", "restart_agent", "remove_agent"];
-        if (endpointDetail.source !== "mock" && realActions.indexOf(action) >= 0) {
+        const lifecycleActions = ["update_agent", "update_trusted_release_keys", "repair_agent", "restart_agent", "remove_agent"];
+        if (nativeAction && endpointDetail.source !== 'mock') {
+            const availability = asObject(nativeAction.availability);
+            if (!availability.enabled) { showToast(availability.reason || 'Ação indisponível.'); return; }
+            if (Object.keys(asObject(nativeAction.parameter_schema).properties).length) {
+                openNativeActionForm(nativeAction,availability);
+                return;
+            }
+        }
+        if (endpointDetail.source !== "mock" && (nativeAction || lifecycleActions.indexOf(action) >= 0)) {
             let jobOptions = {};
+            if (nativeAction) jobOptions.parameters = {};
             if (isEndpointUninstalled(endpointDetail) && ["update_agent", "repair_agent", "remove_agent"].indexOf(action) >= 0) {
                 showToast("Endpoint ja esta marcado como desinstalado.");
                 return;
@@ -2551,7 +2741,7 @@
             }
             createRealJob(action, jobOptions).then(function (payload) {
                 const isPendingUpdate = payload.status === "already_pending";
-                showToast(action === "update_agent"
+                showToast(nativeAction ? nativeAction.name + ' enfileirada para o agente.' : action === "update_agent"
                     ? (isPendingUpdate ? "Ja existe um job de atualizacao pendente para este endpoint." : "Job enviado com sucesso.")
                     : action === "restart_agent"
                         ? "Job enviado com sucesso."

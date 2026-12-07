@@ -15,6 +15,7 @@ public sealed class JobExecutionPolicy
     {
         "ping",
         "collect_services",
+        "collect_printers",
         "install_software",
         "operational_action",
         "force_inventory",
@@ -26,6 +27,7 @@ public sealed class JobExecutionPolicy
         "restart_agent",
         "update_agent",
         "update_trusted_release_keys",
+        "sync_software_publisher_policy",
         "repair_agent",
         "uninstall_agent",
         "configure_telemetry"
@@ -94,9 +96,10 @@ public sealed class JobExecutionPolicy
 
         try
         {
-            if (job.Type == "collect_services" && (StrictInt(job.Payload, "schema_version", 1) is 2 or 3) &&
+            if ((job.Type == "collect_services" && (StrictInt(job.Payload, "schema_version", 1) is 2 or 3)
+                 || job.Type == "collect_printers") &&
                 !string.Equals(GetString(job.Payload, "endpoint_machine_id", ""), config.MachineId, StringComparison.Ordinal))
-                throw new InvalidOperationException("Service job identity does not match this agent.");
+                throw new InvalidOperationException("Inventory job identity does not match this agent.");
             if (job.Type == "operational_action") OperationalActions.Validate(config, job);
             ValidateParameters(job);
         }
@@ -134,10 +137,26 @@ public sealed class JobExecutionPolicy
 
     public static int ResolveTimeoutSeconds(AgentJobRequest job)
     {
-        TimeSpan fallback = GetDefaultTimeout(job.Type);
+        TimeSpan fallback = IsWindowsUpdateInstall(job)
+            ? TimeSpan.FromSeconds(OperationalActions.MaxWindowsUpdateTimeoutSeconds)
+            : IsWindowsRestart(job) ? TimeSpan.FromSeconds(OperationalActions.MaxWindowsRestartTimeoutSeconds)
+            : IsPrinterProfileOperation(job)
+                ? TimeSpan.FromSeconds(OperationalActions.MaxPrinterOperationTimeoutSeconds)
+            : IsDiskCleanup(job) ? TimeSpan.FromSeconds(900)
+            : IsApprovedScript(job) ? TimeSpan.FromSeconds(ApprovedScripts.TimeoutSeconds(job))
+            : job.Type.Equals("install_software", StringComparison.OrdinalIgnoreCase)
+            && StrictInt(job.Payload, "schema_version", 1) == 2
+                ? TimeSpan.FromSeconds(1800) : GetDefaultTimeout(job.Type);
         int requested = job.TimeoutSeconds <= 0 ? (int)fallback.TotalSeconds : job.TimeoutSeconds;
         int min = 5;
-        int max = job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase) ? OperationalActions.MaxTimeoutSeconds :
+        int max = job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase)
+            ? IsWindowsUpdateInstall(job) ? OperationalActions.MaxWindowsUpdateTimeoutSeconds
+                : IsWindowsRestart(job) ? OperationalActions.MaxWindowsRestartTimeoutSeconds
+                : IsPrinterProfileOperation(job) ? OperationalActions.MaxPrinterOperationTimeoutSeconds
+                : IsDiskCleanup(job) ? 900
+                : IsApprovedScript(job) ? ApprovedScripts.TimeoutSeconds(job)
+                : OperationalActions.MaxTimeoutSeconds :
+            job.Type.Equals("install_software", StringComparison.OrdinalIgnoreCase) && StrictInt(job.Payload, "schema_version", 1) == 2 ? 1800 :
             job.Type.Equals("windows_update_scan", StringComparison.OrdinalIgnoreCase) ? 900 :
             job.Type.Equals("force_inventory", StringComparison.OrdinalIgnoreCase) || job.Type.Equals("collect_software", StringComparison.OrdinalIgnoreCase) ? 300 :
             job.Type.Equals("collect_logs", StringComparison.OrdinalIgnoreCase) ? 180 :
@@ -147,6 +166,11 @@ public sealed class JobExecutionPolicy
             120;
         return Math.Clamp(requested, min, max);
     }
+
+    private static bool IsApprovedScript(AgentJobRequest job) =>
+        job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase)
+        && job.Payload.TryGetValue("action_id", out object? value)
+        && string.Equals(value?.ToString(), "run_approved_script", StringComparison.Ordinal);
 
     public static TimeSpan GetDefaultTimeout(string jobType) => jobType switch
     {
@@ -159,17 +183,71 @@ public sealed class JobExecutionPolicy
         "restart_agent" => TimeSpan.FromSeconds(60),
         "update_agent" => TimeSpan.FromSeconds(60),
         "update_trusted_release_keys" => TimeSpan.FromSeconds(180),
+        "sync_software_publisher_policy" => TimeSpan.FromSeconds(120),
+        "collect_printers" => TimeSpan.FromSeconds(30),
         "repair_agent" => TimeSpan.FromSeconds(60),
         _ => TimeSpan.FromSeconds(120)
     };
+
+    private static bool IsWindowsRestart(AgentJobRequest job)
+    {
+        if (!job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase)) return false;
+        try
+        {
+            JsonElement payload = JsonSerializer.SerializeToElement(job.Payload);
+            return payload.TryGetProperty("action_id", out JsonElement action)
+                && action.ValueKind == JsonValueKind.String
+                && action.GetString() == "windows_restart";
+        }
+        catch { return false; }
+    }
+
+    private static bool IsWindowsUpdateInstall(AgentJobRequest job)
+    {
+        JsonElement payload = JsonSerializer.SerializeToElement(job.Payload);
+        return payload.ValueKind == JsonValueKind.Object
+            && payload.TryGetProperty("action_id", out var actionId)
+            && actionId.ValueKind == JsonValueKind.String
+            && actionId.GetString() == "windows_update_install";
+    }
+
+    private static bool IsPrinterProfileOperation(AgentJobRequest job)
+    {
+        JsonElement payload = JsonSerializer.SerializeToElement(job.Payload);
+        return payload.ValueKind == JsonValueKind.Object
+            && payload.TryGetProperty("action_id", out var actionId)
+            && actionId.ValueKind == JsonValueKind.String
+            && actionId.GetString() == "printer_profile_operation";
+    }
+
+    private static bool IsDiskCleanup(AgentJobRequest job)
+    {
+        JsonElement payload = JsonSerializer.SerializeToElement(job.Payload);
+        return payload.ValueKind == JsonValueKind.Object
+            && payload.TryGetProperty("action_id", out var actionId)
+            && actionId.ValueKind == JsonValueKind.String
+            && actionId.GetString() == "disk_cleanup";
+    }
 
     private static void ValidateParameters(AgentJobRequest job)
     {
         Dictionary<string, object?> p = job.Payload;
         switch (job.Type)
         {
+            case "sync_software_publisher_policy":
+                EnsureAllowedFields(p, "schema_version", "revision_id", "sequence", "policy_sha256", "envelope");
+                if (StrictInt(p, "schema_version", 0) != 1 || StrictInt(p, "sequence", 0) < 1
+                    || !Guid.TryParse(GetString(p, "revision_id", ""), out _)
+                    || !Regex.IsMatch(GetString(p, "policy_sha256", ""), "^[0-9a-f]{64}$"))
+                    throw new InvalidOperationException("Invalid publisher policy synchronization envelope.");
+                break;
             case "operational_action":
                 // Full envelope and local permissions were checked by OperationalActions.Validate.
+                break;
+            case "collect_printers":
+                EnsureAllowedFields(p, "schema_version", "endpoint_machine_id");
+                if (StrictInt(p, "schema_version", 0) != 1 || GetString(p, "endpoint_machine_id", "").Length is < 1 or > 255)
+                    throw new InvalidOperationException("Invalid printer inventory envelope.");
                 break;
             case "collect_services":
                 int schemaVersion = StrictInt(p, "schema_version", 1);
@@ -232,6 +310,20 @@ public sealed class JobExecutionPolicy
                     throw new InvalidOperationException("Invalid service details flag.");
                 break;
             case "install_software":
+                if (StrictInt(p, "schema_version", 1) == 2)
+                {
+                    EnsureAllowedFields(p, "schema_version", "operation_id", "operation", "request_id", "package_uuid",
+                        "artifact_sha256", "artifact_revision", "profile_revision", "profile_sha256");
+                    if (p.Count != 9 || !Guid.TryParseExact(GetString(p, "operation_id", ""), "D", out _)
+                        || !Guid.TryParseExact(GetString(p, "request_id", ""), "D", out _)
+                        || !Guid.TryParseExact(GetString(p, "package_uuid", ""), "D", out _)
+                        || GetString(p, "operation", "") is not ("install" or "update" or "uninstall")
+                        || !Regex.IsMatch(GetString(p, "artifact_sha256", ""), "^[0-9a-f]{64}$")
+                        || !Regex.IsMatch(GetString(p, "profile_sha256", ""), "^[0-9a-f]{64}$")
+                        || StrictInt(p, "artifact_revision", 0) < 1 || StrictInt(p, "profile_revision", 0) < 1)
+                        throw new InvalidOperationException("Invalid versioned software operation envelope.");
+                    break;
+                }
                 EnsureAllowedFields(p,"package_id");
                 if(!Regex.IsMatch(GetString(p,"package_id",""),"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$"))
                     throw new InvalidOperationException("Invalid package identity.");

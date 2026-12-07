@@ -25,6 +25,9 @@ def software_center(request):
         'active_nav': 'software',
         'inventory_api_url': reverse('software-inventory-data'),
         'packages_api_url': reverse('software-packages-data'),
+        'publishers_api_url': reverse('software-publishers-data'),
+        'publisher_create_url': reverse('software-publisher-create'),
+        'publisher_reconcile_url': reverse('software-publisher-reconcile'),
         'package_create_url': reverse('software-package-create'),
         'package_max_upload_bytes': getattr(settings, 'NIGHTOWL_SOFTWARE_PACKAGE_MAX_UPLOAD_BYTES', 1024 * 1024 * 1024),
         'can_upload_packages': request.user.is_superuser or request.user.has_perm('agents.add_softwarepackagerecord'),
@@ -36,6 +39,32 @@ def software_center(request):
         'can_configure_software_profiles': request.user.is_superuser or request.user.has_perm('agents.configure_softwarepackageprofile'),
         'can_approve_software_profiles': request.user.is_superuser or request.user.has_perm('agents.approve_softwarepackageprofile'),
         'can_execute_software_operations': request.user.is_superuser or request.user.has_perm('agents.execute_softwarepackageoperation'),
+        'software_campaigns_enabled': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False)),
+        'software_campaign_dispatch_enabled': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED', False)
+            and getattr(settings, 'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', False)),
+        'software_campaign_dry_run': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DRY_RUN', True)),
+        'software_campaign_default_concurrency': int(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_DEFAULT_CONCURRENCY', 5)),
+        'software_campaign_global_concurrency': int(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY', 25)),
+        'software_campaign_default_timezone': str(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_TIMEZONE', 'America/Sao_Paulo')),
+        'can_manage_publishers': request.user.is_superuser or request.user.has_perm('agents.add_softwarepublisherrecord'),
+        'can_view_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.view_printerprofile'),
+        'can_create_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.add_printerprofile'),
+        'can_edit_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.change_printerprofile'),
+        'can_approve_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.approve_printerprofile'),
+        'can_revoke_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.revoke_printerprofile'),
+        'can_run_printer_campaigns': request.user.is_superuser or request.user.has_perm('agents.execute_printeroperationcampaign'),
+        'can_verify_printer_campaigns': (request.user.is_superuser or (
+            request.user.has_perm('agents.view_agentmachine')
+            and request.user.has_perm('agents.view_agentjob')
+            and request.user.has_perm('agents.view_printerprofile'))),
+        'printer_campaigns_enabled': bool(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_ENABLED', False)),
+        'printer_campaign_dispatch_enabled': bool(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_DISPATCH_ENABLED', False)
+            and getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ENABLED', False)
+            and getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)),
+        'printer_campaign_dry_run': bool(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_DRY_RUN', True)),
+        'printer_campaign_default_concurrency': int(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_DEFAULT_CONCURRENCY', 5)),
+        'printer_campaign_global_concurrency': int(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_GLOBAL_CONCURRENCY', 25)),
+        'printer_campaign_timezone': str(getattr(settings, 'NIGHTOWL_PRINTER_CAMPAIGNS_TIMEZONE', 'America/Sao_Paulo')),
     })
 
 

@@ -6,6 +6,7 @@ from django.conf import settings
 
 from .automation import endpoint_identity
 from .models import AuditEvent
+from .native_actions import OPERATIONAL_ACTIONS, validate_schema
 
 
 PERMISSIONS = {
@@ -27,33 +28,26 @@ PROTECTED_USERS = frozenset(('administrator', 'administrador', 'guest', 'convida
 
 
 def validate_parameters(action, params):
-    fields = ({'service_name'} if action in SERVICES else set() if action == 'gpupdate' else
-        {'user_name', 'secret_reference'} if action == 'create_local_user' else
-        {'user_name', 'account_sid', 'enabled'} if action == 'set_local_user_enabled' else
-        {'user_name', 'account_sid', 'secret_reference'})
-    if not isinstance(params, dict) or set(params) != fields:
+    definition = OPERATIONAL_ACTIONS.get(action)
+    if definition is None:
         raise ValueError('invalid_admin_parameters')
+    params = validate_schema(definition.parameter_schema, params, error_code='invalid_admin_parameters')
     if action in SERVICES:
         name = params['service_name']
-        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', name, re.ASCII):
-            raise ValueError('invalid_service_name')
         if name.casefold() in PROTECTED_SERVICES or name.casefold().startswith('nightowl'):
             raise ValueError('protected_service')
     if action in ACCOUNTS:
         name = params['user_name']
-        if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,19}', name, re.ASCII)
-                or name.casefold() in PROTECTED_USERS):
+        if name.casefold() in PROTECTED_USERS:
             raise ValueError('protected_or_invalid_local_account')
         if 'account_sid' in params:
             sid = params['account_sid']
-            if (not isinstance(sid, str) or not re.fullmatch(r'S-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}', sid)
-                    or any(int(part) > 4294967295 for part in sid.split('-')[4:]) or int(sid.rsplit('-', 1)[1]) <= 1000):
+            if (any(int(part) > 4294967295 for part in sid.split('-')[4:])
+                    or int(sid.rsplit('-', 1)[1]) <= 1000):
                 raise ValueError('protected_or_invalid_account_sid')
-        if 'enabled' in params and type(params['enabled']) is not bool:
-            raise ValueError('invalid_account_enabled')
         if 'secret_reference' in params:
             try:
-                if not isinstance(params['secret_reference'], str) or str(uuid.UUID(params['secret_reference'])) != params['secret_reference']:
+                if str(uuid.UUID(params['secret_reference'])) != params['secret_reference']:
                     raise ValueError
             except ValueError:
                 raise ValueError('invalid_secret_reference') from None

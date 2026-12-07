@@ -19,7 +19,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\NightOwl.Agent.Shared\NightOwl.Agent.Shared.csproj" />
-    <EmbeddedResource Include="..\agents\approved_scripts\environment_diagnostic_v1.ps1" LogicalName="NightOwl.ApprovedScripts.environment_diagnostic_v1.ps1" />
+    <EmbeddedResource Include="..\agents\approved_scripts\*.ps1" LogicalName="NightOwl.ApprovedScripts.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="software-publisher-policy-roots.json" LogicalName="NightOwl.SoftwarePublisherPolicy.TrustRoots.json" />
   </ItemGroup>
 
   <ItemGroup>

@@ -1,0 +1,171 @@
+name: RC49-04G Approved Script Library
+
+on:
+  pull_request:
+    paths:
+      - 'agents/script_library.py'
+      - 'agents/operational_actions.py'
+      - 'agents/native_actions.py'
+      - 'agents/automation.py'
+      - 'agents/restart_management.py'
+      - 'agents/models.py'
+      - 'agents/migrations/0078_approved_script_library.py'
+      - 'agents/approved_scripts/**'
+      - 'agents/test_script_library.py'
+      - 'agents/test_script_library_postgresql.py'
+      - 'dashboard/approved_script_views.py'
+      - 'dashboard/test_approved_script_library.py'
+      - 'dashboard/views.py'
+      - 'NightOwl.Agent.Windows/Jobs/ApprovedScripts.cs'
+      - 'NightOwl.Agent.Windows/Jobs/OwnedProcess.cs'
+      - 'NightOwl.Agent.Windows/Jobs/OperationalActions.cs'
+      - 'NightOwl.Agent.Windows/Jobs/RestartOperationGuard.cs'
+      - 'NightOwl.Agent.Windows/NightOwl.Agent.Windows.csproj'
+      - 'NightOwl.Agent.Windows.Tests/ApprovedScriptTests.cs'
+      - 'static/js/approved_script_*.js'
+      - 'static/js/endpoint_approved_scripts.js'
+      - 'static/js/execution_policies.js'
+      - 'static/css/approved_script_library.css'
+      - 'templates/dashboard/approved_script_library.html'
+      - 'templates/dashboard/endpoint_detail.html'
+      - 'templates/dashboard/jobs.html'
+      - 'templates/base.html'
+      - 'config/urls.py'
+      - 'config/settings.py'
+      - 'tests/frontend/test_approved_script_library.cjs'
+      - 'docs/rc49-04g-approved-script-library.md'
+      - '.github/workflows/rc49-04g-approved-scripts.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  django-sqlite:
+    name: Django checks and SQLite regressions
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings_test
+      DATABASE_URL: 'sqlite:///:memory:'
+      DJANGO_SECRET_KEY: synthetic-rc49-04g-test-key
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -r requirements.txt
+      - name: Build Windows agent harness
+        run: dotnet build NightOwl.Agent.Windows.Tests/NightOwl.Agent.Windows.Tests.csproj --configuration Release
+      - name: Django checks and migration plan
+        shell: pwsh
+        run: |
+          python manage.py check --settings=config.settings_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python manage.py makemigrations --check --dry-run --settings=config.settings_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python manage.py migrate --plan --settings=config.settings_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Script library and integration regressions
+        run: >-
+          python manage.py test agents.test_script_library agents.test_operational_pilot_scope
+          agents.test_native_actions agents.test_automation agents.test_execution_policies
+          agents.test_restart_management dashboard.test_approved_script_library
+          dashboard.test_approved_scripts_ui
+          --settings=config.settings_test --noinput --verbosity 2
+      - name: Frontend syntax
+        run: |
+          node --check static/js/approved_script_forms.js
+          node --check static/js/approved_script_library.js
+          node --check static/js/endpoint_approved_scripts.js
+          node --check static/js/execution_policies.js
+
+  postgres-concurrency:
+    name: PostgreSQL idempotent batch concurrency
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: nightowl_rc46_isolated
+          POSTGRES_USER: nightowl_test
+          POSTGRES_PASSWORD: isolated-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nightowl_test -d nightowl_rc46_isolated"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings_test_automations_postgres
+      NIGHTOWL_TEST_POSTGRES_URL: postgresql://nightowl_test:isolated-ci-only@127.0.0.1:5432/nightowl_rc46_isolated
+      DJANGO_SECRET_KEY: synthetic-rc49-04g-postgres-key
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Concurrent batch idempotency
+        run: >-
+          python manage.py test agents.test_script_library_postgresql
+          --settings=config.settings_test_automations_postgres --noinput --verbosity 2
+
+  windows-agent:
+    name: Windows PowerShell scripts and process constraints
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Execute approved read-only scripts in local synthetic environment
+        run: dotnet run --project NightOwl.Agent.Windows.Tests/NightOwl.Agent.Windows.Tests.csproj --configuration Release -- --approved-scripts-only
+
+  browser:
+    name: Authenticated desktop and mobile library UI
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings_test_browser
+      DATABASE_URL: 'sqlite:///:memory:'
+      DJANGO_DEBUG: 'True'
+      DJANGO_SECRET_KEY: synthetic-rc49-04g-browser-key
+      NIGHTOWL_TEST_BROWSER_E2E: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -r requirements.txt
+      - run: npm install --no-save --no-package-lock --ignore-scripts playwright@1.63.0
+      - name: Install pinned Chrome for Testing
+        shell: pwsh
+        run: ./scripts/Install-TestChrome.ps1
+      - name: Collect static assets for isolated browser server
+        run: python manage.py collectstatic --noinput --settings=config.settings_test_browser
+      - name: Run authenticated library visual test
+        run: >-
+          python manage.py test dashboard.test_approved_script_library.ApprovedScriptLibraryBrowserTests
+          --settings=config.settings_test_browser --noinput --verbosity 2
+      - name: Upload desktop and mobile screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc49-04g-approved-script-library-visual
+          path: artifacts/rc49-04g/*.png
+          if-no-files-found: warn

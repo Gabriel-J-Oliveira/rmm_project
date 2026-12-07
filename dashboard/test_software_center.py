@@ -15,7 +15,8 @@ from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from agents.models import AgentMachine, InventorySnapshot, SoftwarePackageRecord
+from agents.models import AgentMachine, InventorySnapshot, SoftwarePackageRecord, AgentJob
+from agents.printer_profiles import approve_printer_profile_revision, create_printer_profile_revision
 
 
 class SoftwareCenterDataTests(TestCase):
@@ -106,17 +107,29 @@ class SoftwareCenterDataTests(TestCase):
         self.assertEqual(self.client.get(reverse('software-inventory-data'), {'publisher': 'Acme Ltd'}).json()['items'][0]['name'], 'Night Owl Support')
         self.assertEqual(self.client.get(reverse('software-inventory-data'), {'q': 'no-such-software'}).json()['items'], [])
 
-    def test_central_page_has_only_inventory_and_upload_sections_without_mock_dependency(self):
+    def test_central_page_exposes_campaign_tab_without_enabling_dispatch(self):
         response = self.client.get(reverse('software-inventory'))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'Softwares coletados')
         self.assertContains(response, 'Uploads')
+        self.assertContains(response, 'Distribuição')
+        self.assertContains(response, 'data-software-campaigns-enabled="false"')
+        self.assertContains(response, 'data-software-campaign-dispatch-enabled="false"')
+        self.assertContains(response, 'data-software-campaign-dry-run="true"')
         self.assertContains(response, 'Adicionar arquivo de instalação')
         self.assertContains(response, 'data-can-upload="true"')
         self.assertNotContains(response, 'data-software-add-upload disabled')
         self.assertNotContains(response, 'MockNightowlApi')
         self.assertNotContains(response, 'Nova implantação')
         self.assertNotContains(response, 'Criar pacote mockado')
+
+    def test_campaign_api_remains_fail_closed_by_default(self):
+        response = self.client.post(reverse('software-campaign-preview'), data='{}', content_type='application/json')
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()['error'], 'software_campaigns_disabled')
+        self.assertEqual(self.client.get(reverse('software-campaign-endpoints')).status_code, 200)
+        self.assertEqual(self.client.get(reverse('software-campaign-list') + '?page=invalid').status_code, 400)
+        self.assertEqual(self.client.get(reverse('software-campaign-list')).json()['page'], 1)
 
     def test_package_metadata_api_is_read_only_and_preserves_approval_audit_fields(self):
         record = SoftwarePackageRecord.objects.create(
@@ -194,6 +207,16 @@ class SoftwareCenterVisualTests(StaticLiveServerTestCase):
                 {'name': 'Old Only App', 'publisher': 'Old Vendor', 'version': '0.8'},
             ],
         )
+        campaign_endpoint = AgentMachine.objects.create(
+            hostname='LAB-PRINTER-CAMPAIGN', machine_id=str(uuid.uuid4()), agent_token_hash='6' * 64,
+            status=AgentMachine.STATUS_ONLINE, last_seen_at=timezone.now(),
+        )
+        InventorySnapshot.objects.create(machine=campaign_endpoint, hostname=campaign_endpoint.hostname,
+            collected_at=timezone.now(), received_at=timezone.now(), raw_payload={
+                'snapshot_source': 'heartbeat', 'machine_id': campaign_endpoint.machine_id,
+                'agent_version': campaign_endpoint.agent_version,
+                'agent': {'capabilities': ['jobs_protocol_v2', 'operational_action:printer_profile_operation:2']},
+            })
         SoftwarePackageRecord.objects.create(
             friendly_name='Visual Installer', original_filename='visual-installer.exe',
             package_type=SoftwarePackageRecord.TYPE_EXE, version='1.5', size_bytes=2048,
@@ -201,10 +224,37 @@ class SoftwareCenterVisualTests(StaticLiveServerTestCase):
             signer='Visual Vendor', approval_status=SoftwarePackageRecord.STATUS_DRAFT,
             created_by=operator,
         )
-        result = subprocess.run(
-            ['node', str(Path(settings.BASE_DIR) / 'tests/frontend/test_software_center_visual.cjs')],
-            env={**os.environ, 'NIGHTOWL_E2E_SERVER': self.live_server_url,
-                 'NIGHTOWL_E2E_SESSION': self.client.cookies['sessionid'].value},
-            capture_output=True, encoding='utf-8', timeout=90,
-        )
+        unc_profile, _ = create_printer_profile_revision(operator, friendly_name='Finance Queue',
+            description='Fila compartilhada para o fixture visual', reason='Fixture local visual', configuration={
+                'schema_version': 1,
+                'connection': {'type':'shared_unc', 'scope':'machine', 'path':r'\\print01.example.test\Finance'},
+                'driver': {'strategy':'server_managed', 'name':'', 'architecture':''},
+            })
+        approve_printer_profile_revision(operator, unc_profile.pk, 1, 'Fixture visual sintético')
+        create_printer_profile_revision(operator, friendly_name='Reception Printer',
+            description='Destino TCP/IP de fixture', reason='Fixture local visual', configuration={
+                'schema_version': 2,
+                'connection': {'type':'tcp_ip', 'scope':'user', 'address':'192.0.2.80',
+                               'queue_name':'Reception Queue', 'protocol':'raw',
+                               'protocol_parameters':{'port':9100}},
+                'driver': {'strategy':'preinstalled', 'name':'Contoso Universal', 'architecture':'x64'},
+            })
+        jobs_before_browser = AgentJob.objects.count()
+        with override_settings(
+            NIGHTOWL_PRINTER_CAMPAIGNS_ENABLED=True,
+            NIGHTOWL_PRINTER_CAMPAIGNS_DISPATCH_ENABLED=False,
+            NIGHTOWL_PRINTER_CAMPAIGNS_DRY_RUN=True,
+            NIGHTOWL_PRINTER_OPERATIONS_ENABLED=True,
+            NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=(str(campaign_endpoint.pk),),
+            NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
+        ):
+            result = subprocess.run(
+                ['node', str(Path(settings.BASE_DIR) / 'tests/frontend/test_software_center_visual.cjs')],
+                env={**os.environ, 'NIGHTOWL_E2E_SERVER': self.live_server_url,
+                     'NIGHTOWL_E2E_SESSION': self.client.cookies['sessionid'].value,
+                     'NIGHTOWL_E2E_PRINTER_ENDPOINT': str(campaign_endpoint.pk)},
+                capture_output=True, encoding='utf-8', timeout=120,
+            )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(AgentJob.objects.count(), jobs_before_browser,
+                         'Printer profile management must never create remote jobs.')

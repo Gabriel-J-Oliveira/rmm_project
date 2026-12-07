@@ -19,9 +19,16 @@ from .telemetry_live import LiveOperatorView, LiveAgentControlView, LiveAgentPoi
 from .job_control import AgentJobSignalView, AgentJobStartedView
 from .terminal_sessions import TerminalOperatorView, TerminalCancelView, TerminalAgentPollView, TerminalOperatorStatusView, TerminalOperatorConnectView, TerminalAgentConsentView, AdminTerminalGrantView
 from .operational_actions import OperationalActionView
-from .script_library import ApprovedScriptCatalogView
+from .native_actions import NativeActionCatalogView
+from .script_library import (ApprovedScriptBatchExecuteView, ApprovedScriptCatalogView,
+                             ApprovedScriptEndpointsView, ApprovedScriptHistoryView)
 from .service_manager import ServiceManagerAvailabilityView, ServiceManagerJobView, ServiceManagerActionView
-from .software_operation_views import AgentSoftwareOperationArtifactView
+from .software_operation_views import AgentSoftwareOperationArtifactView, AgentSoftwareOperationProfileView
+from .printer_inventory import PrinterInventoryView
+from .printer_operations import PrinterOperationView
+from .windows_update import WindowsUpdateView
+from .disk_cleanup import DiskCleanupView
+from .restart_management import RestartManagementView, RestartApprovalView, RestartIntentControlView
 
 urlpatterns = [
     path('terminal/admin-grants/<uuid:endpoint_id>/', AdminTerminalGrantView.as_view(), name='terminal-admin-grant'),
@@ -32,12 +39,28 @@ urlpatterns = [
     path('terminal/cancel/<uuid:session_id>/', TerminalCancelView.as_view(), name='terminal-session-cancel'),
     path('terminal/poll/', TerminalAgentPollView.as_view(), name='terminal-agent-poll'),
     path('approved-scripts/', ApprovedScriptCatalogView.as_view(), name='approved-script-catalog'),
+    path('approved-scripts/execute/', ApprovedScriptBatchExecuteView.as_view(), name='approved-script-batch-execute'),
+    path('approved-scripts/endpoints/', ApprovedScriptEndpointsView.as_view(), name='approved-script-endpoints'),
+    path('approved-scripts/history/', ApprovedScriptHistoryView.as_view(), name='approved-script-history'),
     path('service-manager/<uuid:endpoint_id>/availability/', ServiceManagerAvailabilityView.as_view(), name='service-manager-availability'),
     path('service-manager/<uuid:endpoint_id>/', ServiceManagerJobView.as_view(), name='service-manager-create'),
     path('service-manager/<uuid:endpoint_id>/jobs/<uuid:job_id>/', ServiceManagerJobView.as_view(), name='service-manager-job'),
     path('service-manager/<uuid:endpoint_id>/actions/', ServiceManagerActionView.as_view(), name='service-manager-action-create'),
     path('service-manager/<uuid:endpoint_id>/actions/<uuid:job_id>/', ServiceManagerActionView.as_view(), name='service-manager-action-status'),
+    path('printer-inventory/<uuid:endpoint_id>/', PrinterInventoryView.as_view(), name='printer-inventory'),
+    path('printer-inventory/<uuid:endpoint_id>/jobs/<uuid:job_id>/', PrinterInventoryView.as_view(), name='printer-inventory-job'),
+    path('printer-operations/<uuid:endpoint_id>/', PrinterOperationView.as_view(), name='printer-operation-create'),
+    path('printer-operations/<uuid:endpoint_id>/jobs/<uuid:job_id>/', PrinterOperationView.as_view(), name='printer-operation-job'),
+    path('windows-update/<uuid:endpoint_id>/', WindowsUpdateView.as_view(), name='windows-update'),
+    path('windows-update/<uuid:endpoint_id>/jobs/<uuid:job_id>/', WindowsUpdateView.as_view(), name='windows-update-job'),
+    path('disk-cleanup/<uuid:endpoint_id>/', DiskCleanupView.as_view(), name='disk-cleanup'),
+    path('disk-cleanup/<uuid:endpoint_id>/jobs/<uuid:job_id>/', DiskCleanupView.as_view(), name='disk-cleanup-job'),
+    path('restart-management/<uuid:endpoint_id>/', RestartManagementView.as_view(), name='restart-management'),
+    path('restart-management/intents/<uuid:intent_id>/approve/', RestartApprovalView.as_view(), name='restart-management-approve'),
+    path('restart-management/intents/<uuid:intent_id>/cancel/', RestartIntentControlView.as_view(), name='restart-management-cancel'),
     path('operational-actions/<uuid:endpoint_id>/', OperationalActionView.as_view(), name='operational-action-create'),
+    path('native-actions/', NativeActionCatalogView.as_view(), name='native-action-catalog'),
+    path('native-actions/<uuid:endpoint_id>/', NativeActionCatalogView.as_view(), name='native-action-catalog-endpoint'),
     path('jobs/signal/', AgentJobSignalView.as_view(), name='agent-jobs-signal'),
     path('jobs/<uuid:job_id>/started/', AgentJobStartedView.as_view(), name='agent-jobs-started'),
     path('telemetry/control/', LiveAgentControlView.as_view(), name='agent-telemetry-control'),
@@ -68,4 +91,6 @@ urlpatterns = [
     path('jobs/result/', AgentJobsResultView.as_view(), name='agent-jobs-result'),
     path('software-operations/jobs/<uuid:job_id>/artifact/',
          AgentSoftwareOperationArtifactView.as_view(), name='agent-software-operation-artifact'),
+    path('software-operations/jobs/<uuid:job_id>/profile/',
+         AgentSoftwareOperationProfileView.as_view(), name='agent-software-operation-profile'),
 ]

@@ -37,10 +37,16 @@ class WindowsE2EPartitionTests(SimpleTestCase):
         self.assertIn("agents.test_automation.AutomationBrowserTests.test_real_ui_and_persisted_automations", content)
         self.assertIn("agents.test_automation.AutomationBrowserTests.test_endpoint_policy_run_is_scoped_and_confirmed_in_real_ui", content)
         self.assertIn("agents.test_service_manager.ServiceManagerBrowserTests.test_real_endpoint_service_manager_ui", content)
+        self.assertIn("agents.test_printer_inventory.PrinterInventoryBrowserTests.test_endpoint_printer_inventory_responsive_real_ui", content)
+        self.assertIn("agents.test_printer_operations.PrinterOperationBrowserTests.test_endpoint_printer_operation_confirmation_and_mobile_layout", content)
         browser_test = script.parents[1] / 'agents' / 'test_automation.py'
         self.assertIn("tests/frontend/test_endpoint_policy_e2e.cjs", browser_test.read_text(encoding='utf-8'))
         service_test = script.parents[1] / 'agents' / 'test_service_manager.py'
         self.assertIn("tests/frontend/test_endpoint_service_manager_e2e.cjs", service_test.read_text(encoding='utf-8'))
+        printer_test = script.parents[1] / 'agents' / 'test_printer_inventory.py'
+        self.assertIn("tests/frontend/test_endpoint_printer_inventory_e2e.cjs", printer_test.read_text(encoding='utf-8'))
+        operation_test = script.parents[1] / 'agents' / 'test_printer_operations.py'
+        self.assertIn("tests/frontend/test_endpoint_printer_operations_e2e.cjs", operation_test.read_text(encoding='utf-8'))
         self.assertIn("tests/frontend/test_terminal_admin_visual.cjs", (script.parents[1] / 'agents' / 'test_terminal_admin_auth.py').read_text(encoding='utf-8'))
         self.assertIn('AdminAuthVisualBrowserTests.test_admin_terminal_responsive_visual', content)
         self.assertIn("$env:NIGHTOWL_TEST_BROWSER_E2E = '1'", content)
@@ -48,6 +54,10 @@ class WindowsE2EPartitionTests(SimpleTestCase):
         workflow = script.parents[1] / '.github' / 'workflows' / 'enrollment-identity.yml'
         workflow_content = workflow.read_text(encoding='utf-8')
         self.assertIn('npm install --no-save --no-package-lock --ignore-scripts playwright@1.63.0', workflow_content)
+        self.assertIn('printer-inventory-browser-screenshots', workflow_content)
+        self.assertIn('${{ runner.temp }}/nightowl-printer-inventory/*.png', workflow_content)
+        self.assertIn('printer-operations-desktop-mobile', workflow_content)
+        self.assertIn('${{ runner.temp }}/nightowl-printer-operations/*.png', workflow_content)
 
     def test_isolated_browser_gate_fails_for_skipped_or_missing_tests(self):
         runner = WindowsBrowserE2ERunner(verbosity=0)

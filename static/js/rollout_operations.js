@@ -69,7 +69,8 @@
         if (busy || !current || select.value !== current.id) return;
         const reason = document.getElementById("rollout-reason").value.trim();
         if (!reason) { message.textContent = "Informe o motivo administrativo."; return; }
-        if (!window.confirm(`${labels[action]} ${wave ? `onda ${wave.sequence}` : "campanha"}?`)) return;
+        const scope = wave ? `onda ${wave.sequence} (${wave.id}) da campanha ${current.id}` : `campanha ${current.id}`;
+        if (!window.confirm(`${labels[action]} ${scope}?`)) return;
         busy = true; select.disabled = true; render();
         try {
             const response = await fetch(`/api/agent/rollout-campaigns/${current.id}/${wave ? `waves/${wave.id}/` : ""}actions/`, {
