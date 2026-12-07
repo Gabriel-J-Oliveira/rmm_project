@@ -440,3 +440,8 @@ Escopo técnico, contratos, retries/ACK tardio, Point and Print, limitações de
 ## RC49-08E — Políticas inteligentes de impressão (desenvolvimento)
 
 A integração da impressão com políticas inteligentes usa o processador de automações e campanhas já existentes; não provisiona scheduler paralelo. A migration `agents.0076_rc49_printer_policy_campaigns` depende da 0075. `NIGHTOWL_PRINTER_POLICY_CAMPAIGNS_ENABLED` tem default `False`, e flags de campanha/operações continuam independentes e desligadas por padrão. O escopo atual é a coorte explícita congelada por UUID e `machine_id`; resolução AD aguarda a 04F. Antes de qualquer habilitação, conferir o procedimento e os limites registrados em [RC49-08E](rc49-08e-politicas-impressao.md). Nenhuma migration operacional, despacho ou operação real está autorizada por este documento.
+
+
+## Preparação atual da primeira publicação piloto — 07/12/2026
+
+Consulte [RC49 — Preparação da primeira publicação piloto](rc49-primeira-publicacao-piloto.md) para o SHA candidato atual, reconciliação documental da PR #86, estado de assinatura, matriz de continuidade, roteiro de migrations/estáticos, bloqueios e checklist de homologação. Os blocos de status datados neste documento são registros históricos; não comprovam estado atual do host e não autorizam operação. A regra de preservação é manter as configurações homologadas, incluindo terminal remoto e consulta de serviços Windows, sem reaplicar defaults do código.
