@@ -33,6 +33,34 @@ internal static class ConfigurationConsolidationTests
         }
         AgentConfig missing=ConfigService.DeserializeExistingConfig("{}");
         Check(!missing.TelemetryEnabled&&missing.TelemetryMode=="legacy"&&missing.TelemetryFlushSeconds==3600,"Missing legacy flags became consent.");
+        Check(new AgentConfig().AllowedJobTypes.Contains("sync_software_publisher_policy",StringComparer.OrdinalIgnoreCase),
+            "Clean installs should retain the current publisher policy sync default.");
+
+        AgentConfig restricted=new(){ConfigMigrationVersion=6,AllowedJobTypes=new(){"ping"}};
+        ConfigMigrationResult upgraded=ConfigService.ApplyConfigMigrations(restricted);
+        Check(upgraded.ToVersion==7&&restricted.AllowedJobTypes.SequenceEqual(new[]{"ping"}),
+            "Version 6 upgrade widened an explicit restrictive job allowlist.");
+        Check(!upgraded.AddedAllowedJobTypes.Contains("sync_software_publisher_policy",StringComparer.OrdinalIgnoreCase),
+            "Publisher sync must not be recorded as implicitly authorized during upgrade.");
+        ConfigMigrationResult repeated=ConfigService.ApplyConfigMigrations(restricted);
+        Check(!repeated.Applied&&restricted.AllowedJobTypes.SequenceEqual(new[]{"ping"}),
+            "Reapplying the version 7 migration changed an explicit allowlist.");
+
+        AgentConfig empty=new(){ConfigMigrationVersion=6,AllowedJobTypes=new()};
+        ConfigService.ApplyConfigMigrations(empty);
+        Check(empty.ConfigMigrationVersion==7&&empty.AllowedJobTypes.Count==0,
+            "An explicitly empty job allowlist must remain empty through version 7.");
+
+        AgentConfig authorizedV7=new(){ConfigMigrationVersion=7,AllowedJobTypes=new(){"ping","sync_software_publisher_policy"}};
+        ConfigService.ApplyConfigMigrations(authorizedV7);
+        Check(authorizedV7.AllowedJobTypes.SequenceEqual(new[]{"ping","sync_software_publisher_policy"}),
+            "An existing version 7 publisher sync authorization was removed or reordered.");
+
+        AgentConfig historical=new(){ConfigMigrationVersion=4,AllowedJobTypes=new(){"ping"}};
+        ConfigService.ApplyConfigMigrations(historical);
+        Check(historical.AllowedJobTypes.Contains("configure_telemetry",StringComparer.OrdinalIgnoreCase)
+            && !historical.AllowedJobTypes.Contains("sync_software_publisher_policy",StringComparer.OrdinalIgnoreCase),
+            "Historical pre-v7 migration behavior changed or implicitly authorized publisher sync.");
         Console.WriteLine("PASS configuration consolidation: allowlist, strict/clamped bounds, serialization, missing legacy flags, preserved cadences.");
     }
 }

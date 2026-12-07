@@ -215,11 +215,8 @@ public sealed class ConfigService
         }
         if (workingVersion < 7)
         {
-            if (!config.AllowedJobTypes.Contains("sync_software_publisher_policy", StringComparer.OrdinalIgnoreCase))
-            {
-                config.AllowedJobTypes.Add("sync_software_publisher_policy");
-                addedAllowedJobTypes.Add("sync_software_publisher_policy");
-            }
+            // Version 7 introduces publisher policy sync, but an existing explicit job allowlist
+            // is administrator policy and must not be widened during upgrade or reinstall.
             workingVersion = 7;
         }
         config.ConfigMigrationVersion = Math.Max(workingVersion, CurrentConfigMigrationVersion);
