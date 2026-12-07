@@ -126,3 +126,33 @@ gh workflow run .github/workflows/nightowl-agent-release.yml --ref main `
 ```
 
 Para a janela backend, os comandos de leitura acima precedem qualquer ação. A execução efetiva de `migrate` e `collectstatic` deve usar o checkout, settings, usuário, storage e caminho de staging validados; o comando de produção não deve ser improvisado a partir deste documento. Depois de confirmar as units e a topologia reais, a reinicialização coordenada prevista é de `nightowl.service` e `nightowl-terminal.service`. Reiniciar pode desconectar uma sessão durante o corte, portanto drenar/avisar primeiro; não desabilitar persistentemente a funcionalidade nem alterar seu estado configurado.
+
+### Flags e escopo de um endpoint
+
+A tabela abaixo descreve nomes e defaults de código, não valores atuais dos processos. Esses valores efetivos não foram lidos no servidor. Na janela, capturar antes e depois, sem mostrar segredos:
+
+| Área | Configuração do código | Preparação do piloto |
+|---|---|---|
+| Terminal remoto assistido | `NIGHTOWL_TERMINAL_ENABLED`, `NIGHTOWL_TERMINAL_CONPTY_ENABLED`, `NIGHTOWL_TERMINAL_BROWSER_ENABLED` (defaults `False`) | Preservar exatamente os valores homologados e grants. Não desligar como efeito colateral de deploy. `NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED` é independente e não deve ser ligado por esta publicação. |
+| Consulta de serviços | `NIGHTOWL_SERVICE_COLLECTION_ENABLED` (`False`) + `NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS` (lista vazia) | Manter o valor homologado e a allowlist atual sem zerar nem ampliar. Capability `collect_services_paged:2`, UUID/machine_id e RBAC devem continuar validados. |
+| Patrimônio automático | `NIGHTOWL_AUTOMATIC_ASSETS_ENABLED` (`True`) | Preservar o valor efetivo já aprovado; não editar nem fazer cadastro em massa manualmente nesta janela. |
+| Ações novas por endpoint | `NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED` + allowlist; `NIGHTOWL_DISK_CLEANUP_ENABLED` + allowlist; `NIGHTOWL_WINDOWS_RESTART_ENABLED` + allowlist | Defaults são `False` e allowlists vazias. Se homologadas, incluir somente UUID revalidado; manter cada ação isolada e autorizada. Não ativar funções fora do roteiro aprovado. |
+| Impressoras | `NIGHTOWL_PRINTER_INVENTORY_ENABLED`, `NIGHTOWL_PRINTER_OPERATIONS_ENABLED` + allowlist; flags separadas de campanhas/políticas | Defaults `False`; piloto único por UUID e permissões existentes. Não confundir leitura com mutação. |
+| Software e scripts | `NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED`, flags de campanhas/sync de publisher e `NIGHTOWL_APPROVED_SCRIPTS_ENABLED` | Defaults de despacho/sync `False`; não ativar globalmente. Exigir pacote/perfil/publisher aprovado, capability e alvo explícito. |
+| Políticas e Stable | `NIGHTOWL_JOB_AUTOMATIONS_ENABLED`, flags de rollout/Stable | Defaults `False`; manter valores atuais e não iniciar campanhas em massa como parte da atualização. |
+
+A estação piloto histórica não é elegível até resolver a ambiguidade por identidade atual; não preencher allowlist usando nome de host. Para qualquer módulo cuja autorização por endpoint não esteja demonstrada no backend, a decisão segura é deixá-lo fora do piloto, sem mexer nos módulos já homologados.
+
+### Comandos operacionais que permanecem condicionados
+
+Estes são exemplos de passos **somente para uma janela aprovada**, não foram executados. Primeiro revisar a saída real de `migrate --plan` e o backup/proteção normal; então aplicar somente se houver migrations pendentes e autorização:
+
+```bash
+sudo -u nightowl /opt/nightowl/.venv/bin/python3.13 manage.py migrate --noinput
+sudo -u nightowl /opt/nightowl/.venv/bin/python3.13 manage.py collectstatic --noinput
+sudo systemctl restart nightowl.service
+sudo systemctl restart nightowl-terminal.service
+```
+
+`collectstatic` acima só é aceitável após validar o plano de staging/promoção de assets e o espaço/ACL efetivos. As units devem ser confirmadas com `systemctl cat/status` e processos/cgroups antes de usar esses nomes. Não habilitar a unit/timer `nightowl-job-automation` nesta publicação sem autorização separada; a integração do código não provisiona sua execução em produção.
+
