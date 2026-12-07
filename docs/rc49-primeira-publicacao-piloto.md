@@ -155,4 +155,3 @@ sudo systemctl restart nightowl-terminal.service
 ```
 
 `collectstatic` acima só é aceitável após validar o plano de staging/promoção de assets e o espaço/ACL efetivos. As units devem ser confirmadas com `systemctl cat/status` e processos/cgroups antes de usar esses nomes. Não habilitar a unit/timer `nightowl-job-automation` nesta publicação sem autorização separada; a integração do código não provisiona sua execução em produção.
-
