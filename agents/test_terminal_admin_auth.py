@@ -277,12 +277,13 @@ class AdminAuthControlTests(TestCase):
         self.assertContains(self.client.get(url), 'data-terminal-open disabled')
         machine.status = 'online'
         machine.save(update_fields=['status'])
+        TerminalAccessGrant.objects.filter(endpoint=machine, operator=operator).update(allow_conpty=True)
         snapshot = InventorySnapshot.objects.get(machine=machine)
         snapshot.raw_payload['agent']['capabilities'].remove('remote_terminal_transport:1')
         snapshot.save(update_fields=['raw_payload'])
         response = self.client.get(url)
         self.assertContains(response, 'data-terminal-open disabled')
-        self.assertContains(response, 'Terminal indispon')
+        self.assertContains(response, 'remote_terminal_transport:1')
 
     @override_settings(NIGHTOWL_TERMINAL_BROWSER_ENABLED=True, NIGHTOWL_TERMINAL_CONPTY_ENABLED=True)
     def test_both_modes_render_without_sharing_consent_or_loading_xterm_twice(self):
@@ -297,6 +298,10 @@ class AdminAuthControlTests(TestCase):
         self.client.force_login(operator)
         response = self.client.get(reverse('endpoint-detail', args=[machine.pk]))
         self.assertContains(response, 'data-admin-auth')
+        self.assertTrue(response.context['terminal_available'], response.context['terminal_unavailable_reason'])
+        self.assertTrue(response.context['terminal_admin_auth_available'])
+        self.assertEqual(response.context['terminal_admin_auth_unavailable_reason'], '')
+        self.assertEqual(response.context['terminal_conpty_unavailable_reason'], '')
         self.assertContains(response, 'data-terminal-conpty-panel')
         self.assertContains(response, '/vendor/xterm/xterm.js', count=1)
         admin = self.client.post(reverse('terminal-session-request', args=[machine.pk]),

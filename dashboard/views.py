@@ -3947,34 +3947,98 @@ def endpoint_detail(request, pk):
     from agents.internal_jobs import internal_capability
     context['terminal_available'] = False
     context['terminal_admin_auth_available'] = False
+    context['terminal_unavailable_reason'] = ''
+    context['terminal_admin_auth_unavailable_reason'] = ''
+    context['terminal_conpty_unavailable_reason'] = ''
     from agents.terminal_grants import PILOT_ENDPOINT_ID, PILOT_MACHINE_ID, PILOT_OPERATOR_USERNAME
     from agents.terminal_sessions import has_explicit_admin_permission
     pilot_terminal = settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY
+    if pilot_terminal and endpoint.pk == PILOT_ENDPOINT_ID and is_nightowl_technical_user(request.user) and \
+            has_explicit_admin_permission(request.user, 'manage_conpty_terminal_grant'):
+        context['terminal_conpty_grant_manage'] = True
+        context['terminal_conpty_grant_operator'] = PILOT_OPERATOR_USERNAME
+        context['terminal_conpty_grant_machine_id'] = PILOT_MACHINE_ID
+        from agents.assisted_terminal_grants import inspect_assisted_grant
+        try:
+            context['terminal_conpty_grant_status'] = inspect_assisted_grant(endpoint_id=endpoint.pk)
+        except (PermissionDenied, ValidationError):
+            context['terminal_conpty_grant_status'] = {'grant_current': False, 'allow_admin_auth': False}
     if ((not pilot_terminal or endpoint.pk == PILOT_ENDPOINT_ID) and is_nightowl_technical_user(request.user) and
             has_explicit_admin_permission(request.user, 'manage_admin_terminal_grant')):
         context['terminal_admin_grant_manage'] = True
         if pilot_terminal:
             context['terminal_admin_grant_machine_id'] = PILOT_MACHINE_ID
             context['terminal_admin_grant_operator'] = PILOT_OPERATOR_USERNAME
-    if terminal_enabled() and getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False):
-        try:
-            authorize_terminal(request.user, endpoint, 'admin_auth')
-            validate_terminal_mode(request.user, endpoint, 'admin_auth')
-            if not internal_capability(endpoint, 'remote_terminal_transport:1'):
-                raise ValueError('transport_capability_unconfirmed')
-            context['terminal_admin_auth_available'] = True
-        except (ValueError, PermissionError):
-            pass
+    if getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False):
+        from agents.models import AdminTerminalAccessGrant
+        admin_grant = AdminTerminalAccessGrant.objects.filter(operator=request.user, endpoint=endpoint,
+            enabled=True, machine_id=endpoint.machine_id).first()
+        if not terminal_enabled():
+            context['terminal_admin_auth_unavailable_reason'] = 'Terminal remoto ou modo de processo único está desativado no backend.'
+        elif not endpoint.is_active or endpoint.has_terminal_lifecycle:
+            context['terminal_admin_auth_unavailable_reason'] = 'Endpoint inativo ou em ciclo de vida terminal.'
+        elif not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1:
+            context['terminal_admin_auth_unavailable_reason'] = 'A identidade do endpoint não está confirmada como única.'
+        elif not is_nightowl_technical_user(request.user) or not has_explicit_admin_permission(request.user):
+            context['terminal_admin_auth_unavailable_reason'] = 'Seu usuário não possui autorização RBAC para terminal administrativo.'
+        elif not admin_grant or ((settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY or admin_grant.expires_at is not None)
+                and (not admin_grant.expires_at or admin_grant.expires_at <= timezone.now())):
+            context['terminal_admin_auth_unavailable_reason'] = 'Não existe grant administrativo vigente para este operador e endpoint.'
+        elif not internal_capability(endpoint, 'remote_terminal_transport:1'):
+            context['terminal_admin_auth_unavailable_reason'] = 'O heartbeat recente não confirmou remote_terminal_transport:1.'
+        elif not internal_capability(endpoint, 'remote_terminal_admin_auth:1'):
+            context['terminal_admin_auth_unavailable_reason'] = 'O heartbeat recente não confirmou remote_terminal_admin_auth:1.'
+        else:
+            try:
+                authorize_terminal(request.user, endpoint, 'admin_auth')
+                validate_terminal_mode(request.user, endpoint, 'admin_auth')
+                context['terminal_admin_auth_available'] = True
+            except (ValueError, PermissionError):
+                context['terminal_admin_auth_unavailable_reason'] = 'Outro requisito de autorização administrativa não foi atendido.'
     if context['terminal_admin_auth_available'] and context['can_view_physical_assets']:
         from agents.asset_registry import registered_responsible
         context['terminal_registered_user'] = registered_responsible(endpoint)
-    if terminal_enabled() and getattr(settings, 'NIGHTOWL_TERMINAL_BROWSER_ENABLED', False):
-        try:
-            authorize_terminal(request.user, endpoint)
-            validate_terminal_mode(request.user, endpoint, 'conpty')
-            context['terminal_available'] = True
-        except (ValueError, PermissionError):
-            pass
+    if not terminal_enabled():
+        context['terminal_conpty_unavailable_reason'] = 'Terminal remoto ou modo de processo único está desativado no backend.'
+    elif not getattr(settings, 'NIGHTOWL_TERMINAL_BROWSER_ENABLED', False):
+        context['terminal_conpty_unavailable_reason'] = 'A interface de terminal no navegador está desativada no backend.'
+    elif not getattr(settings, 'NIGHTOWL_TERMINAL_CONPTY_ENABLED', False):
+        context['terminal_conpty_unavailable_reason'] = 'Terminal ConPTY está desativado no backend.'
+    else:
+        from agents.internal_jobs import internal_capability
+        from agents.models import TerminalAccessGrant
+        grant = TerminalAccessGrant.objects.filter(operator=request.user, endpoint=endpoint).first()
+        if not endpoint.is_active or endpoint.has_terminal_lifecycle:
+            context['terminal_conpty_unavailable_reason'] = 'Endpoint inativo ou em ciclo de vida terminal.'
+        elif endpoint.status != AgentMachine.STATUS_ONLINE:
+            context['terminal_conpty_unavailable_reason'] = 'O agente precisa estar online.'
+        elif not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1:
+            context['terminal_conpty_unavailable_reason'] = 'A identidade do endpoint não está confirmada como única.'
+        elif not is_nightowl_technical_user(request.user) or not request.user.has_perm('agents.open_terminalsession'):
+            context['terminal_conpty_unavailable_reason'] = 'Seu usuário não tem autorização RBAC para terminal assistido.'
+        elif not grant or not grant.enabled or not grant.allow_conpty:
+            context['terminal_conpty_unavailable_reason'] = 'Não existe autorização ConPTY ativa para este operador e endpoint.'
+        elif not grant.expires_at or grant.expires_at <= timezone.now():
+            context['terminal_conpty_unavailable_reason'] = 'A autorização ConPTY expirou; solicite renovação auditada.'
+        elif not internal_capability(endpoint, 'remote_terminal_transport:1'):
+            context['terminal_conpty_unavailable_reason'] = 'O heartbeat recente não confirmou remote_terminal_transport:1.'
+        elif not internal_capability(endpoint, 'remote_terminal_conpty:1'):
+            context['terminal_conpty_unavailable_reason'] = 'O heartbeat recente não confirmou remote_terminal_conpty:1.'
+        else:
+            try:
+                authorize_terminal(request.user, endpoint)
+                validate_terminal_mode(request.user, endpoint, 'conpty')
+                context['terminal_available'] = True
+            except (ValueError, PermissionError):
+                context['terminal_conpty_unavailable_reason'] = 'Outro requisito de autorização do terminal não foi atendido.'
+    if not context['terminal_admin_auth_available'] and not context['terminal_available']:
+        if getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False):
+            context['terminal_unavailable_reason'] = (
+                context['terminal_admin_auth_unavailable_reason'] or
+                context['terminal_conpty_unavailable_reason']
+            )
+        else:
+            context['terminal_unavailable_reason'] = context['terminal_conpty_unavailable_reason']
     # Page-only eligibility hints; dispatch repeats every authorization check.
     from agents.script_library import CATALOG as approved_script_catalog
     from agents.operational_actions import validate_dispatch as validate_operational_dispatch

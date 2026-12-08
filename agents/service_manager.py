@@ -72,7 +72,10 @@ def _service_page_version(endpoint):
     return 0
 
 
-def _service_action_reason(code):
+def _service_action_reason(code, action=None):
+    if code == 'action_capability_unconfirmed' and action:
+        capability = f'operational_action:{action}:1'
+        return f'O heartbeat recente não confirmou a capability {capability}.'
     return {
         'service_control_disabled': 'O controle de serviços está desativado no backend.',
         'administrative_actions_disabled': 'Ações administrativas estão desativadas no backend.',
@@ -99,8 +102,11 @@ def _service_control_availability(endpoint, user):
     for action in sorted(admin.SERVICES):
         names = endpoint_scope.get(action)
         entries = {'enabled': False, 'services': [], 'reason': ''}
+        entries['reason_code'] = ''
+        entries['required_capability'] = f'operational_action:{action}:1'
         if not isinstance(names, list):
-            entries['reason'] = _service_action_reason('admin_resource_not_authorized')
+            entries['reason_code'] = 'admin_resource_not_authorized'
+            entries['reason'] = _service_action_reason(entries['reason_code'], action)
             actions[action] = entries
             continue
         failures = []
@@ -119,7 +125,8 @@ def _service_control_availability(endpoint, user):
         entries['enabled'] = bool(entries['services'])
         if not entries['enabled']:
             code = failures[0] if failures else 'admin_resource_not_authorized'
-            entries['reason'] = _service_action_reason(code)
+            entries['reason_code'] = code
+            entries['reason'] = _service_action_reason(code, action)
         actions[action] = entries
     return actions
 

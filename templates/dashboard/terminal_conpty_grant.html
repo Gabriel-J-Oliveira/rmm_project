@@ -1,0 +1,20 @@
+<details class="terminal-grant-panel" data-conpty-grant data-endpoint-id="{{ endpoint.pk }}">
+  <summary>Autorização do terminal assistido</summary>
+  <p>Beneficiário: {{ terminal_conpty_grant_operator }} · Machine ID: <code>{{ terminal_conpty_grant_machine_id }}</code></p>
+  <p data-conpty-grant-state role="status">
+    {% if terminal_conpty_grant_status.grant_current %}Autorizado até {{ terminal_conpty_grant_status.expires_at }}.
+    {% elif terminal_conpty_grant_status.allow_admin_auth %}Revisão administrativa necessária; a autorização administrativa não será alterada.
+    {% else %}Sem autorização ConPTY vigente.{% endif %}
+  </p>
+  <form action="{% url 'terminal-conpty-grant' endpoint.pk %}" method="post">
+    {% csrf_token %}
+    <label>Motivo <input name="reason" required maxlength="500" autocomplete="off"></label>
+    <label>Referência da aprovação <input name="approval_ref" required maxlength="200" autocomplete="off"></label>
+    <label>Validade em minutos <input name="ttl_minutes" type="number" min="1" max="60" value="30" required></label>
+    <input type="hidden" name="machine_id" value="{{ terminal_conpty_grant_machine_id }}">
+    <button type="submit" name="action" value="grant">Conceder ou renovar</button>
+    <button type="submit" name="action" value="revoke">Revogar e encerrar sessões</button>
+    <p data-conpty-grant-feedback aria-live="polite"></p>
+  </form>
+  <small>A autorização não substitui o consentimento individual pelo Tray. Cada sessão continua temporária. Este controle não habilita admin_auth.</small>
+</details>
