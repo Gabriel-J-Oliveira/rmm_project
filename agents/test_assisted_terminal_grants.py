@@ -118,6 +118,57 @@ class AssistedTerminalGrantApiTests(TestCase):
         response = self.post(dict(self.data, action='grant', ttl_minutes=61))
         self.assertEqual(response.status_code, 400)
 
+    def test_pre_authorized_operator_can_manage_only_own_pilot_grant(self):
+        self.client.force_login(self.operator)
+        response = self.post(dict(self.data, action='grant', ttl_minutes=30))
+        self.assertEqual(response.status_code, 403)
+
+        manager_permission = Permission.objects.get(content_type__app_label='agents',
+            content_type__model='terminalsession', codename='manage_conpty_terminal_grant')
+        self.operator.user_permissions.add(manager_permission)
+        response = self.post(dict(self.data, action='grant', ttl_minutes=30))
+        self.assertEqual(response.status_code, 403)
+
+        permission = Permission.objects.get(content_type__app_label='agents',
+            content_type__model='terminalsession', codename='self_manage_conpty_terminal_grant')
+        self.operator.user_permissions.add(permission)
+        response = self.post(dict(self.data, action='grant', ttl_minutes=30))
+        self.assertEqual(response.status_code, 200)
+        grant = TerminalAccessGrant.objects.get(endpoint=self.endpoint, operator=self.operator)
+        self.assertTrue(grant.allow_conpty)
+        self.assertFalse(grant.allow_admin_auth)
+        self.assertTrue(AuditEvent.objects.filter(endpoint=self.endpoint,
+            event_type='terminal.conpty_grant_renewed', actor_name=self.operator.username).exists())
+
+        other_endpoint = reverse('terminal-conpty-grant', args=[__import__('uuid').uuid4()])
+        self.assertEqual(self.client.get(other_endpoint).status_code, 403)
+        self.assertEqual(self.client.post(other_endpoint, json.dumps(dict(self.data,
+            action='grant', ttl_minutes=30)), content_type='application/json', secure=True).status_code, 403)
+
+        response = self.post(dict(self.data, action='revoke'))
+        self.assertEqual(response.status_code, 200)
+        grant.refresh_from_db()
+        self.assertFalse(grant.allow_conpty)
+        self.assertTrue(AuditEvent.objects.filter(endpoint=self.endpoint,
+            event_type='terminal.conpty_grant_revoked', actor_name=self.operator.username).exists())
+
+    def test_self_management_permission_does_not_authorize_another_beneficiary(self):
+        self.operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+            content_type__model='terminalsession', codename='self_manage_conpty_terminal_grant'))
+        self.client.force_login(self.operator)
+        self.assertFalse(assisted_terminal_grants.can_manage_assisted_grant(
+            self.operator, __import__('uuid').uuid4()))
+
+    def test_self_management_panel_is_shown_only_after_explicit_permission_assignment(self):
+        self.client.force_login(self.operator)
+        page = self.client.get(reverse('endpoint-detail', args=[self.endpoint.pk]))
+        self.assertNotContains(page, 'data-conpty-grant')
+        self.operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+            content_type__model='terminalsession', codename='self_manage_conpty_terminal_grant'))
+        page = self.client.get(reverse('endpoint-detail', args=[self.endpoint.pk]))
+        self.assertContains(page, 'data-conpty-grant')
+        self.assertContains(page, 'gerir somente sua própria autorização')
+
     def test_conpty_management_panel_is_scoped_to_authorized_manager(self):
         page = self.client.get(reverse('endpoint-detail', args=[self.endpoint.pk]))
         self.assertContains(page, 'data-conpty-grant')
