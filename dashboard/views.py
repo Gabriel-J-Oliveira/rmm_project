@@ -4010,8 +4010,6 @@ def endpoint_detail(request, pk):
         grant = TerminalAccessGrant.objects.filter(operator=request.user, endpoint=endpoint).first()
         if not endpoint.is_active or endpoint.has_terminal_lifecycle:
             context['terminal_conpty_unavailable_reason'] = 'Endpoint inativo ou em ciclo de vida terminal.'
-        elif endpoint.status != AgentMachine.STATUS_ONLINE:
-            context['terminal_conpty_unavailable_reason'] = 'O agente precisa estar online.'
         elif not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1:
             context['terminal_conpty_unavailable_reason'] = 'A identidade do endpoint não está confirmada como única.'
         elif not is_nightowl_technical_user(request.user) or not request.user.has_perm('agents.open_terminalsession'):
