@@ -16,6 +16,26 @@ from .terminal_grants import (PILOT_ENDPOINT_ID, PILOT_MACHINE_ID,
 MAX_CONPTY_GRANT_MINUTES = 60
 
 
+def _has_explicit_permission(user, codename):
+    from .terminal_sessions import has_explicit_admin_permission
+    return has_explicit_admin_permission(user, codename)
+
+
+def can_manage_assisted_grant(user, endpoint_id):
+    """Authorize pilot grant management by a designated manager or the pilot operator."""
+    try:
+        requested_id = uuid.UUID(str(endpoint_id))
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if (requested_id != PILOT_ENDPOINT_ID or not getattr(user, 'is_active', False) or
+            not is_nightowl_technical_user(user)):
+        return False
+    if _has_explicit_permission(user, 'manage_conpty_terminal_grant'):
+        return True
+    return (str(user.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold() and
+            _has_explicit_permission(user, 'self_manage_conpty_terminal_grant'))
+
+
 def _resolve(*, endpoint_id, machine_id, lock=False, grant_action=False):
     try:
         requested_id = uuid.UUID(str(endpoint_id))
@@ -79,9 +99,8 @@ def change_assisted_grant(*, actor, endpoint_id, machine_id, action, reason,
                           approval_ref, ttl_minutes=None):
     if action not in {'grant', 'revoke'}:
         raise ValidationError('Ação inválida.')
-    if (not actor.is_active or not is_nightowl_technical_user(actor) or
-            not actor.has_perm('agents.manage_conpty_terminal_grant')):
-        raise PermissionDenied('Permissão agents.manage_conpty_terminal_grant obrigatória.')
+    if not can_manage_assisted_grant(actor, endpoint_id):
+        raise PermissionDenied('Permissão explícita para gerir este grant ConPTY obrigatória.')
     reason, approval_ref = validate_grant_context(reason, approval_ref)
     if action == 'grant':
         if type(ttl_minutes) is not int or not 1 <= ttl_minutes <= MAX_CONPTY_GRANT_MINUTES:
@@ -93,8 +112,9 @@ def change_assisted_grant(*, actor, endpoint_id, machine_id, action, reason,
             cursor.execute("SET LOCAL lock_timeout = '3s'")
     endpoint, operator = _resolve(endpoint_id=endpoint_id, machine_id=machine_id,
         lock=True, grant_action=action == 'grant')
-    if action == 'grant' and actor.pk == operator.pk:
-        raise PermissionDenied('O gestor não pode conceder a própria autorização ConPTY.')
+    if actor.pk == operator.pk and not _has_explicit_permission(
+            actor, 'self_manage_conpty_terminal_grant'):
+        raise PermissionDenied('A autogestão exige a permissão específica self_manage_conpty_terminal_grant.')
 
     grants = TerminalAccessGrant.objects.select_for_update()
     grant = grants.filter(endpoint=endpoint, operator=operator).first()

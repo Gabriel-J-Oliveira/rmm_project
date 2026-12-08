@@ -73,6 +73,7 @@ class TerminalSession(models.Model):
             ('open_admin_terminalsession', 'Open administrative remote terminal session'),
             ('manage_admin_terminal_grant', 'Grant and revoke administrative remote terminal access'),
             ('manage_conpty_terminal_grant', 'Grant and revoke assisted ConPTY terminal access'),
+            ('self_manage_conpty_terminal_grant', 'Manage own assisted ConPTY terminal authorization'),
         ]
         constraints = [
             models.UniqueConstraint(fields=['endpoint'], condition=models.Q(status__in=('awaiting_consent', 'authorized', 'connecting', 'ready')), name='terminal_active_endpoint'),

@@ -1,6 +1,7 @@
 <details class="terminal-grant-panel" data-conpty-grant data-endpoint-id="{{ endpoint.pk }}">
   <summary>Autorização do terminal assistido</summary>
   <div class="terminal-grant-content">
+    {% if terminal_conpty_grant_self_manage %}<p>Você está autorizado a gerir somente sua própria autorização ConPTY neste endpoint piloto.</p>{% endif %}
     <dl class="terminal-grant-identity">
       <div><dt>Beneficiário</dt><dd>{{ terminal_conpty_grant_operator }}</dd></div>
       <div><dt>Machine ID</dt><dd><code>{{ terminal_conpty_grant_machine_id }}</code></dd></div>

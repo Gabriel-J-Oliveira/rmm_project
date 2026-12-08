@@ -385,9 +385,8 @@ class AssistedTerminalGrantView(PrivateTerminalView):
     permission_classes = [IsAuthenticated]
 
     def _authorized(self, user, endpoint_id):
-        from .terminal_grants import PILOT_ENDPOINT_ID
-        return (endpoint_id == PILOT_ENDPOINT_ID and is_nightowl_technical_user(user) and
-                has_explicit_admin_permission(user, 'manage_conpty_terminal_grant'))
+        from .assisted_terminal_grants import can_manage_assisted_grant
+        return can_manage_assisted_grant(user, endpoint_id)
 
     def get(self, request, endpoint_id):
         if not self._authorized(request.user, endpoint_id):

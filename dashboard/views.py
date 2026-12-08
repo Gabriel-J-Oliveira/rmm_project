@@ -3952,10 +3952,13 @@ def endpoint_detail(request, pk):
     context['terminal_conpty_unavailable_reason'] = ''
     from agents.terminal_grants import PILOT_ENDPOINT_ID, PILOT_MACHINE_ID, PILOT_OPERATOR_USERNAME
     from agents.terminal_sessions import has_explicit_admin_permission
+    from agents.assisted_terminal_grants import can_manage_assisted_grant
     pilot_terminal = settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY
-    if pilot_terminal and endpoint.pk == PILOT_ENDPOINT_ID and is_nightowl_technical_user(request.user) and \
-            has_explicit_admin_permission(request.user, 'manage_conpty_terminal_grant'):
+    if pilot_terminal and endpoint.pk == PILOT_ENDPOINT_ID and can_manage_assisted_grant(request.user, endpoint.pk):
         context['terminal_conpty_grant_manage'] = True
+        context['terminal_conpty_grant_self_manage'] = (
+            str(request.user.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold() and
+            not has_explicit_admin_permission(request.user, 'manage_conpty_terminal_grant'))
         context['terminal_conpty_grant_operator'] = PILOT_OPERATOR_USERNAME
         context['terminal_conpty_grant_machine_id'] = PILOT_MACHINE_ID
         from agents.assisted_terminal_grants import inspect_assisted_grant
