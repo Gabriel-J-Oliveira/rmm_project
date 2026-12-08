@@ -534,10 +534,27 @@ class AdminAuthVisualBrowserTests(LiveServerTestCase):
         endpoint_page = self.client.get(reverse('endpoint-detail', args=[machine.pk]))
         self.assertContains(endpoint_page, 'data-terminal-open')
         self.assertNotContains(endpoint_page, 'data-terminal-open disabled')
+        grant_manager = get_user_model().objects.create_user('conpty-visual-manager', is_staff=True)
+        grant_manager.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+            content_type__model='terminalsession', codename='manage_conpty_terminal_grant'))
+        grant_client = Client()
+        grant_client.force_login(grant_manager)
+        pilot_context = patch.multiple('agents.terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
+            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME=operator.username)
+        assisted_context = patch.multiple('agents.assisted_terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
+            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME=operator.username)
+        pilot_context.start()
+        assisted_context.start()
+        self.addCleanup(pilot_context.stop)
+        self.addCleanup(assisted_context.stop)
+        with override_settings(NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY=True):
+            grant_page = grant_client.get(reverse('endpoint-detail', args=[machine.pk]))
+        self.assertContains(grant_page, 'data-conpty-grant')
         completed = subprocess.run(
             ['node', str(Path(__file__).resolve().parent.parent / 'tests/frontend/test_terminal_admin_visual.cjs')],
             env={**os.environ, 'NIGHTOWL_E2E_SERVER': self.live_server_url,
                  'NIGHTOWL_E2E_SESSION': self.client.cookies['sessionid'].value,
+                 'NIGHTOWL_E2E_MANAGER_SESSION': grant_client.cookies['sessionid'].value,
                  'NIGHTOWL_E2E_ENDPOINT': str(machine.pk)}, capture_output=True, text=True, timeout=120)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertFalse(TerminalSession.objects.exists(), 'Visual preview must not create a terminal session.')

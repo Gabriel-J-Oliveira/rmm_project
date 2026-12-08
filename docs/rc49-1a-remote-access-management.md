@@ -33,4 +33,4 @@ Hoje `allowedServiceOperations` é uma autorização local no `agent.config.json
 - Nenhum job de controle ou coleta foi criado.
 - O script de configuração não foi executado na VM.
 - Não houve alteração em produção ou no agente Windows.
-- Os testes autenticados de página usam dados sintéticos locais. A captura visual automatizada não foi executada neste ambiente porque Playwright não está instalado; nenhuma produção foi acessada.
+- Os testes autenticados de página usam dados sintéticos locais. O gate Windows isolado captura o painel ConPTY em desktop/mobile; a captura não foi executada localmente porque Playwright não está instalado. Nenhuma produção foi acessada.
