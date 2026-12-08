@@ -17,7 +17,7 @@ from .views import (
 from .telemetry_views import AgentTelemetryView, EndpointTelemetrySummaryView, EndpointTelemetryView
 from .telemetry_live import LiveOperatorView, LiveAgentControlView, LiveAgentPointsView
 from .job_control import AgentJobSignalView, AgentJobStartedView
-from .terminal_sessions import TerminalOperatorView, TerminalCancelView, TerminalAgentPollView, TerminalOperatorStatusView, TerminalOperatorConnectView, TerminalAgentConsentView, AdminTerminalGrantView
+from .terminal_sessions import TerminalOperatorView, TerminalCancelView, TerminalAgentPollView, TerminalOperatorStatusView, TerminalOperatorConnectView, TerminalAgentConsentView, AdminTerminalGrantView, AssistedTerminalGrantView
 from .operational_actions import OperationalActionView
 from .native_actions import NativeActionCatalogView
 from .script_library import (ApprovedScriptBatchExecuteView, ApprovedScriptCatalogView,
@@ -32,6 +32,7 @@ from .restart_management import RestartManagementView, RestartApprovalView, Rest
 
 urlpatterns = [
     path('terminal/admin-grants/<uuid:endpoint_id>/', AdminTerminalGrantView.as_view(), name='terminal-admin-grant'),
+    path('terminal/conpty-grants/<uuid:endpoint_id>/', AssistedTerminalGrantView.as_view(), name='terminal-conpty-grant'),
     path('terminal/status/<uuid:session_id>/', TerminalOperatorStatusView.as_view(), name='terminal-session-status'),
     path('terminal/connect/<uuid:session_id>/', TerminalOperatorConnectView.as_view(), name='terminal-session-connect'),
     path('terminal/consent/<uuid:session_id>/', TerminalAgentConsentView.as_view(), name='terminal-agent-consent'),

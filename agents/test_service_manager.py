@@ -5,6 +5,7 @@ import uuid
 from datetime import timedelta
 from pathlib import Path
 from unittest import skipUnless
+from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -64,6 +65,26 @@ class ServiceManagerApiTests(TestCase):
     def begin(self, request_id=None, cursor=None):
         return self.client.post(self.create_url, json.dumps({'request_id': request_id or str(uuid.uuid4()), 'cursor': cursor}),
                                 content_type='application/json')
+
+    def test_service_control_availability_names_the_missing_action_capability(self):
+        actions = ('start_service', 'stop_service', 'restart_service')
+        scopes = {str(self.machine.pk): {action: ['Spooler'] for action in actions}}
+        with override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
+                NIGHTOWL_ADMIN_ACTIONS_ENABLED=True, NIGHTOWL_SERVICE_CONTROL_ENABLED=True,
+                NIGHTOWL_ADMIN_ACTION_SCOPES=scopes):
+            with patch('agents.operational_actions.validate_dispatch',
+                       side_effect=ValueError('action_capability_unconfirmed')):
+                response = self.client.get(self.availability_url)
+        self.assertEqual(response.status_code, 200)
+        controls = response.json()['service_actions']
+        for action in actions:
+            with self.subTest(action=action):
+                item = controls[action]
+                self.assertFalse(item['enabled'])
+                self.assertEqual(item['reason_code'], 'action_capability_unconfirmed')
+                self.assertEqual(item['required_capability'], f'operational_action:{action}:1')
+                self.assertIn(item['required_capability'], item['reason'])
+        self.assertFalse(AgentJob.objects.exists())
 
     def test_only_authorized_recent_capable_online_unique_endpoint_is_available(self):
         self.assertTrue(self.client.get(self.availability_url).json()['available'])

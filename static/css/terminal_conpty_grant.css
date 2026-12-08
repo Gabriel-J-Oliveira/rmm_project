@@ -1,0 +1,147 @@
+body.page-endpoint-detail .terminal-grant-panel {
+    margin-top: 1rem;
+    border: 1px solid var(--border-active);
+    border-radius: 6px;
+    background: var(--card);
+    color: var(--text-primary);
+}
+
+body.page-endpoint-detail .terminal-grant-panel > summary {
+    padding: .85rem 1rem;
+    color: var(--text-primary);
+    font-weight: 650;
+    cursor: pointer;
+}
+
+.terminal-grant-content {
+    display: grid;
+    gap: .9rem;
+    padding: 0 1rem 1rem;
+}
+
+.terminal-grant-identity {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: .65rem;
+    margin: 0;
+}
+
+.terminal-grant-identity > div {
+    min-width: 0;
+    padding: .65rem .75rem;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--card-hover);
+}
+
+.terminal-grant-identity dt,
+.terminal-grant-fields label {
+    color: var(--text-secondary);
+    font-size: .82rem;
+    font-weight: 600;
+}
+
+.terminal-grant-identity dd {
+    margin: .3rem 0 0;
+    overflow-wrap: anywhere;
+    font-size: .9rem;
+}
+
+.terminal-grant-state {
+    margin: 0;
+    padding: .65rem .75rem;
+    border-left: 3px solid var(--unknown);
+    background: var(--card-hover);
+    font-size: .88rem;
+}
+
+.terminal-grant-fields {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: .75rem;
+}
+
+.terminal-grant-fields label {
+    display: grid;
+    gap: .35rem;
+    min-width: 0;
+}
+
+.terminal-grant-fields input {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    min-height: 40px;
+    padding: .55rem .65rem;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--night-black);
+    color: var(--text-primary);
+    font: inherit;
+}
+
+.terminal-grant-fields input:focus-visible {
+    outline: 2px solid var(--soft-purple);
+    outline-offset: 1px;
+}
+
+.terminal-grant-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .6rem;
+    margin-top: .8rem;
+}
+
+.terminal-grant-actions button {
+    min-height: 40px;
+    padding: .55rem .8rem;
+    border: 1px solid var(--border-active);
+    border-radius: 4px;
+    background: var(--night-violet);
+    color: var(--text-primary);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.terminal-grant-actions .terminal-grant-revoke {
+    border-color: rgba(239, 68, 68, .55);
+    background: transparent;
+}
+
+.terminal-grant-actions button:disabled {
+    opacity: .6;
+    cursor: wait;
+}
+
+.terminal-grant-feedback {
+    min-height: 1.2em;
+    margin: .55rem 0 0;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+}
+
+.terminal-grant-notice {
+    display: block;
+    padding-top: .75rem;
+    border-top: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: .82rem;
+    line-height: 1.5;
+}
+
+@media (max-width: 560px) {
+    .terminal-grant-identity,
+    .terminal-grant-fields {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .terminal-grant-actions {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .terminal-grant-actions button {
+        width: 100%;
+    }
+}

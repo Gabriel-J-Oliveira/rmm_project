@@ -89,8 +89,37 @@ let phase = 'initialization';
         assert(mobile.left >= 0 && mobile.right <= mobile.viewportWidth && mobile.top >= 0 && mobile.bottom <= mobile.viewportHeight &&
             mobile.scrollWidth <= mobile.clientWidth + 1, 'Mobile terminal popup overflow: ' + JSON.stringify(mobile));
         await page.screenshot({path: path.join(artifacts, 'terminal-admin-workspace-mobile.png'), fullPage: true});
+
+        phase = 'conpty_grant_manager_desktop';
+        assert(process.env.NIGHTOWL_E2E_MANAGER_SESSION);
+        await context.addCookies([{name: 'sessionid', value: process.env.NIGHTOWL_E2E_MANAGER_SESSION, url: server}]);
+        await page.setViewportSize({width: 1440, height: 1000});
+        await page.goto(server + '/endpoints/' + encodeURIComponent(endpointId) + '/');
+        await page.locator('[data-endpoint-tab="tasks"]').click();
+        const grantPanel = page.locator('[data-conpty-grant]');
+        await grantPanel.waitFor({state: 'visible'});
+        await grantPanel.locator('summary').click();
+        assert((await grantPanel.innerText()).includes('consentimento individual pelo Tray'));
+        const grantDesktop = await grantPanel.evaluate(node => {
+            const box = node.getBoundingClientRect();
+            return {left: box.left, right: box.right, viewport: innerWidth, scrollWidth: node.scrollWidth, clientWidth: node.clientWidth};
+        });
+        assert(grantDesktop.left >= 0 && grantDesktop.right <= grantDesktop.viewport &&
+            grantDesktop.scrollWidth <= grantDesktop.clientWidth + 1, 'Desktop grant panel overflow: ' + JSON.stringify(grantDesktop));
+        await page.screenshot({path: path.join(artifacts, 'conpty-grant-manager-desktop.png'), fullPage: true});
+
+        phase = 'conpty_grant_manager_mobile';
+        await page.setViewportSize({width: 390, height: 844});
+        await page.waitForTimeout(100);
+        const grantMobile = await grantPanel.evaluate(node => {
+            const box = node.getBoundingClientRect();
+            return {left: box.left, right: box.right, viewport: innerWidth, scrollWidth: node.scrollWidth, clientWidth: node.clientWidth};
+        });
+        assert(grantMobile.left >= 0 && grantMobile.right <= grantMobile.viewport &&
+            grantMobile.scrollWidth <= grantMobile.clientWidth + 1, 'Mobile grant panel overflow: ' + JSON.stringify(grantMobile));
+        await page.screenshot({path: path.join(artifacts, 'conpty-grant-manager-mobile.png'), fullPage: true});
         assert.deepEqual(errors, []);
-        console.log('PASS terminal admin visual: synthetic authenticated endpoint, default domain preview, credential modal and responsive popup. Screenshots: ' + artifacts);
+        console.log('PASS terminal and ConPTY grant UI visual: synthetic authenticated sessions, responsive layouts, no terminal session opened. Screenshots: ' + artifacts);
         await context.close();
     } finally { await browser.close(); }
 })().catch(error => {

@@ -277,12 +277,13 @@ class AdminAuthControlTests(TestCase):
         self.assertContains(self.client.get(url), 'data-terminal-open disabled')
         machine.status = 'online'
         machine.save(update_fields=['status'])
+        TerminalAccessGrant.objects.filter(endpoint=machine, operator=operator).update(allow_conpty=True)
         snapshot = InventorySnapshot.objects.get(machine=machine)
         snapshot.raw_payload['agent']['capabilities'].remove('remote_terminal_transport:1')
         snapshot.save(update_fields=['raw_payload'])
         response = self.client.get(url)
         self.assertContains(response, 'data-terminal-open disabled')
-        self.assertContains(response, 'Terminal indispon')
+        self.assertContains(response, 'remote_terminal_transport:1')
 
     @override_settings(NIGHTOWL_TERMINAL_BROWSER_ENABLED=True, NIGHTOWL_TERMINAL_CONPTY_ENABLED=True)
     def test_both_modes_render_without_sharing_consent_or_loading_xterm_twice(self):
@@ -297,6 +298,10 @@ class AdminAuthControlTests(TestCase):
         self.client.force_login(operator)
         response = self.client.get(reverse('endpoint-detail', args=[machine.pk]))
         self.assertContains(response, 'data-admin-auth')
+        self.assertTrue(response.context['terminal_available'], response.context['terminal_unavailable_reason'])
+        self.assertTrue(response.context['terminal_admin_auth_available'])
+        self.assertEqual(response.context['terminal_admin_auth_unavailable_reason'], '')
+        self.assertEqual(response.context['terminal_conpty_unavailable_reason'], '')
         self.assertContains(response, 'data-terminal-conpty-panel')
         self.assertContains(response, '/vendor/xterm/xterm.js', count=1)
         admin = self.client.post(reverse('terminal-session-request', args=[machine.pk]),
@@ -529,10 +534,27 @@ class AdminAuthVisualBrowserTests(LiveServerTestCase):
         endpoint_page = self.client.get(reverse('endpoint-detail', args=[machine.pk]))
         self.assertContains(endpoint_page, 'data-terminal-open')
         self.assertNotContains(endpoint_page, 'data-terminal-open disabled')
+        grant_manager = get_user_model().objects.create_user('conpty-visual-manager', is_staff=True)
+        grant_manager.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+            content_type__model='terminalsession', codename='manage_conpty_terminal_grant'))
+        grant_client = Client()
+        grant_client.force_login(grant_manager)
+        pilot_context = patch.multiple('agents.terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
+            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME=operator.username)
+        assisted_context = patch.multiple('agents.assisted_terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
+            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME=operator.username)
+        pilot_context.start()
+        assisted_context.start()
+        self.addCleanup(pilot_context.stop)
+        self.addCleanup(assisted_context.stop)
+        with override_settings(NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY=True):
+            grant_page = grant_client.get(reverse('endpoint-detail', args=[machine.pk]))
+        self.assertContains(grant_page, 'data-conpty-grant')
         completed = subprocess.run(
             ['node', str(Path(__file__).resolve().parent.parent / 'tests/frontend/test_terminal_admin_visual.cjs')],
             env={**os.environ, 'NIGHTOWL_E2E_SERVER': self.live_server_url,
                  'NIGHTOWL_E2E_SESSION': self.client.cookies['sessionid'].value,
+                 'NIGHTOWL_E2E_MANAGER_SESSION': grant_client.cookies['sessionid'].value,
                  'NIGHTOWL_E2E_ENDPOINT': str(machine.pk)}, capture_output=True, text=True, timeout=120)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertFalse(TerminalSession.objects.exists(), 'Visual preview must not create a terminal session.')

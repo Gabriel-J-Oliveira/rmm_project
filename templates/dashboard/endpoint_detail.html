@@ -14,6 +14,7 @@
 <link rel="stylesheet" href="{% static 'vendor/xterm/xterm.css' %}">
 <link rel="stylesheet" href="{% static 'css/endpoint_terminal.css' %}">
 {% endif %}
+{% if terminal_conpty_grant_manage %}<link rel="stylesheet" href="{% static 'css/terminal_conpty_grant.css' %}?v=rc49-1a">{% endif %}
 <link rel="stylesheet" href="{% static 'css/endpoint_detail_refinement.css' %}?v=rc47-05-04b-2">
 <link rel="stylesheet" href="{% static 'css/endpoint_printer_inventory.css' %}?v=rc49-08a-1">
 {% if can_view_physical_assets %}<link rel="stylesheet" href="{% static 'css/endpoint_asset_records.css' %}?v=rc49-01a-1">{% endif %}
@@ -412,8 +413,8 @@
                     </div>
                     <div class="endpoint-quick-action-list">
                         <div class="endpoint-quick-action-item">
-                            <button class="endpoint-quick-action-button" type="button" data-terminal-open {% if endpoint.status != 'online' or not terminal_admin_auth_available and not terminal_available %}disabled{% endif %} {% if endpoint.status != 'online' %}title="O agente precisa estar online para solicitar o terminal."{% elif not terminal_admin_auth_available and not terminal_available %}title="Terminal indispon&iacute;vel: flags, grants, capability e consentimento continuam obrigat&oacute;rios."{% endif %}><i data-lucide="terminal-square"></i><span>Acessar terminal</span></button>
-                            {% if endpoint.status != 'online' or not terminal_admin_auth_available and not terminal_available %}<small>{% if endpoint.status != 'online' %}Agente offline{% else %}Indispon&iacute;vel pelas pol&iacute;ticas atuais{% endif %}</small>{% endif %}
+                            <button class="endpoint-quick-action-button" type="button" data-terminal-open {% if endpoint.status != 'online' or not terminal_admin_auth_available and not terminal_available %}disabled{% endif %} {% if endpoint.status != 'online' %}title="O agente precisa estar online para solicitar o terminal."{% elif not terminal_admin_auth_available and not terminal_available %}title="{{ terminal_unavailable_reason|default:'Terminal indisponível por requisito de autorização.' }}"{% endif %}><i data-lucide="terminal-square"></i><span>Acessar terminal</span></button>
+                            {% if endpoint.status != 'online' or not terminal_admin_auth_available and not terminal_available %}<small>{% if endpoint.status != 'online' %}Agente offline{% else %}{{ terminal_unavailable_reason|default:'Terminal indisponível por requisito de autorização.' }}{% endif %}</small>{% endif %}
                         </div>
                         <div class="endpoint-quick-action-item">
                             {% if winrm_observability_available %}<form data-winrm-check action="{% url 'agent-winrm-check' endpoint.id %}" method="post">{% csrf_token %}<button class="endpoint-quick-action-button" type="submit"><i data-lucide="network"></i><span>Testar WinRM</span></button></form>
@@ -488,6 +489,7 @@
                 {% if terminal_available %}<details class="endpoint-terminal-disclosure" data-terminal-conpty-panel><summary>Terminal PowerShell assistido</summary>{% include 'dashboard/endpoint_terminal.html' %}</details>{% endif %}
                 {% if terminal_admin_auth_available %}{% include 'dashboard/terminal_admin_auth.html' %}{% endif %}
                 {% if terminal_admin_grant_manage %}{% include 'dashboard/terminal_admin_grant.html' %}{% endif %}
+                {% if terminal_conpty_grant_manage %}{% include 'dashboard/terminal_conpty_grant.html' %}{% endif %}
             </div>
             <aside class="panel endpoint-dense-card endpoint-jobs-panel" aria-labelledby="endpoint-jobs-title">
                 <header class="endpoint-jobs-header"><h2 id="endpoint-jobs-title"><i data-lucide="history"></i>&Uacute;ltimos jobs</h2><button type="button" data-refresh-endpoint aria-label="Atualizar jobs"><i data-lucide="refresh-ccw"></i></button></header>
@@ -590,6 +592,7 @@
 <script src="{% static 'js/endpoint_terminal.js' %}"></script>
 {% endif %}
 {% if terminal_admin_grant_manage %}<script src="{% static 'js/terminal_admin_grant.js' %}?v=rc49-grant-2"></script>{% endif %}
+{% if terminal_conpty_grant_manage %}<script src="{% static 'js/terminal_conpty_grant.js' %}?v=rc49-1a"></script>{% endif %}
 <script src="{% static 'js/nightowl_operational.js' %}"></script>
 <script src="{% static 'js/endpoint_monitoring.js' %}?v=telemetry-management-3"></script>
 <script src="{% static 'js/job_display.js' %}"></script>

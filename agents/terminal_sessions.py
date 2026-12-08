@@ -380,6 +380,46 @@ class AdminTerminalGrantView(PrivateTerminalView):
             return Response({'error': 'grant_busy'}, status=409)
 
 
+class AssistedTerminalGrantView(PrivateTerminalView):
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def _authorized(self, user, endpoint_id):
+        from .terminal_grants import PILOT_ENDPOINT_ID
+        return (endpoint_id == PILOT_ENDPOINT_ID and is_nightowl_technical_user(user) and
+                has_explicit_admin_permission(user, 'manage_conpty_terminal_grant'))
+
+    def get(self, request, endpoint_id):
+        if not self._authorized(request.user, endpoint_id):
+            return Response({'error': 'forbidden'}, status=403)
+        from .assisted_terminal_grants import inspect_assisted_grant
+        try:
+            return Response(inspect_assisted_grant(endpoint_id=endpoint_id))
+        except AgentMachine.DoesNotExist:
+            return Response({'error': 'endpoint_not_found'}, status=404)
+
+    def post(self, request, endpoint_id):
+        if not self._authorized(request.user, endpoint_id):
+            return Response({'error': 'forbidden'}, status=403)
+        if not request.is_secure() and not loopback_allowed(request.META.get('REMOTE_ADDR', '')):
+            return Response({'error': 'https_required'}, status=403)
+        try:
+            if not isinstance(request.data, dict) or set(request.data) - {
+                    'action', 'machine_id', 'reason', 'approval_ref', 'ttl_minutes'}:
+                raise ValueError('invalid_request')
+            from .assisted_terminal_grants import change_assisted_grant
+            return Response(change_assisted_grant(actor=request.user, endpoint_id=endpoint_id,
+                machine_id=request.data.get('machine_id'), action=request.data.get('action'),
+                reason=request.data.get('reason'), approval_ref=request.data.get('approval_ref'),
+                ttl_minutes=request.data.get('ttl_minutes')))
+        except PermissionDenied:
+            return Response({'error': 'forbidden'}, status=403)
+        except (ValueError, ValidationError):
+            return Response({'error': 'invalid_or_unavailable'}, status=400)
+        except OperationalError:
+            return Response({'error': 'grant_busy'}, status=409)
+
+
 class TerminalCancelView(TerminalOperatorView):
     def post(self, request, session_id):
         try:

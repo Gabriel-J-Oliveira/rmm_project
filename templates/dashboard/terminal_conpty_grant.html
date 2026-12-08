@@ -1,0 +1,29 @@
+<details class="terminal-grant-panel" data-conpty-grant data-endpoint-id="{{ endpoint.pk }}">
+  <summary>Autorização do terminal assistido</summary>
+  <div class="terminal-grant-content">
+    <dl class="terminal-grant-identity">
+      <div><dt>Beneficiário</dt><dd>{{ terminal_conpty_grant_operator }}</dd></div>
+      <div><dt>Machine ID</dt><dd><code>{{ terminal_conpty_grant_machine_id }}</code></dd></div>
+    </dl>
+    <p class="terminal-grant-state" data-conpty-grant-state role="status">
+      {% if terminal_conpty_grant_status.grant_current %}Autorizado até {{ terminal_conpty_grant_status.expires_at }}.
+      {% elif terminal_conpty_grant_status.allow_admin_auth %}Revisão administrativa necessária; a autorização administrativa não será alterada.
+      {% else %}Sem autorização ConPTY vigente.{% endif %}
+    </p>
+  <form action="{% url 'terminal-conpty-grant' endpoint.pk %}" method="post">
+    {% csrf_token %}
+      <div class="terminal-grant-fields">
+        <label>Motivo <input name="reason" required maxlength="500" autocomplete="off"></label>
+        <label>Referência da aprovação <input name="approval_ref" required maxlength="200" autocomplete="off"></label>
+        <label>Validade em minutos <input name="ttl_minutes" type="number" min="1" max="60" value="30" required></label>
+      </div>
+    <input type="hidden" name="machine_id" value="{{ terminal_conpty_grant_machine_id }}">
+      <div class="terminal-grant-actions">
+        <button class="terminal-grant-submit" type="submit" name="action" value="grant">Conceder ou renovar</button>
+        <button class="terminal-grant-revoke" type="submit" name="action" value="revoke">Revogar e encerrar sessões</button>
+      </div>
+      <p class="terminal-grant-feedback" data-conpty-grant-feedback aria-live="polite"></p>
+  </form>
+    <small class="terminal-grant-notice">A autorização não substitui o consentimento individual pelo Tray. Cada sessão continua temporária. Este controle não habilita admin_auth.</small>
+  </div>
+</details>

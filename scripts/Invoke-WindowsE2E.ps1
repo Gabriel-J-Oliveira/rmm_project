@@ -144,7 +144,7 @@ try {
         $terminalAdminTarget = Join-Path $env:RUNNER_TEMP 'nightowl-terminal-admin'
         New-Item -ItemType Directory -Path $terminalAdminTarget -Force | Out-Null
         $images = @(Get-ChildItem -LiteralPath $terminalAdminImages -Filter '*.png' -File -ErrorAction Stop)
-        if ($images.Count -ne 4) { throw 'Terminal admin browser test did not produce all four viewport screenshots' }
+        if ($images.Count -ne 6) { throw 'Terminal admin browser test did not produce all six terminal and ConPTY grant viewport screenshots' }
         Copy-Item -LiteralPath $images.FullName -Destination $terminalAdminTarget -Force
         $env:NIGHTOWL_E2E_ARTIFACT_DIR = Join-Path $work 'service-manager-artifacts'
 
