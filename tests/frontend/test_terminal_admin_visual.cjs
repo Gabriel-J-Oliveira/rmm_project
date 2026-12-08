@@ -95,6 +95,7 @@ let phase = 'initialization';
         await context.addCookies([{name: 'sessionid', value: process.env.NIGHTOWL_E2E_MANAGER_SESSION, url: server}]);
         await page.setViewportSize({width: 1440, height: 1000});
         await page.goto(server + '/endpoints/' + encodeURIComponent(endpointId) + '/');
+        await page.locator('[data-endpoint-tab="tasks"]').click();
         const grantPanel = page.locator('[data-conpty-grant]');
         await grantPanel.waitFor({state: 'visible'});
         assert((await grantPanel.innerText()).includes('consentimento individual pelo Tray'));
