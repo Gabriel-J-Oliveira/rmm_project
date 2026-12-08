@@ -14,6 +14,7 @@
 <link rel="stylesheet" href="{% static 'vendor/xterm/xterm.css' %}">
 <link rel="stylesheet" href="{% static 'css/endpoint_terminal.css' %}">
 {% endif %}
+{% if terminal_conpty_grant_manage %}<link rel="stylesheet" href="{% static 'css/terminal_conpty_grant.css' %}?v=rc49-1a">{% endif %}
 <link rel="stylesheet" href="{% static 'css/endpoint_detail_refinement.css' %}?v=rc47-05-04b-2">
 <link rel="stylesheet" href="{% static 'css/endpoint_printer_inventory.css' %}?v=rc49-08a-1">
 {% if can_view_physical_assets %}<link rel="stylesheet" href="{% static 'css/endpoint_asset_records.css' %}?v=rc49-01a-1">{% endif %}
