@@ -98,6 +98,7 @@ let phase = 'initialization';
         await page.locator('[data-endpoint-tab="tasks"]').click();
         const grantPanel = page.locator('[data-conpty-grant]');
         await grantPanel.waitFor({state: 'visible'});
+        await grantPanel.locator('summary').click();
         assert((await grantPanel.innerText()).includes('consentimento individual pelo Tray'));
         const grantDesktop = await grantPanel.evaluate(node => {
             const box = node.getBoundingClientRect();
