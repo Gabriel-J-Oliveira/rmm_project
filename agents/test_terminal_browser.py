@@ -5,9 +5,11 @@ import os
 import tempfile
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -122,9 +124,17 @@ class TerminalBrowserSmokeTests(TransactionTestCase):
         def setup():
             machine,token,operator=fixture('browser-real-smoke')
             enable_conpty(machine,operator)
+            operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+                content_type__model='terminalsession', codename='self_manage_conpty_terminal_grant'))
             client=Client();client.force_login(operator)
             return machine,token,client.cookies['sessionid'].value
         machine,token,cookie=await sync_to_async(setup)()
+        pilot_context=patch.multiple('agents.terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
+            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME='browser-real-smoke')
+        assisted_context=patch.multiple('agents.assisted_terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
+            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME='browser-real-smoke')
+        pilot_context.start(); assisted_context.start()
+        self.addCleanup(pilot_context.stop); self.addCleanup(assisted_context.stop)
         root=Path(settings.BASE_DIR)
         dll=root/'NightOwl.Agent.Windows.Tests/bin/Release/net8.0-windows/NightOwl.Agent.Windows.Tests.dll'
         self.assertTrue(dll.exists())

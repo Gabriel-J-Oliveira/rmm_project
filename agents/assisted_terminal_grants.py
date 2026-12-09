@@ -14,6 +14,7 @@ from .terminal_grants import (PILOT_ENDPOINT_ID, PILOT_MACHINE_ID,
                               PILOT_OPERATOR_USERNAME, validate_grant_context)
 
 MAX_CONPTY_GRANT_MINUTES = 60
+INLINE_CONPTY_GRANT_MINUTES = frozenset({15, 30, 60})
 
 
 def _has_explicit_permission(user, codename):
@@ -34,6 +35,15 @@ def can_manage_assisted_grant(user, endpoint_id):
         return True
     return (str(user.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold() and
             _has_explicit_permission(user, 'self_manage_conpty_terminal_grant'))
+
+
+def can_issue_inline_assisted_grant(user, endpoint_id):
+    """Availability check for the pilot self-service path; managers still use the grant panel."""
+    from .terminal_sessions import has_explicit_admin_permission
+    return (can_manage_assisted_grant(user, endpoint_id) and
+        str(user.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold() and
+        _has_explicit_permission(user, 'self_manage_conpty_terminal_grant') and
+        has_explicit_admin_permission(user, 'open_terminalsession'))
 
 
 def _resolve(*, endpoint_id, machine_id, lock=False, grant_action=False):
@@ -138,8 +148,9 @@ def change_assisted_grant(*, actor, endpoint_id, machine_id, action, reason,
         grant.save()
         event_suffix = 'granted' if previous is None else 'renewed'
     else:
+        grant.enabled = False
         grant.allow_conpty = False
-        grant.save(update_fields=['allow_conpty'])
+        grant.save(update_fields=['enabled', 'allow_conpty'])
         event_suffix = 'revoked'
 
     closed_sessions = 0
@@ -169,3 +180,50 @@ def change_assisted_grant(*, actor, endpoint_id, machine_id, action, reason,
         'enabled': grant.enabled, 'allow_conpty': grant.allow_conpty,
         'expires_at': grant.expires_at.isoformat() if grant.expires_at else None,
         'closed_sessions': closed_sessions}
+
+
+@transaction.atomic
+def issue_inline_assisted_grant(*, actor, endpoint_id, machine_id, ttl_minutes, session_id):
+    """Issue an audited, short-lived ConPTY grant during the operator's own request."""
+    if type(ttl_minutes) is not int or ttl_minutes not in INLINE_CONPTY_GRANT_MINUTES:
+        raise ValidationError('Validade ConPTY deve ser de 15, 30 ou 60 minutos.')
+    if not can_manage_assisted_grant(actor, endpoint_id):
+        raise PermissionDenied('Escopo RBAC do terminal assistido não autorizado.')
+    from .terminal_sessions import has_explicit_admin_permission
+    if not has_explicit_admin_permission(actor, 'open_terminalsession'):
+        raise PermissionDenied('Permissão explícita agents.open_terminalsession obrigatória.')
+    endpoint, operator = _resolve(endpoint_id=endpoint_id, machine_id=machine_id,
+        lock=True, grant_action=True)
+    if actor.pk != operator.pk or not _has_explicit_permission(
+            actor, 'self_manage_conpty_terminal_grant'):
+        raise PermissionDenied('A autorização inline só pode ser emitida pelo operador preautorizado.')
+
+    grant = TerminalAccessGrant.objects.select_for_update().filter(
+        endpoint=endpoint, operator=operator).first()
+    if grant and not grant.enabled:
+        raise PermissionDenied('Autorização ConPTY revogada; a restauração exige o fluxo administrativo.')
+    if grant and grant.allow_admin_auth:
+        raise PermissionDenied('Grant misto requer revisão administrativa; nenhum modo foi alterado.')
+    expires_at = timezone.now() + timedelta(minutes=ttl_minutes)
+    previous_expiry = grant.expires_at.isoformat() if grant and grant.expires_at else None
+    if grant is None:
+        grant = TerminalAccessGrant.objects.create(operator=operator, endpoint=endpoint,
+            enabled=True, allow_conpty=True, allow_admin_auth=False, expires_at=expires_at)
+        action = 'granted'
+    else:
+        grant.enabled = True
+        grant.allow_conpty = True
+        grant.expires_at = expires_at
+        grant.save(update_fields=['enabled', 'allow_conpty', 'expires_at'])
+        action = 'renewed'
+    AuditEvent.objects.create(event_type=f'terminal.conpty_grant_{action}',
+        title='Terminal assistido autorizado pela abertura da sessão',
+        description='inline_terminal_request', severity=AuditEvent.SEVERITY_SUCCESS,
+        actor_type=AuditEvent.ACTOR_USER, actor_name=actor.get_username(), endpoint=endpoint,
+        metadata={'grant_id': str(grant.pk), 'operator_id': str(operator.pk),
+            'endpoint_uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id,
+            'mode': 'conpty', 'duration_minutes': ttl_minutes,
+            'expires_at': expires_at.isoformat(), 'session_id': str(session_id),
+            'authorization_source': 'terminal_open', 'previous_expires_at': previous_expiry,
+            'allow_admin_auth': False})
+    return grant

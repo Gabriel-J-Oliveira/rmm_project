@@ -54,6 +54,8 @@ class TerminalSession(models.Model):
     expires_at = models.DateTimeField()
     closed_at = models.DateTimeField(null=True)
     reason = models.CharField(max_length=40, blank=True)
+    grant_ttl_minutes = models.PositiveSmallIntegerField(null=True, blank=True)
+    admin_auth_attempt_status = models.CharField(max_length=16, blank=True)
     consent_deadline = models.DateTimeField(null=True)
     consent_at = models.DateTimeField(null=True)
     identity_sid = models.CharField(max_length=184, blank=True)

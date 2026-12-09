@@ -14,7 +14,7 @@
         buttons.forEach(button => { button.disabled = true; });
         status.textContent = '';
         try {
-            const response = await fetch(form.action, {
+            const response = await fetch(form.getAttribute('action'), {
                 method: 'POST', credentials: 'same-origin', redirect: 'error',
                 headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfmiddlewaretoken},
                 body: JSON.stringify(data)
