@@ -93,6 +93,7 @@ const context = {
 };
 vm.runInNewContext(fs.readFileSync('static/js/terminal_admin_auth.js', 'utf8'), context);
 const source = fs.readFileSync('static/js/terminal_admin_auth.js', 'utf8');
+assert.match(fs.readFileSync('templates/dashboard/terminal_admin_auth.html', 'utf8'), /sessão administrativa termina em até \{\{ terminal_session_limit_minutes \}\} minutos, independentemente da validade do grant/);
 assert(!/localStorage\.setItem|sessionStorage|indexedDB/.test(source), 'terminal UI has no credential persistence path');
 for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_admin_grant.js',
     'static/js/terminal_conpty_grant.js','static/js/endpoint_terminal.js']) {

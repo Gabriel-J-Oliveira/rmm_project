@@ -15,6 +15,7 @@
             <option value="60">60 minutos</option>
           </select>
         </label>
+        <p class="install-muted">A autorização expira no período selecionado. A sessão administrativa termina em até {{ terminal_session_limit_minutes }} minutos, independentemente da validade do grant.</p>
         <p class="install-muted">As credenciais são solicitadas novamente em cada sessão e não são salvas pelo NightOwl.</p>
         <p role="status" data-auth-status>Aguardando solicitação</p>
         <footer><button type="button" data-cancel>Cancelar</button><button class="install-button install-primary" type="submit" disabled>Conectar</button></footer>

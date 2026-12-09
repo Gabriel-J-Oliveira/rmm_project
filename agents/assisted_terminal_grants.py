@@ -148,8 +148,9 @@ def change_assisted_grant(*, actor, endpoint_id, machine_id, action, reason,
         grant.save()
         event_suffix = 'granted' if previous is None else 'renewed'
     else:
+        grant.enabled = False
         grant.allow_conpty = False
-        grant.save(update_fields=['allow_conpty'])
+        grant.save(update_fields=['enabled', 'allow_conpty'])
         event_suffix = 'revoked'
 
     closed_sessions = 0

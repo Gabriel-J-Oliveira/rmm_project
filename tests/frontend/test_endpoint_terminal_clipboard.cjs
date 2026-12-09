@@ -123,6 +123,7 @@ function sentInput() {
     assert.match(template, /data-terminal-paste-execute/);
     assert.match(template, /Ctrl\+C interrompe o processo remoto/);
     assert.match(template, /15 minutos/);
+    assert.match(template, /sessão de terminal expira em até \{\{ terminal_session_limit_minutes \}\} minutos, independentemente dessa validade/);
     assert.match(template, /consentimento individual no Tray/);
     vm.runInNewContext(fs.readFileSync('static/js/endpoint_terminal.js', 'utf8'), context);
     assert.equal(nodes['[data-terminal-copy]'].disabled, true, 'clipboard actions stay disabled before authorization');

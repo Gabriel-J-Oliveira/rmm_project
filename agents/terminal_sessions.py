@@ -427,6 +427,8 @@ def mark_ready(session_id, identity=None):
         if session.grant_ttl_minutes is not None:
             from .admin_terminal_grants import consolidate_inline_admin_auth_grant
             consolidate_inline_admin_auth_grant(session)
+        session.admin_auth_attempt_status = 'succeeded'
+        session.save(update_fields=['admin_auth_attempt_status'])
         create_audit_event(event_type='terminal.admin_authentication_succeeded',
             title='Autenticação administrativa Windows validada',
             description='credentials_and_elevated_process_confirmed', endpoint=session.endpoint,

@@ -554,6 +554,8 @@ class InlineTerminalAuthorizationTests(TestCase):
         identity = {'sid':'S-1-5-21-1-2-3-1001','windows_session_id':2,
             'integrity':12288,'elevated':True}
         sessions.mark_ready(info['session_id'], identity)
+        session = TerminalSession.objects.get(pk=info['session_id'])
+        self.assertEqual(session.admin_auth_attempt_status, 'succeeded')
         grant = AdminTerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
         self.assertTrue(grant.enabled)
         self.assertEqual(grant.machine_id, self.machine.machine_id)
@@ -564,6 +566,45 @@ class InlineTerminalAuthorizationTests(TestCase):
             event_type='terminal.admin_grant_granted').latest('created_at')
         self.assertEqual(audit.metadata['authentication_result'], 'accepted')
         self.assertNotIn('password', audit.metadata)
+        sessions.close_session(info['session_id'], 'operator_closed')
+        self.assertFalse(AuditEvent.objects.filter(endpoint=self.machine,
+            event_type='terminal.admin_authentication_indeterminate',
+            metadata__session_id=str(info['session_id'])).exists())
+
+    def test_revocation_via_grant_interface_blocks_inline_then_explicit_restore_allows_it(self):
+        self.operator.user_permissions.add(self.admin_permission)
+        self.client.force_login(self.operator)
+        self_url = reverse('terminal-conpty-grant', args=[self.machine.pk])
+        grant = TerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
+        grant.enabled, grant.allow_conpty = True, True
+        grant.save(update_fields=['enabled', 'allow_conpty'])
+        revoke = self.client.post(self_url, {
+            'action': 'revoke', 'machine_id': self.machine.machine_id,
+            'reason': 'Revogação de teste', 'approval_ref': 'TEST-REVOKE-THEN-INLINE'
+        }, content_type='application/json', secure=True)
+        self.assertEqual(revoke.status_code, 200, revoke.content)
+        grant.refresh_from_db()
+        self.assertFalse(grant.enabled)
+        self.assertFalse(grant.allow_conpty)
+
+        request_url = reverse('terminal-session-request', args=[self.machine.pk])
+        denied = self.client.post(request_url, {'type': 'request', 'protocol': 1,
+            'mode': 'conpty', 'authorization_minutes': 15}, content_type='application/json', secure=True)
+        self.assertEqual(denied.status_code, 403)
+        self.assertFalse(TerminalSession.objects.filter(mode='conpty').exists())
+
+        restored = self.client.post(self_url, {
+            'action': 'grant', 'machine_id': self.machine.machine_id, 'ttl_minutes': 30,
+            'reason': 'Restauração explicitamente autorizada',
+            'approval_ref': 'TEST-REVOKE-THEN-INLINE'
+        }, content_type='application/json', secure=True)
+        self.assertEqual(restored.status_code, 200, restored.content)
+        allowed = self.client.post(request_url, {'type': 'request', 'protocol': 1,
+            'mode': 'conpty', 'authorization_minutes': 15}, content_type='application/json', secure=True)
+        self.assertEqual(allowed.status_code, 201, allowed.content)
+        grant.refresh_from_db()
+        self.assertTrue(grant.enabled)
+        self.assertTrue(grant.allow_conpty)
 
     def test_rejected_cancelled_and_unconfirmed_admin_auth_do_not_create_grant(self):
         rejected = self._create_inline_admin_session()

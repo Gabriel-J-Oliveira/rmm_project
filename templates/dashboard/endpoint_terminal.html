@@ -7,7 +7,7 @@
     <div class="install-credential-overlay" data-terminal-authorization-modal hidden>
         <section class="install-credential-modal" role="dialog" aria-modal="true" aria-labelledby="terminal-authorization-title">
             <h2 id="terminal-authorization-title">Autorizar terminal assistido</h2>
-            <p class="install-muted">A autorização temporária dura o período selecionado. Cada conexão ainda exige consentimento individual no Tray.</p>
+            <p class="install-muted">A autorização dura o período selecionado. Cada sessão de terminal expira em até {{ terminal_session_limit_minutes }} minutos, independentemente dessa validade, e ainda exige consentimento individual no Tray.</p>
             <form data-terminal-authorization-form>
                 <label>Duração da autorização
                     <select data-terminal-authorization-duration required>

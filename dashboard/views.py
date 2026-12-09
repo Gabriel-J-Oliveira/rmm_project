@@ -3943,9 +3943,11 @@ def endpoint_detail(request, pk):
         last_recovery = RemoteInstallJob.objects.filter(endpoint=endpoint, diagnostics__operation='offline_recovery').order_by('-created_at').first()
         context['winrm_authentication'] = 'validada na última recuperação' if last_recovery and last_recovery.status == 'COMPLETED' else 'não verificada'
         context['winrm_authentication_at'] = last_recovery.finished_at if last_recovery else None
-    from agents.terminal_sessions import authorize as authorize_terminal, validate_mode as validate_terminal_mode, enabled as terminal_enabled
+    from agents.terminal_sessions import (LIFETIME_SECONDS, authorize as authorize_terminal,
+        validate_mode as validate_terminal_mode, enabled as terminal_enabled)
     from agents.internal_jobs import internal_capability
     context['terminal_available'] = False
+    context['terminal_session_limit_minutes'] = max(1, (LIFETIME_SECONDS + 59) // 60)
     context['terminal_conpty_inline_authorization'] = False
     context['terminal_admin_auth_available'] = False
     context['terminal_admin_inline_authorization'] = False

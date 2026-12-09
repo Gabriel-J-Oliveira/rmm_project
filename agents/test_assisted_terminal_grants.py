@@ -75,7 +75,7 @@ class AssistedTerminalGrantApiTests(TestCase):
         admin_grant.refresh_from_db()
         session.refresh_from_db()
         self.assertFalse(grant.allow_conpty)
-        self.assertTrue(grant.enabled)
+        self.assertFalse(grant.enabled)
         self.assertTrue(admin_grant.enabled)
         self.assertEqual(session.status, 'cancelled')
         self.assertTrue(AuditEvent.objects.filter(endpoint=self.endpoint,
@@ -101,6 +101,7 @@ class AssistedTerminalGrantApiTests(TestCase):
         self.assertEqual(response.status_code, 200)
         grant.refresh_from_db()
         self.assertFalse(grant.allow_conpty)
+        self.assertFalse(grant.enabled)
         audit = AuditEvent.objects.filter(endpoint=self.endpoint,
             event_type='terminal.conpty_grant_revoked').first()
         self.assertIsNotNone(audit)
