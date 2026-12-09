@@ -13,6 +13,70 @@ from .terminal_grants import validate_grant_context
 from . import terminal_grants as pilot
 
 MAX_ADMIN_TERMINAL_GRANT_MINUTES = 60
+INLINE_ADMIN_AUTH_MINUTES = frozenset({15, 30, 60})
+
+
+@transaction.atomic
+def consolidate_inline_admin_auth_grant(session):
+    """Persist pilot admin authorization only after Windows auth and elevated identity pass."""
+    from .internal_jobs import internal_capability
+    from .terminal_sessions import has_explicit_admin_permission
+
+    endpoint = AgentMachine.objects.select_for_update().get(pk=session.endpoint_id)
+    session.refresh_from_db(fields=['admin_auth_attempt_status', 'grant_ttl_minutes', 'identity_sid',
+                                    'identity_integrity', 'machine_id', 'mode', 'operator_id'])
+    if (session.mode != 'admin_auth' or session.admin_auth_attempt_status != 'accepted' or
+            type(session.grant_ttl_minutes) is not int or
+            session.grant_ttl_minutes not in INLINE_ADMIN_AUTH_MINUTES or
+            not session.identity_sid or session.identity_integrity < 12288):
+        raise PermissionDenied('Autorização administrativa só pode ser consolidada após autenticação validada.')
+    if (not getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False) or
+            not settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY or
+            not endpoint.is_active or endpoint.has_terminal_lifecycle or
+            endpoint.pk != pilot.PILOT_ENDPOINT_ID or
+            str(endpoint.machine_id or '').casefold() != pilot.PILOT_MACHINE_ID or
+            session.machine_id.casefold() != pilot.PILOT_MACHINE_ID or
+            AgentMachine.objects.filter(machine_id__iexact=pilot.PILOT_MACHINE_ID).exclude(pk=endpoint.pk).exists() or
+            str(session.operator.get_username()).strip().casefold() != pilot.PILOT_OPERATOR_USERNAME.casefold() or
+            not session.operator.is_active or not is_nightowl_technical_user(session.operator) or
+            not has_explicit_admin_permission(session.operator, 'open_admin_terminalsession') or
+            not internal_capability(endpoint, 'remote_terminal_transport:1') or
+            not internal_capability(endpoint, 'remote_terminal_admin_auth:1')):
+        raise PermissionDenied('Escopo, identidade ou autorização administrativa deixou de ser válida.')
+
+    grant = AdminTerminalAccessGrant.objects.select_for_update().filter(
+        endpoint=endpoint, operator=session.operator).first()
+    if grant and not grant.enabled:
+        raise PermissionDenied('Autorização administrativa revogada; a restauração exige o fluxo administrativo.')
+    previous = {'enabled': grant.enabled, 'expires_at': grant.expires_at.isoformat() if grant.expires_at else None} if grant else None
+    expires_at = timezone.now() + timedelta(minutes=session.grant_ttl_minutes)
+    reference = f'terminal-session:{session.pk}'
+    if grant is None:
+        grant = AdminTerminalAccessGrant.objects.create(operator=session.operator, endpoint=endpoint,
+            machine_id=endpoint.machine_id, enabled=True, expires_at=expires_at,
+            created_by=session.operator, reason='inline_windows_auth_success', approval_ref=reference)
+        action = 'granted'
+    else:
+        grant.machine_id = endpoint.machine_id
+        grant.enabled = True
+        grant.expires_at = expires_at
+        grant.created_by = session.operator
+        grant.reason = 'inline_windows_auth_success'
+        grant.approval_ref = reference
+        grant.save(update_fields=['machine_id', 'enabled', 'expires_at', 'created_by',
+                                  'reason', 'approval_ref', 'updated_at'])
+        action = 'renewed'
+    create_audit_event(event_type=f'terminal.admin_grant_{action}',
+        title='Terminal administrativo autorizado após autenticação Windows',
+        description='inline_windows_auth_success', endpoint=endpoint,
+        actor_type=AuditEvent.ACTOR_USER, actor_name=session.operator.get_username(),
+        metadata={'grant_id': str(grant.pk), 'operator_id': str(session.operator_id),
+            'endpoint_uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id,
+            'mode': 'admin_auth', 'duration_minutes': session.grant_ttl_minutes,
+            'expires_at': expires_at.isoformat(), 'authentication_result': 'accepted',
+            'identity_sid': session.identity_sid, 'session_id': str(session.pk),
+            'authorization_source': 'terminal_open', 'previous': previous})
+    return grant
 
 
 @transaction.atomic

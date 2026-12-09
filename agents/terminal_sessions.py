@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import secrets
 import re
+import uuid
 from datetime import timedelta
 from ipaddress import ip_address
 
@@ -28,6 +29,7 @@ MAX_SESSIONS = 4
 LIFETIME_SECONDS = 300
 CONSENT_SECONDS = 120
 TICKET_SECONDS = 30
+INLINE_AUTHORIZATION_MINUTES = frozenset({15, 30, 60})
 
 
 def enabled():
@@ -53,6 +55,8 @@ def audit(session, event, reason=''):
     actor = (AuditEvent.ACTOR_USER if event in ('requested', 'operator_connected', 'cancelled') else
              AuditEvent.ACTOR_AGENT if event == 'agent_connected' else AuditEvent.ACTOR_SYSTEM)
     metadata = {'session_id': str(session.pk), 'operator_id': session.operator_id, 'mode': session.mode}
+    if session.grant_ttl_minutes is not None:
+        metadata['authorization_duration_minutes'] = session.grant_ttl_minutes
     if event == 'ready' and session.consent_at:
         metadata.update(consent_to_ready_ms=round((timezone.now()-session.consent_at).total_seconds()*1000, 3),
             identity_sid=session.identity_sid, integrity=session.identity_integrity, elevated=False)
@@ -71,11 +75,12 @@ def record_rejection(session_id):
         audit(session, 'connection_rejected', 'credential_or_transport_rejected')
 
 
-def authorize(operator, endpoint, mode=None):
+def authorize(operator, endpoint, mode=None, *, inline_authorization=False):
+    has_mode_permission = (has_explicit_admin_permission(operator, 'open_admin_terminalsession')
+        if mode == 'admin_auth' else operator.has_perm('agents.open_terminalsession'))
     if (not operator.is_active or not is_nightowl_technical_user(operator) or
-            not operator.has_perm('agents.open_terminalsession') or
-            (mode == 'admin_auth' and not has_explicit_admin_permission(operator)) or
-            (mode != 'admin_auth' and not TerminalAccessGrant.objects.filter(operator=operator,
+            not has_mode_permission or
+            (mode == 'conpty' and not inline_authorization and not TerminalAccessGrant.objects.filter(operator=operator,
                 endpoint=endpoint, enabled=True, expires_at__gt=timezone.now()).exists())):
         raise PermissionError('terminal_forbidden')
     if (not endpoint.is_active or endpoint.has_terminal_lifecycle or not endpoint.machine_id or
@@ -102,6 +107,15 @@ def has_explicit_admin_permission(operator, codename='open_admin_terminalsession
             operator.groups.filter(permissions__pk=permission.pk).exists())
 
 
+def _inline_admin_scope_allowed(operator, endpoint):
+    if not getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY', True):
+        return False
+    from .terminal_grants import PILOT_ENDPOINT_ID, PILOT_MACHINE_ID, PILOT_OPERATOR_USERNAME
+    return (endpoint.pk == PILOT_ENDPOINT_ID and
+        str(endpoint.machine_id or '').casefold() == PILOT_MACHINE_ID.casefold() and
+        str(operator.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold())
+
+
 def validate_session(session):
     if not enabled() or session.status not in TerminalSession.ACTIVE:
         raise PermissionError('session_closed')
@@ -109,8 +123,12 @@ def validate_session(session):
         raise PermissionError('session_expired')
     if session.status == 'awaiting_consent' and session.consent_deadline <= timezone.now():
         raise PermissionError('consent_expired')
+    inline_admin_attempt = (session.mode == 'admin_auth' and
+        session.grant_ttl_minutes in INLINE_AUTHORIZATION_MINUTES and
+        session.admin_auth_attempt_status in ('pending', 'submitted', 'accepted'))
     authorize(session.operator, session.endpoint, session.mode)
-    validate_mode(session.operator, session.endpoint, session.mode)
+    validate_mode(session.operator, session.endpoint, session.mode,
+        inline_authorization=inline_admin_attempt, session=session)
     if (session.machine_id != session.endpoint.machine_id or
             not hmac.compare_digest(session.agent_identity, session.endpoint.agent_token_hash)):
         raise PermissionError('identity_changed')
@@ -130,22 +148,32 @@ def connection_info(session, role, ticket):
         'machine_id': session.machine_id, 'operator_id': str(session.operator_id)}
 
 
-def validate_mode(operator, endpoint, mode):
+def validate_mode(operator, endpoint, mode, *, inline_authorization=False, session=None):
     if mode not in ('synthetic', 'conpty', 'admin_auth'):
         raise ValueError('terminal_mode_invalid')
     expiry = Q(expires_at__gt=timezone.now())
     if not settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY:
         expiry |= Q(expires_at__isnull=True)
-    if mode == 'admin_auth' and (
-            not getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False) or
-            not has_explicit_admin_permission(operator) or
-            not AdminTerminalAccessGrant.objects.filter(expiry, operator=operator, endpoint=endpoint, enabled=True,
-                machine_id=endpoint.machine_id).exists() or
-            not internal_capability(endpoint, 'remote_terminal_admin_auth:1')):
-        raise PermissionError('terminal_execution_not_authorized')
+    if mode == 'admin_auth':
+        revoked_admin_grant = AdminTerminalAccessGrant.objects.filter(
+            operator=operator, endpoint=endpoint, enabled=False).exists()
+        pending_inline = (inline_authorization and _inline_admin_scope_allowed(operator, endpoint) and
+            not revoked_admin_grant and
+            (session is None or (session.grant_ttl_minutes in INLINE_AUTHORIZATION_MINUTES and
+                session.admin_auth_attempt_status in ('pending', 'submitted', 'accepted'))))
+        existing_grant = AdminTerminalAccessGrant.objects.filter(expiry, operator=operator,
+            endpoint=endpoint, enabled=True, machine_id=endpoint.machine_id).exists()
+        if (not getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False) or
+                not has_explicit_admin_permission(operator) or not (existing_grant or pending_inline) or
+                not internal_capability(endpoint, 'remote_terminal_admin_auth:1')):
+            raise PermissionError('terminal_execution_not_authorized')
+    if mode == 'conpty' and inline_authorization:
+        existing_grant = TerminalAccessGrant.objects.filter(operator=operator, endpoint=endpoint).first()
+        if existing_grant and (not existing_grant.enabled or existing_grant.allow_admin_auth):
+            raise PermissionError('terminal_assisted_grant_revoked_or_mixed')
     if mode == 'conpty' and (not getattr(settings, 'NIGHTOWL_TERMINAL_CONPTY_ENABLED', False) or
-            not TerminalAccessGrant.objects.filter(operator=operator, endpoint=endpoint, enabled=True,
-                allow_conpty=True, expires_at__gt=timezone.now()).exists() or
+            not inline_authorization and not TerminalAccessGrant.objects.filter(operator=operator,
+                endpoint=endpoint, enabled=True, allow_conpty=True, expires_at__gt=timezone.now()).exists() or
             not internal_capability(endpoint, 'remote_terminal_conpty:1')):
         raise PermissionError('terminal_execution_not_authorized')
 
@@ -154,14 +182,32 @@ def validate_mode(operator, endpoint, mode):
 def close_session(session_id, reason, status='closed'):
     session = TerminalSession.objects.select_for_update(of=('self',)).select_related('endpoint', 'operator').get(pk=session_id)
     if session.status in TerminalSession.ACTIVE:
+        auth_attempt_event = None
+        if session.mode == 'admin_auth' and session.admin_auth_attempt_status in ('pending', 'submitted', 'accepted'):
+            auth_attempt_event = ('cancelled' if session.admin_auth_attempt_status == 'pending' else 'indeterminate')
+            session.admin_auth_attempt_status = auth_attempt_event
         session.status, session.reason, session.closed_at = status, reason, timezone.now()
-        session.save(update_fields=['status', 'reason', 'closed_at'])
+        update_fields = ['status', 'reason', 'closed_at']
+        if auth_attempt_event:
+            update_fields.append('admin_auth_attempt_status')
+        session.save(update_fields=update_fields)
+        if auth_attempt_event:
+            create_audit_event(event_type='terminal.admin_authentication_' + auth_attempt_event,
+                title='Autenticação administrativa ' + auth_attempt_event,
+                description='windows_auth_result_unavailable' if auth_attempt_event == 'indeterminate' else 'attempt_cancelled',
+                endpoint=session.endpoint, actor_type=AuditEvent.ACTOR_USER,
+                actor_name=session.operator.get_username(),
+                metadata={'session_id': str(session.pk), 'operator_id': str(session.operator_id),
+                    'endpoint_uuid': str(session.endpoint_id), 'machine_id': session.machine_id,
+                    'mode': 'admin_auth', 'result': auth_attempt_event,
+                    'duration_minutes': session.grant_ttl_minutes})
         audit(session, status, reason)
     return session
 
 
 @transaction.atomic
-def create_session(operator, endpoint_id, mode='synthetic', *, consent_required=False):
+def create_session(operator, endpoint_id, mode='synthetic', *, consent_required=False,
+                   authorization_minutes=None):
     if not enabled():
         raise ValueError('terminal_disabled')
     # Serialize global admission on PostgreSQL; conditional unique constraints also
@@ -170,20 +216,34 @@ def create_session(operator, endpoint_id, mode='synthetic', *, consent_required=
         with connection.cursor() as cursor:
             cursor.execute('SELECT pg_advisory_xact_lock(%s)', [734625190284])
     endpoint = AgentMachine.objects.select_for_update().get(pk=endpoint_id)
-    authorize(operator, endpoint, mode)
-    validate_mode(operator, endpoint, mode)
+    inline_authorization = authorization_minutes is not None and mode in ('conpty', 'admin_auth')
+    if inline_authorization and (type(authorization_minutes) is not int or
+            authorization_minutes not in INLINE_AUTHORIZATION_MINUTES):
+        raise ValueError('terminal_authorization_duration_invalid')
+    if authorization_minutes is not None and not inline_authorization:
+        raise ValueError('terminal_authorization_duration_invalid')
+    authorize(operator, endpoint, mode, inline_authorization=inline_authorization)
+    validate_mode(operator, endpoint, mode, inline_authorization=inline_authorization)
     if not internal_capability(endpoint, 'remote_terminal_transport:1'):
         raise ValueError('transport_capability_unconfirmed')
     for stale in TerminalSession.objects.filter(status__in=TerminalSession.ACTIVE, expires_at__lte=timezone.now()):
         close_session(stale.pk, 'session_expired', 'expired')
     if TerminalSession.objects.filter(status__in=TerminalSession.ACTIVE).count() >= MAX_SESSIONS:
         raise ValueError('session_limit')
-    session = TerminalSession(operator=operator, endpoint=endpoint, machine_id=endpoint.machine_id, mode=mode,
-        agent_identity=endpoint.agent_token_hash, expires_at=timezone.now() + timedelta(seconds=LIFETIME_SECONDS))
+    session = TerminalSession(id=uuid.uuid4(), operator=operator, endpoint=endpoint,
+        machine_id=endpoint.machine_id, mode=mode, grant_ttl_minutes=authorization_minutes,
+        admin_auth_attempt_status='pending' if mode == 'admin_auth' else '',
+        agent_identity=endpoint.agent_token_hash,
+        expires_at=timezone.now() + timedelta(seconds=LIFETIME_SECONDS))
     if consent_required:
         session.status = 'awaiting_consent'
         session.consent_deadline = timezone.now() + timedelta(seconds=CONSENT_SECONDS)
     ticket = None if consent_required else issue_ticket(session, 'operator')
+    if mode == 'conpty' and inline_authorization:
+        from .assisted_terminal_grants import issue_inline_assisted_grant
+        issue_inline_assisted_grant(actor=operator, endpoint_id=endpoint.pk,
+            machine_id=endpoint.machine_id, ttl_minutes=authorization_minutes,
+            session_id=session.pk)
     session.save()
     audit(session, 'requested')
     audit(session, 'authorized')
@@ -274,10 +334,83 @@ def check_live(session_id):
 
 
 @transaction.atomic
+def begin_admin_auth_attempt(session_id):
+    session = TerminalSession.objects.select_for_update(of=('self',)).select_related(
+        'operator', 'endpoint').get(pk=session_id)
+    validate_session(session)
+    if (session.mode != 'admin_auth' or session.status != 'connecting' or
+            session.admin_auth_attempt_status != 'pending'):
+        raise PermissionError('terminal_admin_auth_attempt_unavailable')
+    session.admin_auth_attempt_status = 'submitted'
+    session.save(update_fields=['admin_auth_attempt_status'])
+    create_audit_event(event_type='terminal.admin_authentication_attempted',
+        title='Tentativa de autenticação administrativa iniciada',
+        description='credential_submission_authorized_for_ephemeral_forwarding', endpoint=session.endpoint,
+        actor_type=AuditEvent.ACTOR_USER, actor_name=session.operator.get_username(),
+        metadata={'session_id': str(session.pk), 'operator_id': str(session.operator_id),
+            'endpoint_uuid': str(session.endpoint_id), 'machine_id': session.machine_id,
+            'mode': 'admin_auth', 'duration_minutes': session.grant_ttl_minutes})
+    return session
+
+
+@transaction.atomic
+def reject_admin_auth_attempt(session_id, reason):
+    if reason not in ('credentials_rejected', 'administrator_required'):
+        raise PermissionError('terminal_admin_auth_result_invalid')
+    session = TerminalSession.objects.select_for_update(of=('self',)).select_related(
+        'operator', 'endpoint').get(pk=session_id)
+    if (session.mode != 'admin_auth' or session.status != 'connecting' or
+            session.admin_auth_attempt_status != 'submitted'):
+        raise PermissionError('terminal_admin_auth_result_unexpected')
+    session.admin_auth_attempt_status = 'rejected'
+    session.status, session.reason, session.closed_at = 'cancelled', reason, timezone.now()
+    session.save(update_fields=['admin_auth_attempt_status', 'status', 'reason', 'closed_at'])
+    create_audit_event(event_type='terminal.admin_authentication_failed',
+        title='Autenticação administrativa Windows rejeitada', description=reason,
+        endpoint=session.endpoint, actor_type=AuditEvent.ACTOR_USER,
+        actor_name=session.operator.get_username(),
+        metadata={'session_id': str(session.pk), 'operator_id': str(session.operator_id),
+            'endpoint_uuid': str(session.endpoint_id), 'machine_id': session.machine_id,
+            'mode': 'admin_auth', 'result': 'rejected', 'reason': reason,
+            'duration_minutes': session.grant_ttl_minutes})
+    audit(session, 'cancelled', 'windows_auth_rejected')
+    return session
+
+
+@transaction.atomic
+def accept_admin_auth_attempt(session_id):
+    session = TerminalSession.objects.select_for_update(of=('self',)).select_related(
+        'operator', 'endpoint').get(pk=session_id)
+    validate_session(session)
+    if (session.mode != 'admin_auth' or session.status != 'connecting' or
+            session.admin_auth_attempt_status != 'submitted'):
+        raise PermissionError('terminal_admin_auth_result_unexpected')
+    session.admin_auth_attempt_status = 'accepted'
+    session.save(update_fields=['admin_auth_attempt_status'])
+    create_audit_event(event_type='terminal.admin_authentication_validated',
+        title='Credenciais Windows aceitas para a tentativa',
+        description='agent_windows_authentication_accepted', endpoint=session.endpoint,
+        actor_type=AuditEvent.ACTOR_USER, actor_name=session.operator.get_username(),
+        metadata={'session_id': str(session.pk), 'operator_id': str(session.operator_id),
+            'endpoint_uuid': str(session.endpoint_id), 'machine_id': session.machine_id,
+            'mode': 'admin_auth', 'result': 'accepted',
+            'duration_minutes': session.grant_ttl_minutes})
+    return session
+
+
+@transaction.atomic
 def mark_ready(session_id, identity=None):
+    session_ref = TerminalSession.objects.only('endpoint_id', 'operator_id', 'mode').get(pk=session_id)
+    endpoint_id = session_ref.endpoint_id
+    AgentMachine.objects.select_for_update().get(pk=endpoint_id)
+    if session_ref.mode == 'admin_auth':
+        AdminTerminalAccessGrant.objects.select_for_update().filter(
+            endpoint_id=endpoint_id, operator_id=session_ref.operator_id).first()
     session = TerminalSession.objects.select_for_update(of=('self',)).select_related('operator', 'endpoint').get(pk=session_id)
     validate_session(session)
     if session.mode == 'admin_auth':
+        if session.admin_auth_attempt_status != 'accepted':
+            raise PermissionError('terminal_admin_auth_not_attempted')
         base_identity_fields = {'sid', 'windows_session_id', 'integrity', 'elevated'}
         if (not isinstance(identity, dict) or set(identity) not in (base_identity_fields, base_identity_fields | {'account_name'}) or
             not isinstance(identity.get('sid'), str) or not re.fullmatch(r'S-1-(?:\d+-){1,14}\d+', identity['sid']) or len(identity['sid']) > 184 or
@@ -291,6 +424,19 @@ def mark_ready(session_id, identity=None):
         session.windows_session_id = identity['windows_session_id']
         session.identity_integrity = identity['integrity']
         session.save(update_fields=['identity_sid', 'windows_session_id', 'identity_integrity'])
+        if session.grant_ttl_minutes is not None:
+            from .admin_terminal_grants import consolidate_inline_admin_auth_grant
+            consolidate_inline_admin_auth_grant(session)
+        create_audit_event(event_type='terminal.admin_authentication_succeeded',
+            title='Autenticação administrativa Windows validada',
+            description='credentials_and_elevated_process_confirmed', endpoint=session.endpoint,
+            actor_type=AuditEvent.ACTOR_USER, actor_name=session.operator.get_username(),
+            metadata={'session_id': str(session.pk), 'operator_id': str(session.operator_id),
+                'endpoint_uuid': str(session.endpoint_id), 'machine_id': session.machine_id,
+                'mode': 'admin_auth', 'result': 'accepted',
+                'duration_minutes': session.grant_ttl_minutes,
+                'identity_sid': identity['sid'], 'integrity': identity['integrity'],
+                'elevated': True})
     if session.consent_at:
         validate_identity(identity)
         if identity != operator_state(session)['identity']:
@@ -316,19 +462,23 @@ class TerminalOperatorView(PrivateTerminalView):
     def post(self, request, endpoint_id):
         try:
             require_control(request)
-            if (not isinstance(request.data, dict) or set(request.data) - {'type', 'protocol', 'mode'} or
+            if (not isinstance(request.data, dict) or set(request.data) - {'type', 'protocol', 'mode', 'authorization_minutes'} or
                     request.data.get('type') != 'request' or type(request.data.get('protocol')) is not int or request.data['protocol'] != 1):
                 raise ValueError('invalid_request')
             mode = request.data.get('mode', 'synthetic')
-            return Response(create_session(request.user, endpoint_id, mode, consent_required=mode == 'conpty'), status=201)
+            duration = request.data.get('authorization_minutes')
+            return Response(create_session(request.user, endpoint_id, mode,
+                consent_required=mode == 'conpty', authorization_minutes=duration), status=201)
         except PermissionError:
             # Record rejection metadata only; never tickets, payloads, or headers.
             create_audit_event(event_type='terminal.rejected', title='Terminal request rejected', description='authorization_denied',
                 actor_type=AuditEvent.ACTOR_USER, actor_name=request.user.get_username(), metadata={'endpoint_id': str(endpoint_id)})
             return Response({'error': 'terminal_forbidden'}, status=403)
+        except PermissionDenied:
+            return Response({'error': 'terminal_forbidden'}, status=403)
         except AgentMachine.DoesNotExist:
             return Response({'error': 'endpoint_not_found'}, status=404)
-        except (ValueError, IntegrityError, OperationalError):
+        except (ValueError, ValidationError, IntegrityError, OperationalError):
             return Response({'error': 'terminal_unavailable_or_invalid'}, status=409)
 
 

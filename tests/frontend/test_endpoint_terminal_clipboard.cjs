@@ -33,8 +33,13 @@ const nodes = {
     '[data-terminal-screen]': new Element(), '[data-terminal-notice]': new Element(),
     '[data-terminal-stage]': new Element(), '[data-terminal-context-menu]': new Element(),
     '[data-terminal-copy]': new Element(), '[data-terminal-paste]': new Element(),
-    '[data-terminal-paste-execute]': new Element(), '[name=csrfmiddlewaretoken]': Object.assign(new Element(), {value: 'csrf-test'}),
+    '[data-terminal-paste-execute]': new Element(), 'input[name="csrfmiddlewaretoken"]': Object.assign(new Element(), {value: 'csrf-test'}),
+    '[data-terminal-authorization-modal]': new Element(), '[data-terminal-authorization-form]': new Element(),
+    '[data-terminal-authorization-duration]': Object.assign(new Element(), {value: '30'}),
+    '[data-terminal-authorization-cancel]': new Element(),
 };
+nodes['[data-terminal-authorization-modal]'].hidden = true;
+nodes['[data-terminal-authorization-form]'].reportValidity = () => true;
 for (const selector of ['[data-terminal-copy]', '[data-terminal-paste]', '[data-terminal-paste-execute]']) nodes[selector].disabled = true;
 panel.querySelector = selector => nodes[selector] || null;
 const documentListeners = {};
@@ -117,11 +122,16 @@ function sentInput() {
     assert.match(template, /data-terminal-paste/);
     assert.match(template, /data-terminal-paste-execute/);
     assert.match(template, /Ctrl\+C interrompe o processo remoto/);
+    assert.match(template, /15 minutos/);
+    assert.match(template, /consentimento individual no Tray/);
     vm.runInNewContext(fs.readFileSync('static/js/endpoint_terminal.js', 'utf8'), context);
     assert.equal(nodes['[data-terminal-copy]'].disabled, true, 'clipboard actions stay disabled before authorization');
     await nodes['[data-terminal-start]'].click();
+    assert.equal(nodes['[data-terminal-authorization-modal]'].hidden, false, 'duration is chosen before grant/session creation');
+    await nodes['[data-terminal-authorization-form]'].emit('submit', {preventDefault(){}});
     await flush(); await flush();
     assert(socket, 'authorized ConPTY flow should create the existing WebSocket');
+    assert.equal(JSON.parse(requests.find(item => item.url === panel.dataset.requestUrl).options.body).authorization_minutes, 30);
     socket.onopen();
     socket.onmessage({data: JSON.stringify({type: 'ready', mode: 'conpty', execution: true,
         identity: {sid: 'S-1-5-21-1-2-3-1001', windows_session_id: 2, integrity: 8192, elevated: false}})});

@@ -209,6 +209,10 @@ async def reader(peer, link, receive, session_id=None):
         elif kind == 'windows_auth' and auth_pending:
             if not valid_windows_auth(event):
                 raise ProtocolError('invalid_windows_auth')
+            try:
+                await asyncio.wait_for(sync_to_async(control.begin_admin_auth_attempt)(session_id), CONTROL_SECONDS)
+            except asyncio.TimeoutError:
+                raise ProtocolError('control_timeout') from None
             link.auth_submitted = True
             other.enqueue(event=event)
             del event, text, message
@@ -218,9 +222,21 @@ async def reader(peer, link, receive, session_id=None):
                     raise ProtocolError('invalid_windows_auth_result')
             elif set(event) != {'type', 'result'} or event['result'] not in ('accepted', 'rejected'):
                 raise ProtocolError('invalid_windows_auth_result')
+            if event['result'] == 'rejected':
+                try:
+                    await asyncio.wait_for(sync_to_async(control.reject_admin_auth_attempt)(
+                        session_id, event.get('reason')), CONTROL_SECONDS)
+                except asyncio.TimeoutError:
+                    raise ProtocolError('control_timeout') from None
+            else:
+                try:
+                    await asyncio.wait_for(sync_to_async(control.accept_admin_auth_attempt)(
+                        session_id), CONTROL_SECONDS)
+                except asyncio.TimeoutError:
+                    raise ProtocolError('control_timeout') from None
             link.auth_completed = True
             other.enqueue(event=event)
-        elif kind == 'process_ready' and peer.role == 'agent' and link.mode in ('conpty', 'admin_auth') and link.transport_ready.is_set() and not link.ready.is_set() and (link.mode != 'admin_auth' or link.auth_submitted and not link.auth_completed):
+        elif kind == 'process_ready' and peer.role == 'agent' and link.mode in ('conpty', 'admin_auth') and link.transport_ready.is_set() and not link.ready.is_set() and (link.mode != 'admin_auth' or link.auth_submitted and link.auth_completed):
             legacy = {key: value for key, value in event.items() if key != 'identity'}
             if (legacy != {'type': 'process_ready', 'mode': link.mode, 'execution': True, 'non_system': True} or
                     event.get('execution') is not True or event.get('non_system') is not True):

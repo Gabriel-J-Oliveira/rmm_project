@@ -31,7 +31,11 @@ nodes['[data-terminal-context-menu]'].hidden = true;
 panel.nodes = nodes; panel.dataset = {url: '/session', endpoint: 'CS-LAB-01'};
 const form = new Element(), submit = new Element();
 form.elements = {password: new Element(), account: new Element(), csrfmiddlewaretoken: {value: 'csrf'}};
-form.nodes = {'[type=submit]': submit, '[data-windows-account]': form.elements.account, '[data-windows-password]': form.elements.password};
+const domain = new Element(), duration = new Element();
+domain.value = 'CONTROL'; duration.value = '30';
+form.nodes = {'[type=submit]': submit, '[data-windows-account]': form.elements.account,
+    '[data-windows-domain]': domain, '[data-admin-authorization-duration]': duration,
+    '[data-windows-password]': form.elements.password, 'input[name="csrfmiddlewaretoken"]': form.elements.csrfmiddlewaretoken};
 form.reportValidity = () => true; nodes.form = form;
 const open = new Element(), storage = new Map([
     ['nightowl.terminal.accounts.operator-1.endpoint-1', JSON.stringify(['legacy-user'])],
@@ -90,6 +94,11 @@ const context = {
 vm.runInNewContext(fs.readFileSync('static/js/terminal_admin_auth.js', 'utf8'), context);
 const source = fs.readFileSync('static/js/terminal_admin_auth.js', 'utf8');
 assert(!/localStorage\.setItem|sessionStorage|indexedDB/.test(source), 'terminal UI has no credential persistence path');
+for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_admin_grant.js',
+    'static/js/terminal_conpty_grant.js','static/js/endpoint_terminal.js']) {
+    const script = fs.readFileSync(filename, 'utf8');
+    assert(!/form\.elements\s*\.|form\.action\b/.test(script), `${filename} avoids named-form DOM clobbering`);
+}
 
 (async () => {
     assert.equal(storage.has('nightowl.terminal.accounts.operator-1.endpoint-1'), false, 'legacy terminal account key is removed');
@@ -98,6 +107,7 @@ assert(!/localStorage\.setItem|sessionStorage|indexedDB/.test(source), 'terminal
     assert.equal(nodes['[data-auth-modal]'].hidden, false, 'credentials open directly');
     assert.equal(form.elements.account.value, '');
     assert.equal(form.elements.password.value, '');
+    assert.equal(domain.value, 'CONTROL');
     assert.equal(nodes['[data-auth-principal]'].textContent, 'Identidade Windows: não informada');
     const identities = [
         ['gabriel.oliveira', 'gabriel.oliveira', 'CONTROL', 'CONTROL\\gabriel.oliveira'],
@@ -114,8 +124,11 @@ assert(!/localStorage\.setItem|sessionStorage|indexedDB/.test(source), 'terminal
         if (input === 'gabriel.oliveira') continue;
         form.elements.password.value = 'synthetic-secret';
         await form.listeners.submit({preventDefault(){}});
+        assert.equal(JSON.parse(calls.at(-1)[1].body).authorization_minutes, 30);
         ws.onopen();
         ws.onmessage({data: JSON.stringify({type: 'transport_ready', mode: 'admin_auth', execution: true})});
+        ws.onmessage({data: JSON.stringify({type: 'windows_auth_result', result: 'accepted'})});
+        assert.match(nodes['[data-auth-status]'].textContent, /confirmando a identidade do processo/);
         const identityMessage = JSON.parse(ws.sent.find(item => typeof item === 'string' && item.includes('windows_auth')));
         assert.deepEqual({account: identityMessage.account, domain: identityMessage.domain}, {account: expectedAccount, domain: expectedDomain});
         nodes['[data-cancel]'].click();
@@ -231,6 +244,7 @@ assert(!/localStorage\.setItem|sessionStorage|indexedDB/.test(source), 'terminal
     open.click(); form.elements.account.value = 'LAB\\Admin'; form.elements.password.value = 'system-token-secret';
     await form.listeners.submit({preventDefault(){}}); ws.onopen();
     ws.onmessage({data: JSON.stringify({type: 'transport_ready', mode: 'admin_auth', execution: true})});
+    ws.onmessage({data: JSON.stringify({type: 'windows_auth_result', result: 'accepted'})});
     ws.onmessage({data: JSON.stringify({type: 'ready', mode: 'admin_auth', execution: true,
         identity: {sid: 'S-1-5-18', integrity: 16384, elevated: true, windows_session_id: 0}})});
     assert.equal(nodes['[data-terminal-status]'].textContent, 'Falha na sessão', 'SYSTEM identity is rejected by the UI');

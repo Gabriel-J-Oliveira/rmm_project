@@ -5,7 +5,9 @@
 
     const form = panel.querySelector('form');
     const account = form.querySelector('[data-windows-account]');
+    const domain = form.querySelector('[data-windows-domain]');
     const password = form.querySelector('[data-windows-password]');
+    const authorizationDuration = form.querySelector('[data-admin-authorization-duration]');
     const submit = form.querySelector('[type=submit]');
     const authModal = panel.querySelector('[data-auth-modal]');
     const terminalModal = panel.querySelector('[data-terminal-modal]');
@@ -23,7 +25,9 @@
     const pasteButton = panel.querySelector('[data-terminal-paste]');
     const executeButton = panel.querySelector('[data-terminal-paste-execute]');
     const menuItems = [copyButton, pasteButton, executeButton];
-    const csrf = form.elements.csrfmiddlewaretoken.value;
+    const csrfInput = form.querySelector('input[name="csrfmiddlewaretoken"]');
+    if (!csrfInput) return;
+    const csrf = csrfInput.value;
     let socket = null, sessionId = null, generation = 0, terminal = null, fit = null, observer = null;
     let resizeTimer = null, credentialDraft = null, sent = 0n, received = 0n, pending = 0, totalInput = 0;
     let ready = false, menuIndex = 0, stageStartedAt = 0, authStartedAt = 0, sessionStartedAt = 0;
@@ -53,12 +57,13 @@
     }
     function openCredentials() {
         clearFields();
-        authStatus.textContent = 'Domínio padrão: CONTROL';
+        domain.value = 'CONTROL';
+        authStatus.textContent = 'Informe as credenciais Windows desta sessão.';
         updateAuthPrincipal();
         authModal.hidden = false;
         account.focus();
     }
-    function parseWindowsAccount(value) {
+    function parseWindowsAccount(value, selectedDomain) {
         const input = String(value || '').trim();
         if (!input || input.length > 256 || input.includes('\0')) throw new Error('account');
         if (input.includes('\\')) {
@@ -72,14 +77,17 @@
             return {account: input, domain: '', display: input};
         }
         if (/[\\/@\s]/.test(input)) throw new Error('account');
-        return {account: input, domain: 'CONTROL', display: `CONTROL\\${input}`};
+        const normalizedDomain = String(selectedDomain || '').trim();
+        if (!normalizedDomain || normalizedDomain.length > 255 || /[\\/@\s\u0000-\u001f]/.test(normalizedDomain)) throw new Error('domain');
+        return {account: input, domain: normalizedDomain, display: `${normalizedDomain}\\${input}`};
     }
     function updateAuthPrincipal() {
         if (!authPrincipal) return;
-        try { authPrincipal.textContent = `Será autenticado como: ${parseWindowsAccount(account.value).display}`; }
+        try { authPrincipal.textContent = `Será autenticado como: ${parseWindowsAccount(account.value, domain.value).display}`; }
         catch (_) { authPrincipal.textContent = account.value.trim() ? 'Formato de identidade Windows inválido.' : 'Identidade Windows: não informada'; }
     }
     account.addEventListener('input', updateAuthPrincipal);
+    domain.addEventListener('input', updateAuthPrincipal);
     document.querySelector('[data-terminal-open]')?.addEventListener('click', () => {
         if (terminalModal.hidden && authModal.hidden) openCredentials();
     });
@@ -109,6 +117,7 @@
     function clearFields() {
         account.value = '';
         password.value = '';
+        domain.value = 'CONTROL';
     }
     function finish(label, keepDialog = false, notify = true) {
         const wasReady = ready;
@@ -148,7 +157,7 @@
                 account.focus();
             }
         }
-        submit.disabled = account.disabled = password.disabled = false;
+        submit.disabled = account.disabled = domain.disabled = password.disabled = authorizationDuration.disabled = false;
     }
 
     function closeMenu(restoreFocus = false) {
@@ -287,14 +296,14 @@
         if (submit.disabled || authModal.hidden || !form.reportValidity()) return;
         if (location.protocol !== 'https:' && location.hostname !== '127.0.0.1') { finish('Conexão segura necessária', true, false); return; }
         let parsedAccount;
-        try { parsedAccount = parseWindowsAccount(account.value); }
+        try { parsedAccount = parseWindowsAccount(account.value, domain.value); }
         catch (_) { authStatus.textContent = 'Formato de usuário Windows inválido.'; password.value = ''; return; }
         credentialDraft = {account: parsedAccount.account, domain: parsedAccount.domain, password: password.value};
         parsedAccount = null;
         clearFields();
         const gen = ++generation;
         sessionStartedAt = performance.now();
-        submit.disabled = account.disabled = password.disabled = true;
+        submit.disabled = account.disabled = domain.disabled = password.disabled = authorizationDuration.disabled = true;
         authStatus.textContent = 'Solicitando conexão';
         identity.textContent = 'Identidade Windows ainda não confirmada';
         identityTechnical.textContent = '';
@@ -303,7 +312,8 @@
         try {
             const response = await fetch(panel.dataset.url, {method: 'POST', credentials: 'same-origin', cache: 'no-store',
                 headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrf},
-                body: JSON.stringify({type: 'request', protocol: 1, mode: 'admin_auth'})});
+                body: JSON.stringify({type: 'request', protocol: 1, mode: 'admin_auth',
+                    authorization_minutes: Number(authorizationDuration.value)})});
             if (!response.ok) throw new Error('request');
             const info = await response.json();
             if (gen !== generation) { cancelSession(info.session_id); return; }
@@ -349,6 +359,10 @@
                         authStartedAt = performance.now();
                         metric('transport_ready_to_credentials_sent', transportReadyAt);
                     } else if (value.type === 'windows_auth_result') {
+                        if (value.result === 'accepted' && value.reason === undefined) {
+                            authStatus.textContent = 'Credenciais Windows aceitas; confirmando a identidade do processo.';
+                            return;
+                        }
                         if (value.result !== 'rejected' || value.reason !== undefined && !['credentials_rejected', 'administrator_required'].includes(value.reason)) throw new Error('auth_result');
                         const message = value.reason === 'administrator_required' ?
                             'Credenciais válidas, mas a conta não recebeu token administrativo elevado. Verifique grupos e políticas do Windows; o NightOwl não eleva a conta.' :

@@ -3976,16 +3976,26 @@ def endpoint_detail(request, pk):
         from agents.models import AdminTerminalAccessGrant
         admin_grant = AdminTerminalAccessGrant.objects.filter(operator=request.user, endpoint=endpoint,
             enabled=True, machine_id=endpoint.machine_id).first()
+        admin_grant_revoked = AdminTerminalAccessGrant.objects.filter(
+            operator=request.user, endpoint=endpoint, enabled=False).exists()
+        inline_admin_scope = (pilot_terminal and endpoint.pk == PILOT_ENDPOINT_ID and
+            str(endpoint.machine_id or '').casefold() == PILOT_MACHINE_ID.casefold() and
+            not admin_grant_revoked and
+            str(request.user.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold())
+        admin_grant_current = bool(admin_grant and
+            (not settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY if admin_grant.expires_at is None
+             else admin_grant.expires_at > timezone.now()))
         if not terminal_enabled():
             context['terminal_admin_auth_unavailable_reason'] = 'Terminal remoto ou modo de processo único está desativado no backend.'
         elif not endpoint.is_active or endpoint.has_terminal_lifecycle:
             context['terminal_admin_auth_unavailable_reason'] = 'Endpoint inativo ou em ciclo de vida terminal.'
         elif not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1:
             context['terminal_admin_auth_unavailable_reason'] = 'A identidade do endpoint não está confirmada como única.'
-        elif not is_nightowl_technical_user(request.user) or not has_explicit_admin_permission(request.user):
+        elif not is_nightowl_technical_user(request.user) or not has_explicit_admin_permission(request.user, 'open_admin_terminalsession'):
             context['terminal_admin_auth_unavailable_reason'] = 'Seu usuário não possui autorização RBAC para terminal administrativo.'
-        elif not admin_grant or ((settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY or admin_grant.expires_at is not None)
-                and (not admin_grant.expires_at or admin_grant.expires_at <= timezone.now())):
+        elif admin_grant_revoked:
+            context['terminal_admin_auth_unavailable_reason'] = 'A autorização administrativa foi revogada e exige restauração administrativa.'
+        elif not admin_grant_current and not inline_admin_scope:
             context['terminal_admin_auth_unavailable_reason'] = 'Não existe grant administrativo vigente para este operador e endpoint.'
         elif not internal_capability(endpoint, 'remote_terminal_transport:1'):
             context['terminal_admin_auth_unavailable_reason'] = 'O heartbeat recente não confirmou remote_terminal_transport:1.'
@@ -3994,7 +4004,8 @@ def endpoint_detail(request, pk):
         else:
             try:
                 authorize_terminal(request.user, endpoint, 'admin_auth')
-                validate_terminal_mode(request.user, endpoint, 'admin_auth')
+                validate_terminal_mode(request.user, endpoint, 'admin_auth',
+                    inline_authorization=inline_admin_scope)
                 context['terminal_admin_auth_available'] = True
             except (ValueError, PermissionError):
                 context['terminal_admin_auth_unavailable_reason'] = 'Outro requisito de autorização administrativa não foi atendido.'
@@ -4011,24 +4022,33 @@ def endpoint_detail(request, pk):
         from agents.internal_jobs import internal_capability
         from agents.models import TerminalAccessGrant
         grant = TerminalAccessGrant.objects.filter(operator=request.user, endpoint=endpoint).first()
+        grant_current = bool(grant and grant.enabled and grant.allow_conpty and grant.expires_at and
+            grant.expires_at > timezone.now())
+        from agents.assisted_terminal_grants import can_issue_inline_assisted_grant
+        inline_conpty_scope = can_issue_inline_assisted_grant(request.user, endpoint.pk)
         if not endpoint.is_active or endpoint.has_terminal_lifecycle:
             context['terminal_conpty_unavailable_reason'] = 'Endpoint inativo ou em ciclo de vida terminal.'
         elif not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1:
             context['terminal_conpty_unavailable_reason'] = 'A identidade do endpoint não está confirmada como única.'
-        elif not is_nightowl_technical_user(request.user) or not request.user.has_perm('agents.open_terminalsession'):
+        elif (not is_nightowl_technical_user(request.user) or
+              not has_explicit_admin_permission(request.user, 'open_terminalsession')):
             context['terminal_conpty_unavailable_reason'] = 'Seu usuário não tem autorização RBAC para terminal assistido.'
-        elif not grant or not grant.enabled or not grant.allow_conpty:
-            context['terminal_conpty_unavailable_reason'] = 'Não existe autorização ConPTY ativa para este operador e endpoint.'
-        elif not grant.expires_at or grant.expires_at <= timezone.now():
-            context['terminal_conpty_unavailable_reason'] = 'A autorização ConPTY expirou; solicite renovação auditada.'
+        elif grant and not grant.enabled:
+            context['terminal_conpty_unavailable_reason'] = 'A autorização ConPTY foi revogada e exige restauração administrativa.'
+        elif grant and grant.allow_admin_auth:
+            context['terminal_conpty_unavailable_reason'] = 'A autorização existente mistura modos; solicite revisão administrativa.'
+        elif not grant_current and not inline_conpty_scope:
+            context['terminal_conpty_unavailable_reason'] = 'Este operador não está no escopo de autorização inline do piloto.'
         elif not internal_capability(endpoint, 'remote_terminal_transport:1'):
             context['terminal_conpty_unavailable_reason'] = 'O heartbeat recente não confirmou remote_terminal_transport:1.'
         elif not internal_capability(endpoint, 'remote_terminal_conpty:1'):
             context['terminal_conpty_unavailable_reason'] = 'O heartbeat recente não confirmou remote_terminal_conpty:1.'
         else:
             try:
-                authorize_terminal(request.user, endpoint)
-                validate_terminal_mode(request.user, endpoint, 'conpty')
+                use_inline_authorization = not grant_current
+                authorize_terminal(request.user, endpoint, 'conpty', inline_authorization=use_inline_authorization)
+                validate_terminal_mode(request.user, endpoint, 'conpty',
+                    inline_authorization=use_inline_authorization)
                 context['terminal_available'] = True
             except (ValueError, PermissionError):
                 context['terminal_conpty_unavailable_reason'] = 'Outro requisito de autorização do terminal não foi atendido.'

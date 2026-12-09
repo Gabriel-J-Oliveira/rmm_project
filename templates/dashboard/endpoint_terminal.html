@@ -4,6 +4,22 @@
         <div class="terminal-actions"><button type="button" data-terminal-start disabled>Solicitar sessão</button><button type="button" data-terminal-stop disabled>Encerrar</button></div>
     </header>
     <form hidden>{% csrf_token %}</form>
+    <div class="install-credential-overlay" data-terminal-authorization-modal hidden>
+        <section class="install-credential-modal" role="dialog" aria-modal="true" aria-labelledby="terminal-authorization-title">
+            <h2 id="terminal-authorization-title">Autorizar terminal assistido</h2>
+            <p class="install-muted">A autorização temporária dura o período selecionado. Cada conexão ainda exige consentimento individual no Tray.</p>
+            <form data-terminal-authorization-form>
+                <label>Duração da autorização
+                    <select data-terminal-authorization-duration required>
+                        <option value="15">15 minutos</option>
+                        <option value="30" selected>30 minutos</option>
+                        <option value="60">60 minutos</option>
+                    </select>
+                </label>
+                <footer><button type="button" data-terminal-authorization-cancel>Cancelar</button><button class="install-button install-primary" type="submit">Continuar</button></footer>
+            </form>
+        </section>
+    </div>
     <div class="terminal-status" role="status" aria-live="polite"><strong data-terminal-state>Aguardando autorização</strong><span data-terminal-identity>Identidade ainda não confirmada</span></div>
     <div class="terminal-stage" data-terminal-stage>
         <div class="terminal-screen" data-terminal-screen aria-label="Terminal PowerShell" aria-describedby="terminal-clipboard-help" hidden></div>

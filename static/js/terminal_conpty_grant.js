@@ -10,14 +10,14 @@
         const action = event.submitter?.value;
         if (!['grant', 'revoke'].includes(action)) return;
         const values = Object.fromEntries(new FormData(form));
-        const data = {action, machine_id: values.machine_id, reason: values.reason,
-            approval_ref: values.approval_ref};
+        const data = {action, machine_id: values.machine_id,
+            reason: values.reason, approval_ref: values.approval_ref};
         if (action === 'grant') data.ttl_minutes = Number(values.ttl_minutes);
         if (action === 'revoke' && !window.confirm('Revogar ConPTY e encerrar as sessões assistidas deste operador?')) return;
         submitters.forEach(button => { button.disabled = true; });
         feedback.textContent = '';
         try {
-            const response = await fetch(form.action, {method: 'POST', credentials: 'same-origin',
+            const response = await fetch(form.getAttribute('action'), {method: 'POST', credentials: 'same-origin',
                 headers: {'Content-Type': 'application/json', 'X-CSRFToken': values.csrfmiddlewaretoken},
                 body: JSON.stringify(data)});
             const result = await response.json();
@@ -34,8 +34,8 @@
                 state.textContent = 'Autorização ConPTY revogada.';
                 feedback.textContent = `${result.closed_sessions} sessão(ões) assistida(s) encerrada(s).`;
             }
-            form.elements.reason.value = '';
-            form.elements.approval_ref.value = '';
+            form.querySelector('[name="reason"]').value = '';
+            form.querySelector('[name="approval_ref"]').value = '';
         } catch (_) {
             feedback.textContent = 'Não foi possível confirmar a operação. Consulte o estado do grant antes de tentar novamente.';
         } finally {
