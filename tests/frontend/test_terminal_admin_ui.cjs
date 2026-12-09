@@ -28,7 +28,7 @@ nodes['[data-auth-modal]'].hidden = true;
 nodes['[data-terminal-modal]'].hidden = true;
 nodes['[data-screen]'].hidden = true;
 nodes['[data-terminal-context-menu]'].hidden = true;
-panel.nodes = nodes; panel.dataset = {url: '/session', endpoint: 'CS-LAB-01'};
+panel.nodes = nodes; panel.dataset = {url: '/session', endpoint: 'CS-LAB-01', inlineAuthorization: 'true'};
 const form = new Element(), submit = new Element();
 form.elements = {password: new Element(), account: new Element(), csrfmiddlewaretoken: {value: 'csrf'}};
 const domain = new Element(), duration = new Element();

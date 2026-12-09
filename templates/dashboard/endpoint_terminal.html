@@ -1,4 +1,4 @@
-<article class="endpoint-terminal" data-terminal-panel data-request-url="{% url 'terminal-session-request' endpoint.pk %}">
+<article class="endpoint-terminal" data-terminal-panel data-request-url="{% url 'terminal-session-request' endpoint.pk %}" data-inline-authorization="{{ terminal_conpty_inline_authorization|yesno:'true,false' }}">
     <header class="terminal-header">
         <div><h2>Terminal remoto</h2><p>PowerShell com autorização e consentimento local. A sessão não usa privilégios administrativos.</p></div>
         <div class="terminal-actions"><button type="button" data-terminal-start disabled>Solicitar sessão</button><button type="button" data-terminal-stop disabled>Encerrar</button></div>

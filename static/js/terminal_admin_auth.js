@@ -8,6 +8,7 @@
     const domain = form.querySelector('[data-windows-domain]');
     const password = form.querySelector('[data-windows-password]');
     const authorizationDuration = form.querySelector('[data-admin-authorization-duration]');
+    const inlineAuthorization = panel.dataset.inlineAuthorization === 'true';
     const submit = form.querySelector('[type=submit]');
     const authModal = panel.querySelector('[data-auth-modal]');
     const terminalModal = panel.querySelector('[data-terminal-modal]');
@@ -303,17 +304,18 @@
         clearFields();
         const gen = ++generation;
         sessionStartedAt = performance.now();
-        submit.disabled = account.disabled = domain.disabled = password.disabled = authorizationDuration.disabled = true;
+        submit.disabled = account.disabled = domain.disabled = password.disabled = true;
+        if (authorizationDuration) authorizationDuration.disabled = true;
         authStatus.textContent = 'Solicitando conexão';
         identity.textContent = 'Identidade Windows ainda não confirmada';
         identityTechnical.textContent = '';
         identityTechnical.hidden = true;
         setState('Solicitando conexão', 'pending');
         try {
+            const payload = {type: 'request', protocol: 1, mode: 'admin_auth'};
+            if (inlineAuthorization) payload.authorization_minutes = Number(authorizationDuration.value);
             const response = await fetch(panel.dataset.url, {method: 'POST', credentials: 'same-origin', cache: 'no-store',
-                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrf},
-                body: JSON.stringify({type: 'request', protocol: 1, mode: 'admin_auth',
-                    authorization_minutes: Number(authorizationDuration.value)})});
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrf}, body: JSON.stringify(payload)});
             if (!response.ok) throw new Error('request');
             const info = await response.json();
             if (gen !== generation) { cancelSession(info.session_id); return; }

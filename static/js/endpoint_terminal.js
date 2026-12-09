@@ -247,6 +247,10 @@
         } catch (_) { if (gen===generation) end('Erro de autorização'); }
     }
     function openAuthorizationDialog() {
+        if (panel.dataset.inlineAuthorization !== 'true') {
+            submitAuthorization(null);
+            return;
+        }
         authorizationModal.hidden = false;
         authorizationDuration.focus();
     }
@@ -254,11 +258,8 @@
         authorizationModal.hidden = true;
     }
     panel.querySelector('[data-terminal-authorization-cancel]').addEventListener('click', closeAuthorizationDialog);
-    authorizationForm.addEventListener('submit', async event => {
-        event.preventDefault();
-        if (!authorizationForm.reportValidity()) return;
-        const minutes = Number(authorizationDuration.value);
-        if (![15,30,60].includes(minutes)) return;
+    async function submitAuthorization(minutes) {
+        if (minutes !== null && ![15,30,60].includes(minutes)) return;
         closeAuthorizationDialog();
         const taskPanel = document.querySelector('[data-endpoint-tab-panel="tasks"]');
         if (taskPanel?.hidden) document.querySelector('[data-endpoint-tab="tasks"]')?.click();
@@ -267,11 +268,18 @@
         start.disabled=true; stop.disabled=false; show('Aguardando autorização');
         const gen=++generation, at=performance.now();
         try {
-            const value = await request(panel.dataset.requestUrl,{type:'request',protocol:1,mode:'conpty',authorization_minutes:minutes});
+            const payload = {type:'request',protocol:1,mode:'conpty'};
+            if (minutes !== null) payload.authorization_minutes = minutes;
+            const value = await request(panel.dataset.requestUrl,payload);
             if (gen !== generation) { cancel(value.session_id); return; }
             session=value; metric('request_to_authorized',performance.now()-at);
             show('Aguardando consentimento'); poll(gen);
         } catch (_) { if(gen===generation) end('Erro de autorização'); }
+    }
+    authorizationForm.addEventListener('submit', event => {
+        event.preventDefault();
+        if (!authorizationForm.reportValidity()) return;
+        submitAuthorization(Number(authorizationDuration.value));
     });
     start.addEventListener('click', openAuthorizationDialog);
     stop.addEventListener('click',() => end('Encerrado'));

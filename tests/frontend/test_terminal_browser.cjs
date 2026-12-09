@@ -39,8 +39,13 @@ let phase='launch';
         await call('Page.navigate',{url:server+process.env.NIGHTOWL_TEST_ENDPOINT_PATH});
         await until(`document.readyState==='complete' && !!document.querySelector('[data-terminal-start]:not(:disabled)')`);
         assert(await evaluate(`!Array.from(document.scripts).some(s=>s.src && new URL(s.src).origin!==location.origin)`));
+        async function requestSession() {
+            await evaluate(`document.querySelector('[data-terminal-start]').click()`);
+            await until(`!document.querySelector('[data-terminal-authorization-modal]').hidden`);
+            await evaluate(`document.querySelector('[data-terminal-authorization-duration]').value='15';document.querySelector('[data-terminal-authorization-form] button[type="submit"]').click()`);
+        }
         phase='request_and_consent';
-        await evaluate(`document.querySelector('[data-terminal-start]').click()`);
+        await requestSession();
         try {await until(`document.querySelector('[data-terminal-state]').textContent==='Conectado'`,45000);}
         catch(error) {
             console.log('TERMINAL_BROWSER_STATE='+JSON.stringify({state:await evaluate(`document.querySelector('[data-terminal-state]').textContent`),
@@ -109,7 +114,7 @@ let phase='launch';
         const firstId=metrics.find(m=>m.stage==='request_to_authorized')?.session_id;
         phase='fresh_session';
         await sleep(1000);
-        await evaluate(`document.querySelector('[data-terminal-start]').click()`);
+        await requestSession();
         await until(`document.querySelector('[data-terminal-state]').textContent==='Conectado'`,45000);
         const ids=await evaluate(`window.__terminalMetrics.filter(m=>m.stage==='request_to_authorized').map(m=>m.session_id)`);
         assert(ids.length===2 && ids[1]!==firstId,'Reconnect must request a fresh session and consent');

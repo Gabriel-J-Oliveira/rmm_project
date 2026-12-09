@@ -80,7 +80,7 @@ def authorize(operator, endpoint, mode=None, *, inline_authorization=False):
         if mode == 'admin_auth' else operator.has_perm('agents.open_terminalsession'))
     if (not operator.is_active or not is_nightowl_technical_user(operator) or
             not has_mode_permission or
-            (mode == 'conpty' and not inline_authorization and not TerminalAccessGrant.objects.filter(operator=operator,
+            (mode != 'admin_auth' and not inline_authorization and not TerminalAccessGrant.objects.filter(operator=operator,
                 endpoint=endpoint, enabled=True, expires_at__gt=timezone.now()).exists())):
         raise PermissionError('terminal_forbidden')
     if (not endpoint.is_active or endpoint.has_terminal_lifecycle or not endpoint.machine_id or

@@ -3946,7 +3946,9 @@ def endpoint_detail(request, pk):
     from agents.terminal_sessions import authorize as authorize_terminal, validate_mode as validate_terminal_mode, enabled as terminal_enabled
     from agents.internal_jobs import internal_capability
     context['terminal_available'] = False
+    context['terminal_conpty_inline_authorization'] = False
     context['terminal_admin_auth_available'] = False
+    context['terminal_admin_inline_authorization'] = False
     context['terminal_unavailable_reason'] = ''
     context['terminal_admin_auth_unavailable_reason'] = ''
     context['terminal_conpty_unavailable_reason'] = ''
@@ -3982,6 +3984,7 @@ def endpoint_detail(request, pk):
             str(endpoint.machine_id or '').casefold() == PILOT_MACHINE_ID.casefold() and
             not admin_grant_revoked and
             str(request.user.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold())
+        context['terminal_admin_inline_authorization'] = bool(inline_admin_scope)
         admin_grant_current = bool(admin_grant and
             (not settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY if admin_grant.expires_at is None
              else admin_grant.expires_at > timezone.now()))
@@ -4026,6 +4029,7 @@ def endpoint_detail(request, pk):
             grant.expires_at > timezone.now())
         from agents.assisted_terminal_grants import can_issue_inline_assisted_grant
         inline_conpty_scope = can_issue_inline_assisted_grant(request.user, endpoint.pk)
+        context['terminal_conpty_inline_authorization'] = bool(inline_conpty_scope)
         if not endpoint.is_active or endpoint.has_terminal_lifecycle:
             context['terminal_conpty_unavailable_reason'] = 'Endpoint inativo ou em ciclo de vida terminal.'
         elif not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1:

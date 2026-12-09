@@ -26,7 +26,7 @@ class Element {
 }
 
 const panel = new Element();
-panel.dataset.requestUrl = '/terminal/request/endpoint/';
+panel.dataset.requestUrl = '/terminal/request/endpoint/'; panel.dataset.inlineAuthorization = 'true';
 const nodes = {
     '[data-terminal-start]': new Element(), '[data-terminal-stop]': new Element(),
     '[data-terminal-state]': new Element(), '[data-terminal-identity]': new Element(),
