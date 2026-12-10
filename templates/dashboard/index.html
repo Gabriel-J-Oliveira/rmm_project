@@ -31,9 +31,6 @@
             <div class="pulse-header__actions">
                 <button type="button" class="pulse-btn" data-pulse-refresh><i data-lucide="refresh-cw"></i>Atualizar</button>
                 <button type="button" class="pulse-btn pulse-btn-primary" data-pulse-noc><i data-lucide="radio-tower"></i>Modo NOC</button>
-                <button type="button" class="pulse-icon-btn" data-pulse-toast="Visoes salvas chegam na proxima fase." aria-label="Filtros e visao">
-                    <i data-lucide="sliders-horizontal"></i>
-                </button>
             </div>
         </div>
     </header>
@@ -98,7 +95,6 @@
                             <a href="{% url 'endpoint-detail' item.endpoint.id %}"><i data-lucide="external-link"></i>Abrir endpoint</a>
                             <a href="{% url 'tickets:create' %}?endpoint={{ item.endpoint.id }}"><i data-lucide="ticket"></i>Criar chamado</a>
                             <a href="{% url 'alerts-list' %}?q={{ item.endpoint.hostname }}"><i data-lucide="bell"></i>Ver alerta</a>
-                            <button type="button" data-pulse-toast="Verificação disparada para {{ item.endpoint.hostname }}."><i data-lucide="scan-line"></i>Verificar</button>
                         </div>
                     </article>
                     {% empty %}
@@ -357,8 +353,6 @@
             <div class="pulse-drawer-actions">
                 <a data-drawer-url href="#"><i data-lucide="external-link"></i>Abrir endpoint</a>
                 <a data-drawer-ticket href="{% url 'tickets:create' %}"><i data-lucide="ticket"></i>Criar chamado</a>
-                <button type="button" data-pulse-toast="Ping enviado para o endpoint selecionado."><i data-lucide="terminal"></i>Ping</button>
-                <button type="button" data-pulse-toast="Inventário forçado em modo preview."><i data-lucide="refresh-ccw"></i>Forçar inventário</button>
             </div>
         </div>
     </aside>
@@ -528,9 +522,6 @@
         root.classList.toggle("is-noc-mode");
         event.currentTarget.classList.toggle("is-active", root.classList.contains("is-noc-mode"));
         toast(root.classList.contains("is-noc-mode") ? "Modo NOC ativado." : "Modo NOC desativado.");
-    });
-    root.querySelectorAll("[data-pulse-toast]").forEach((button) => {
-        button.addEventListener("click", () => toast(button.dataset.pulseToast || "Ação registrada."));
     });
     root.querySelector("[data-pulse-drawer-close]")?.addEventListener("click", closeDrawer);
     backdrop?.addEventListener("click", closeDrawer);

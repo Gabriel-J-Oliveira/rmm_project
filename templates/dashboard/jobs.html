@@ -24,7 +24,6 @@
             <span class="auto-refresh-chip module-badge"><i data-lucide="plug-zap"></i>Jobs persistidos</span>
             <span class="ops-chip"><i data-lucide="satellite"></i>&Uacute;ltima leitura <strong data-operational-opened-at>--</strong></span>
             <span class="ops-chip"><i data-lucide="clock-3"></i>Idade <strong data-operational-age>agora</strong></span>
-            <span class="ops-chip"><i data-lucide="sparkles"></i>Novo desde abertura <strong data-operational-new-count>0</strong></span>
             <span class="ops-chip ops-command-hint"><kbd>Ctrl</kbd><kbd>K</kbd></span>
             <button type="button" class="refresh-button" data-jobs-refresh><i data-lucide="refresh-cw"></i>Atualizar</button>
         </div>
@@ -32,71 +31,11 @@
 
     <nav class="jobs-module-tabs" aria-label="Modos de tarefas">
         <button type="button" data-task-tab="automations"><i data-lucide="calendar-days"></i>Agendamentos</button>
-        <button disabled title="Preview nao operacional nesta entrega" type="button" data-task-tab="list"><i data-lucide="list-checks"></i>Lista (preview)</button>
         <button type="button" data-task-tab="jobs"><i data-lucide="terminal-square"></i>Jobs t&eacute;cnicos</button>
         <button type="button" data-task-tab="installations"><i data-lucide="hard-drive-download"></i>Instalações <span id="install-active-count" hidden></span></button>
-        <button disabled title="Preview nao operacional nesta entrega" type="button" data-task-tab="templates"><i data-lucide="clipboard-list"></i>Modelos (preview)</button>
     </nav>
 
     {% include 'dashboard/job_automations.html' %}
-
-    <section class="jobs-tab-panel is-active" data-task-tab-panel="agenda">
-        <section class="panel operational-calendar-panel">
-            <div class="jobs-calendar-toolbar">
-                <div>
-                    <h2><i data-lucide="calendar-days"></i>Agenda operacional</h2>
-                    <p>Tarefas humanas, prazos e rotinas vinculadas a chamados/endpoints.</p>
-                </div>
-                <div class="jobs-calendar-actions">
-                    <button type="button" data-calendar-prev><i data-lucide="chevron-left"></i></button>
-                    <strong data-calendar-label>--</strong>
-                    <button type="button" data-calendar-next><i data-lucide="chevron-right"></i></button>
-                    <button type="button" data-calendar-today>Hoje</button>
-                </div>
-            </div>
-            <div class="jobs-calendar-grid" data-task-calendar></div>
-        </section>
-    </section>
-
-    <section class="jobs-tab-panel" data-task-tab-panel="list" hidden>
-        <section class="panel command-filter-panel jobs-task-filter-panel">
-            <form class="endpoint-filters jobs-task-filters" data-task-filter-form>
-                <label class="filter-field filter-search">
-                    <span><i data-lucide="search"></i>Busca</span>
-                    <input type="search" name="q" data-task-filter="q" placeholder="T&iacute;tulo, respons&aacute;vel, categoria, usu&aacute;rio ou local">
-                </label>
-                <label class="filter-field"><span>Status</span><select data-task-filter="status"><option value="">Todos</option><option value="open">Aberta</option><option value="scheduled">Agendada</option><option value="in_progress">Em andamento</option><option value="waiting">Aguardando</option><option value="done">Conclu&iacute;da</option><option value="cancelled">Cancelada</option></select></label>
-                <label class="filter-field"><span>Respons&aacute;vel</span><select data-task-filter="responsible"><option value="">Todos</option></select></label>
-                <label class="filter-field"><span>Prioridade</span><select data-task-filter="priority"><option value="">Todas</option><option value="low">Baixa</option><option value="normal">Normal</option><option value="high">Alta</option><option value="critical">Cr&iacute;tica</option></select></label>
-                <label class="filter-field"><span>Categoria</span><select data-task-filter="category"><option value="">Todas</option><option value="support">Suporte</option><option value="maintenance">Manuten&ccedil;&atilde;o</option><option value="security">Seguran&ccedil;a</option><option value="inventory">Invent&aacute;rio</option><option value="onboarding">Onboarding</option><option value="offboarding">Offboarding</option><option value="change">Mudan&ccedil;a</option></select></label>
-                <label class="filter-field"><span>Vencimento</span><select data-task-filter="due"><option value="">Todos</option><option value="today">Hoje</option><option value="overdue">Atrasadas</option><option value="week">Esta semana</option></select></label>
-                <div class="filter-actions">
-                    <button type="submit"><i data-lucide="filter"></i>Filtrar</button>
-                    <button type="button" data-task-clear><i data-lucide="x-circle"></i>Limpar</button>
-                    <button type="button" data-task-new><i data-lucide="plus"></i>Nova tarefa</button>
-                </div>
-            </form>
-            <div class="ops-filter-summary">
-                <span><i data-lucide="funnel"></i><strong data-task-filtered-count>0</strong> tarefas humanas exibidas</span>
-                <span>Mock central: <code>getOperationalTasks()</code></span>
-            </div>
-        </section>
-
-        <section class="panel jobs-table-panel operational-task-list-panel">
-            <div class="section-heading">
-                <div>
-                    <h2>Lista operacional</h2>
-                    <p>Agenda, prazos, checklist e v&iacute;nculos de atendimento.</p>
-                </div>
-            </div>
-            <div class="table-wrap jobs-table-wrap">
-                <table class="endpoint-table jobs-table operational-task-table">
-                    <thead><tr><th>Status</th><th>Prazo</th><th>T&iacute;tulo</th><th>Respons&aacute;vel</th><th>Prioridade</th><th>Categoria</th><th>Checklist</th><th>V&iacute;nculos</th><th>A&ccedil;&otilde;es</th></tr></thead>
-                    <tbody data-task-list-body><tr><td colspan="9" class="empty-state endpoint-empty">Carregando tarefas operacionais...</td></tr></tbody>
-                </table>
-            </div>
-        </section>
-    </section>
 
     <section class="jobs-tab-panel" data-task-tab-panel="jobs" hidden>
     <section class="metric-grid jobs-metrics" aria-label="Resumo de jobs t&eacute;cnicos">
@@ -214,96 +153,6 @@
 
     {% include 'dashboard/_install_batches.html' %}
 
-    <section class="jobs-tab-panel" data-task-tab-panel="templates" hidden>
-        <section class="panel task-template-panel">
-            <div class="section-heading">
-                <div>
-                    <h2>Modelos de tarefa</h2>
-                    <p>Checklists operacionais reutiliz&aacute;veis para rotinas comuns.</p>
-                </div>
-            </div>
-            <div class="task-template-grid" data-task-template-grid></div>
-        </section>
-    </section>
-
-    <div class="event-drawer-backdrop jobs-drawer-backdrop" data-task-drawer-backdrop hidden></div>
-    <aside class="event-drawer jobs-drawer task-drawer" data-task-drawer aria-hidden="true">
-        <header>
-            <div>
-                <span data-task-drawer-kicker>Tarefa operacional</span>
-                <h2 data-task-drawer-title>Nova tarefa</h2>
-                <p data-task-drawer-subtitle>Agenda, checklist e v&iacute;nculos</p>
-            </div>
-            <button type="button" data-task-drawer-close aria-label="Fechar"><i data-lucide="x"></i></button>
-        </header>
-        <div class="event-drawer-body">
-            <form data-task-form class="task-drawer-form">
-                <input type="hidden" name="id" data-task-field="id">
-                <section>
-                    <h3>Dados principais</h3>
-                    <label><span>T&iacute;tulo</span><input type="text" name="title" data-task-field="title" required></label>
-                    <label><span>Descri&ccedil;&atilde;o</span><textarea name="description" data-task-field="description" rows="4"></textarea></label>
-                    <div class="task-form-grid">
-                        <label><span>Status</span><select name="status" data-task-field="status"><option value="open">Aberta</option><option value="scheduled">Agendada</option><option value="in_progress">Em andamento</option><option value="waiting">Aguardando</option><option value="done">Conclu&iacute;da</option><option value="cancelled">Cancelada</option></select></label>
-                        <label><span>Prioridade</span><select name="priority" data-task-field="priority"><option value="low">Baixa</option><option value="normal">Normal</option><option value="high">Alta</option><option value="critical">Cr&iacute;tica</option></select></label>
-                        <label><span>Categoria</span><select name="category" data-task-field="category"><option value="support">Suporte</option><option value="maintenance">Manuten&ccedil;&atilde;o</option><option value="security">Seguran&ccedil;a</option><option value="inventory">Invent&aacute;rio</option><option value="onboarding">Onboarding</option><option value="offboarding">Offboarding</option><option value="change">Mudan&ccedil;a</option></select></label>
-                        <label><span>Respons&aacute;vel</span><input type="text" name="responsible" data-task-field="responsible"></label>
-                    </div>
-                    <div class="task-form-grid">
-                        <label><span>In&iacute;cio</span><input type="datetime-local" name="startAt" data-task-field="startAt"></label>
-                        <label><span>Prazo</span><input type="datetime-local" name="dueAt" data-task-field="dueAt"></label>
-                    </div>
-                </section>
-                <section>
-                    <h3>V&iacute;nculos</h3>
-                    <div class="task-form-grid">
-                        <label><span>Chamado</span><input type="text" name="linkedTicketId" data-task-field="linkedTicketId" placeholder="T-1048 ou #1048"></label>
-                        <label><span>Endpoint</span><select name="linkedEndpointId" data-task-field="linkedEndpointId"><option value="">Nenhum</option></select></label>
-                        <label><span>Usu&aacute;rio relacionado</span><input type="text" name="linkedUser" data-task-field="linkedUser"></label>
-                        <label><span>Local / mesa</span><input type="text" name="location" data-task-field="location"></label>
-                    </div>
-                    <div class="task-link-summary" data-task-link-summary></div>
-                    <div class="event-drawer-actions task-link-actions">
-                        <button type="button" data-task-link-ticket><i data-lucide="ticket"></i>Vincular chamado</button>
-                        <button type="button" data-task-open-ticket><i data-lucide="external-link"></i>Abrir chamado</button>
-                        <button type="button" data-task-open-endpoint><i data-lucide="monitor"></i>Abrir endpoint</button>
-                        <button type="button" data-task-open-alerts><i data-lucide="alert-triangle"></i>Ver alertas</button>
-                        <button type="button" data-task-open-events><i data-lucide="history"></i>Ver eventos</button>
-                    </div>
-                </section>
-                <section>
-                    <h3>Jobs vinculados</h3>
-                    <div class="task-linked-jobs" data-task-linked-jobs></div>
-                    <div class="task-job-options">
-                        <button type="button" data-task-create-job-type="force_inventory"><i data-lucide="package-search"></i>For&ccedil;ar invent&aacute;rio</button>
-                        <button type="button" data-task-create-job-type="defender_check"><i data-lucide="shield-check"></i>Verificar Defender</button>
-                        <button type="button" data-task-create-job-type="disk_check"><i data-lucide="hard-drive"></i>Verificar disco</button>
-                        <button type="button" data-task-create-job-type="collect_logs"><i data-lucide="file-search"></i>Coletar logs</button>
-                        <button type="button" data-task-create-job-type="ping"><i data-lucide="activity"></i>Ping</button>
-                        <button type="button" data-task-create-job-type="install_software"><i data-lucide="package-plus"></i>Instalar software</button>
-                        <button type="button" data-task-create-job-type="windows_update_scan"><i data-lucide="badge-check"></i>Verificar patches</button>
-                    </div>
-                </section>
-                <section>
-                    <h3>Checklist</h3>
-                    <div class="task-checklist-editor" data-task-checklist-editor></div>
-                    <button type="button" data-task-checklist-add><i data-lucide="plus"></i>Adicionar item</button>
-                </section>
-                <section>
-                    <h3>Coment&aacute;rios / timeline</h3>
-                    <div class="task-timeline" data-task-timeline></div>
-                </section>
-                <div class="event-drawer-actions">
-                    <button type="submit"><i data-lucide="save"></i>Salvar</button>
-                    <button type="button" data-task-complete><i data-lucide="check-circle"></i>Concluir</button>
-                    <button type="button" data-task-duplicate><i data-lucide="copy"></i>Duplicar</button>
-                    <button type="button" data-task-cancel><i data-lucide="ban"></i>Cancelar</button>
-                    <button type="button" data-task-create-job><i data-lucide="terminal"></i>Criar job vinculado</button>
-                </div>
-            </form>
-        </div>
-    </aside>
-
     <div class="event-drawer-backdrop jobs-drawer-backdrop" data-job-drawer-backdrop hidden></div>
     <aside class="event-drawer jobs-drawer" data-job-drawer aria-hidden="true">
         <header>
@@ -354,7 +203,6 @@
             </section>
             <div class="event-drawer-actions">
                 <button type="button" data-job-copy-output><i data-lucide="copy"></i>Copiar sa&iacute;da</button>
-                <button type="button" data-job-cancel><i data-lucide="ban"></i>Cancelar</button>
             </div>
         </div>
     </aside>

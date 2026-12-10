@@ -81,7 +81,7 @@ let phase = 'initialization';
         phase = 'endpoint_page';
         await page.goto(server + process.env.NIGHTOWL_E2E_ENDPOINT_URL);
         assert.equal(await page.locator('[data-endpoint-detail]').getAttribute('data-endpoint-id'), endpointId);
-        await page.getByRole('button', {name: /Inventário/}).click();
+        await page.locator('[data-endpoint-tab="inventory"]').click();
         const panel = page.locator('[data-endpoint-tab-panel="inventory"]');
         await panel.waitFor({state: 'visible'});
         assert((await panel.innerText()).includes('Impressoras'));

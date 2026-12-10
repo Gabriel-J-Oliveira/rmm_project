@@ -4,7 +4,6 @@
     <article class="endpoint-alert-item"
         data-alert-card
         data-alert-id="{{ alert.id }}"
-        data-mock-alert-id="{{ alert.title|escape }}"
         data-title="{{ alert.title|escape }}"
         data-endpoint="{{ alert.endpoint.hostname|default:'Endpoint'|escape }}"
         data-status="{{ alert.get_status_display }}">

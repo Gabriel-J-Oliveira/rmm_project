@@ -123,10 +123,11 @@ let phase = 'initialization';
         await page.goto(server + '/endpoints/' + encodeURIComponent(endpointId) + '/');
         assert.equal(await page.locator('[data-endpoint-detail]').getAttribute('data-endpoint-id'), endpointId);
         await page.getByRole('button', {name: /Ações e Jobs/}).click();
-        const openButton = page.locator('[data-endpoint-action="query_service"]');
+        const actionScope = page.locator('[data-endpoint-tab-panel="tasks"]');
+        const openButton = actionScope.locator('[data-endpoint-action="query_service"]');
         await openButton.waitFor();
         await page.waitForFunction(() => {
-            const button = document.querySelector('[data-endpoint-action="query_service"]');
+            const button = document.querySelector('[data-endpoint-tab-panel="tasks"] [data-endpoint-action="query_service"]');
             return button && !button.disabled;
         });
 

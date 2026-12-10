@@ -44,7 +44,6 @@ def normalize_parameters(value, *, mode=None):
     if selected_mode not in {'preview', 'execute', 'policy'}:
         raise ValueError('disk_cleanup_invalid_mode')
     required = {'mode', 'categories', 'min_age_days', 'max_bytes', 'volume'}
-    extra = set(value) - required
     if selected_mode == 'execute':
         expected = required | {'preview_job_id', 'preview_sha256', 'items', 'confirm_cleanup'}
         if set(value) != expected:
@@ -389,6 +388,11 @@ def validate_result(job, output):
 def _invalid_timestamp(value):
     if not isinstance(value, str):
         return True
+    try:
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return parsed.tzinfo is None or parsed.utcoffset() is None
+    except ValueError:
+        return True
 
 
 def _valid_category_status(value, selected):
@@ -399,11 +403,6 @@ def _valid_category_status(value, selected):
 def _valid_int_map(value, selected):
     return (isinstance(value, dict) and set(value) == set(selected)
             and all(type(amount) is int and amount >= 0 for amount in value.values()))
-    try:
-        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
-        return parsed.tzinfo is None
-    except ValueError:
-        return True
 
 
 class DiskCleanupView(APIView):

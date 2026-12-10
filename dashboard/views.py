@@ -85,9 +85,7 @@ from agents.services import (
 )
 from agents.software_catalog import (
     ADMIN_NETWORK_SOFTWARE,
-    CATEGORY_LABELS,
     REMOTE_ACCESS_SOFTWARE,
-    RISK_LABELS,
     SECURITY_SOFTWARE,
     classify_software as classify_software_catalog,
     normalize_key,
@@ -188,310 +186,12 @@ def latest_agent_version():
             return version
     return getattr(settings, 'NIGHTOWL_RECOMMENDED_AGENT_VERSION', '').strip()
 
-SOFTWARE_CATEGORY_OPTIONS = [('all', 'Todas'), *CATEGORY_LABELS.items()]
-SOFTWARE_RISK_OPTIONS = [('all', 'Todos'), *RISK_LABELS.items()]
-
 MUTE_DURATIONS = {
     '1h': ('1 hora', timedelta(hours=1)),
     '4h': ('4 horas', timedelta(hours=4)),
     '24h': ('24 horas', timedelta(hours=24)),
     '7d': ('7 dias', timedelta(days=7)),
 }
-
-
-class MockList(list):
-    def all(self):
-        return self
-
-
-class MockEndpoint(SimpleNamespace):
-    def get_status_display(self):
-        return {
-            AgentMachine.STATUS_ONLINE: 'Online',
-            AgentMachine.STATUS_OFFLINE: 'Offline',
-            AgentMachine.STATUS_UNKNOWN: 'Unknown',
-        }.get(self.status, self.status or 'Unknown')
-
-
-class MockAlert(SimpleNamespace):
-    def get_severity_display(self):
-        return dict(EndpointAlert.SEVERITY_CHOICES).get(self.severity, self.severity.title())
-
-    def get_status_display(self):
-        return dict(EndpointAlert.STATUS_CHOICES).get(self.status, self.status.title())
-
-    @property
-    def is_muted(self):
-        return bool(getattr(self, 'muted_until', None) and self.muted_until > timezone.now())
-
-    @property
-    def is_temporary(self):
-        return bool(getattr(self, 'expires_at', None))
-
-
-class MockEvent(SimpleNamespace):
-    def get_severity_display(self):
-        return dict(AuditEvent.SEVERITY_CHOICES).get(self.severity, self.severity.title())
-
-    def get_actor_type_display(self):
-        return dict(AuditEvent.ACTOR_CHOICES).get(self.actor_type, self.actor_type.title())
-
-
-def _mock_endpoint(pk, hostname, status, user, ip, os_name, domain='CONTROL', minutes=8, agent='0.9.8'):
-    seen_at = timezone.now() - timedelta(minutes=minutes)
-    return MockEndpoint(
-        id=uuid.UUID(pk),
-        pk=uuid.UUID(pk),
-        hostname=hostname,
-        status=status,
-        domain=domain,
-        last_logged_user=user,
-        last_ip=ip,
-        os_name=os_name,
-        last_seen_at=seen_at,
-        agent_version=agent,
-    )
-
-
-def mock_rmm_endpoints():
-    return [
-        _mock_endpoint('00000000-0000-4000-8000-000000000101', 'FIN-012', AgentMachine.STATUS_ONLINE, 'mariana.souza', '192.168.104.42', 'Windows 11 Pro 23H2', minutes=3, agent='1.4.2'),
-        _mock_endpoint('00000000-0000-4000-8000-000000000102', 'JUR-PRINT-01', AgentMachine.STATUS_OFFLINE, 'juridico', '192.168.104.66', 'Windows Server 2019', minutes=185, agent='1.3.9'),
-        _mock_endpoint('00000000-0000-4000-8000-000000000103', 'REC-004', AgentMachine.STATUS_ONLINE, 'recepcao', '192.168.104.23', 'Windows 10 Pro 22H2', minutes=9, agent='1.4.2'),
-        _mock_endpoint('00000000-0000-4000-8000-000000000104', 'DIR-NB-03', AgentMachine.STATUS_ONLINE, 'claudia.ferraz', '192.168.104.88', 'Windows 11 Pro 24H2', minutes=14, agent='1.4.1'),
-        _mock_endpoint('00000000-0000-4000-8000-000000000105', 'SRV-ERP-01', AgentMachine.STATUS_ONLINE, 'svc-erp', '192.168.104.10', 'Windows Server 2022', minutes=2, agent='1.4.2'),
-        _mock_endpoint('00000000-0000-4000-8000-000000000106', 'COM-017', AgentMachine.STATUS_UNKNOWN, 'daniel.ribeiro', '192.168.104.77', 'Windows 11 Pro 23H2', minutes=54, agent=''),
-        _mock_endpoint('00000000-0000-4000-8000-000000000107', 'FIN-DC-02', AgentMachine.STATUS_OFFLINE, 'svc-backup', '192.168.104.12', 'Windows Server 2019', minutes=420, agent='1.2.7'),
-        _mock_endpoint('00000000-0000-4000-8000-000000000108', 'TI-NOC-01', AgentMachine.STATUS_ONLINE, 'gabriel.oliveira', '192.168.104.5', 'Windows 11 Enterprise', minutes=1, agent='1.4.2'),
-    ]
-
-
-def _mock_alert(pk, endpoint, title, description, severity, alert_type, minutes=12, status=None, metadata=None, expires=False):
-    now = timezone.now()
-    return MockAlert(
-        id=uuid.UUID(pk),
-        pk=uuid.UUID(pk),
-        endpoint=endpoint,
-        endpoint_id=endpoint.id,
-        title=title,
-        description=description,
-        severity=severity,
-        alert_type=alert_type,
-        status=status or EndpointAlert.STATUS_OPEN,
-        first_seen_at=now - timedelta(hours=2, minutes=minutes),
-        last_seen_at=now - timedelta(minutes=minutes),
-        updated_at=now - timedelta(minutes=max(1, minutes // 2)),
-        resolved_at=now - timedelta(minutes=minutes) if status == EndpointAlert.STATUS_RESOLVED else None,
-        muted_until=None,
-        expires_at=now + timedelta(hours=2) if expires else None,
-        metadata=metadata or {},
-        events=MockList([
-            SimpleNamespace(get_event_type_display=lambda: 'Criado', created_at=now - timedelta(minutes=minutes)),
-            SimpleNamespace(get_event_type_display=lambda: 'Reavaliado', created_at=now - timedelta(minutes=max(1, minutes // 2))),
-        ]),
-    )
-
-
-def mock_rmm_alerts(endpoints=None):
-    endpoints = endpoints or mock_rmm_endpoints()
-    by_name = {endpoint.hostname: endpoint for endpoint in endpoints}
-    return [
-        _mock_alert('00000000-0000-4000-8000-000000000201', by_name['FIN-012'], 'Bitdefender ausente em FIN-012', 'O agente detectou ausencia do Bitdefender na maquina financeira FIN-012.', EndpointAlert.SEVERITY_CRITICAL, 'security_antivirus', minutes=6),
-        _mock_alert('00000000-0000-4000-8000-000000000202', by_name['SRV-ERP-01'], 'Disco C: acima de 90%', 'Volume principal do servidor ERP esta com pouco espaco livre.', EndpointAlert.SEVERITY_WARNING, 'disk_low', minutes=18, metadata={'disk_name': 'C:', 'free_percent': 7, 'used_percent': 93}),
-        _mock_alert('00000000-0000-4000-8000-000000000203', by_name['JUR-PRINT-01'], 'Endpoint offline ha mais de 3h', 'Impressora/servidor de impressao do Juridico parou de comunicar.', EndpointAlert.SEVERITY_CRITICAL, 'endpoint_offline', minutes=185),
-        _mock_alert('00000000-0000-4000-8000-000000000204', by_name['DIR-NB-03'], 'AnyDesk detectado em notebook da diretoria', 'Software de acesso remoto identificado em endpoint sensivel.', EndpointAlert.SEVERITY_SECURITY, 'remote_access_software', minutes=27),
-        _mock_alert('00000000-0000-4000-8000-000000000205', by_name['COM-017'], 'Inventario desatualizado', 'Endpoint sem snapshot completo nas ultimas 24h.', EndpointAlert.SEVERITY_INFO, 'stale_inventory', minutes=54),
-        _mock_alert('00000000-0000-4000-8000-000000000206', by_name['REC-004'], 'Memoria baixa recorrente', 'Uso de memoria acima de 88% em tres coletas consecutivas.', EndpointAlert.SEVERITY_WARNING, 'low_memory', minutes=34),
-        _mock_alert('00000000-0000-4000-8000-000000000207', by_name['FIN-DC-02'], 'Controlador financeiro offline', 'Servidor de dominio financeiro sem heartbeat recente.', EndpointAlert.SEVERITY_CRITICAL, 'endpoint_offline', minutes=420),
-        _mock_alert('00000000-0000-4000-8000-000000000208', by_name['TI-NOC-01'], 'Alerta de politica resolvido', 'Violacao de software normalizada apos remocao.', EndpointAlert.SEVERITY_SECURITY, 'software_policy_violation', minutes=11, status=EndpointAlert.STATUS_RESOLVED),
-    ]
-
-
-def mock_rmm_events(endpoints=None, alerts=None):
-    endpoints = endpoints or mock_rmm_endpoints()
-    alerts = alerts or mock_rmm_alerts(endpoints)
-    specs = [
-        ('agent.heartbeat_received', 'Heartbeat recebido', 'FIN-012 enviou heartbeat e métricas básicas.', AuditEvent.SEVERITY_SUCCESS, AuditEvent.ACTOR_AGENT, endpoints[0], None, 2),
-        ('alert.created', 'Alerta critico criado', 'Bitdefender ausente detectado no FIN-012.', AuditEvent.SEVERITY_CRITICAL, AuditEvent.ACTOR_SYSTEM, endpoints[0], alerts[0], 5),
-        ('maintenance.run_completed', 'Rotina de manutenção concluída', 'Rotina mark_offline_agents executada com sucesso.', AuditEvent.SEVERITY_SUCCESS, AuditEvent.ACTOR_SCHEDULER, endpoints[1], None, 9),
-        ('job.completed', 'Job de inventário concluído', 'Coleta de software concluída em 47 pacotes.', AuditEvent.SEVERITY_SUCCESS, AuditEvent.ACTOR_SCHEDULER, endpoints[2], None, 12),
-        ('endpoint.status_changed', 'Endpoint ficou offline', 'JUR-PRINT-01 deixou de comunicar com o RMM.', AuditEvent.SEVERITY_WARNING, AuditEvent.ACTOR_SYSTEM, endpoints[1], alerts[2], 16),
-        ('inventory.software_changed', 'Inventário de software alterado', 'Google Chrome atualizado de 125 para 126.', AuditEvent.SEVERITY_INFO, AuditEvent.ACTOR_AGENT, endpoints[2], None, 21),
-        ('software_policy.violation', 'Politica violada', 'AnyDesk detectado em endpoint da diretoria.', AuditEvent.SEVERITY_SECURITY, AuditEvent.ACTOR_SYSTEM, endpoints[3], alerts[3], 25),
-        ('alert.acknowledged', 'Alerta reconhecido', 'Tecnico Gabriel reconheceu alerta de disco.', AuditEvent.SEVERITY_INFO, AuditEvent.ACTOR_USER, endpoints[4], alerts[1], 31),
-        ('policy.violation', 'Regra de segurança violada', 'Ferramenta de acesso remoto fora da política permitida.', AuditEvent.SEVERITY_SECURITY, AuditEvent.ACTOR_SYSTEM, endpoints[3], alerts[3], 36),
-        ('security.defender_changed', 'Defender alterado', 'Estado de antivirus mudou para atencao.', AuditEvent.SEVERITY_SECURITY, AuditEvent.ACTOR_SYSTEM, endpoints[0], alerts[0], 42),
-        ('software.installed', 'Software instalado', 'Novo software detectado no endpoint REC-004.', AuditEvent.SEVERITY_INFO, AuditEvent.ACTOR_SYSTEM, endpoints[2], None, 58),
-        ('alert.resolved_auto', 'Alerta resolvido automaticamente', 'Violacao de politica deixou de existir.', AuditEvent.SEVERITY_SUCCESS, AuditEvent.ACTOR_SCHEDULER, endpoints[7], alerts[7], 72),
-    ]
-    now = timezone.now()
-    return [
-        MockEvent(
-            id=uuid.uuid4(),
-            event_type=event_type,
-            title=title,
-            description=description,
-            severity=severity,
-            actor_type=actor_type,
-            actor_name='NightOwl' if actor_type != AuditEvent.ACTOR_USER else 'gabriel.oliveira',
-            endpoint=endpoint,
-            alert=alert,
-            created_at=now - timedelta(minutes=minutes),
-        )
-        for event_type, title, description, severity, actor_type, endpoint, alert, minutes in specs
-    ]
-
-
-def mock_endpoint_rows(endpoints=None):
-    endpoints = endpoints or mock_rmm_endpoints()
-    disk_levels = ['normal', 'warning', 'normal', 'normal', 'critical', 'warning', 'critical', 'normal']
-    defender_keys = ['attention', 'ok', 'ok', 'ok', 'ok', 'unknown', 'attention', 'ok']
-    software_counts = [47, 18, 39, 52, 31, 44, 23, 68]
-    rows = []
-    for index, endpoint in enumerate(endpoints):
-        level = disk_levels[index % len(disk_levels)]
-        used = 93 if level == 'critical' else 82 if level == 'warning' else 51
-        defender_key = defender_keys[index % len(defender_keys)]
-        primary_disk = {
-            'has_data': True,
-            'level': level,
-            'summary': f'{used}% usado',
-            'used_percent': used,
-        }
-        defender = {'key': 'ok' if defender_key == 'ok' else 'attention' if defender_key == 'attention' else 'unknown'}
-        health = calculate_health(endpoint, primary_disk, defender)
-        endpoint_type = infer_endpoint_type(endpoint.hostname, endpoint.os_name)
-        sector = infer_endpoint_sector(endpoint.hostname, endpoint.domain, endpoint.last_logged_user)
-        rows.append({
-            'endpoint': endpoint,
-            'hostname': endpoint.hostname,
-            'domain': endpoint.domain,
-            'logged_user': endpoint.last_logged_user,
-            'sector': sector,
-            'tag': sector,
-            'endpoint_type': endpoint_type,
-            'endpoint_type_label': endpoint_type_label(endpoint_type),
-            'primary_ip': endpoint.last_ip,
-            'os_name': endpoint.os_name,
-            'last_seen_at': endpoint.last_seen_at,
-            'primary_disk': primary_disk,
-            'defender_key': defender_key,
-            'software_count': software_counts[index % len(software_counts)],
-            'has_attention': level in {'warning', 'critical'} or defender_key != 'ok' or endpoint.status == AgentMachine.STATUS_OFFLINE,
-            'health': health,
-            'attention': endpoint_attention_summary(endpoint, primary_disk, defender_key, health),
-            'agent_version': endpoint.agent_version,
-            'agent_version_state': agent_version_state(endpoint.agent_version, latest_agent_version()),
-        })
-    return rows
-
-
-def mock_policy_context(endpoints=None):
-    endpoints = endpoints or mock_rmm_endpoints()
-    policies = [
-        {
-            'id': '00000000-0000-4000-8000-000000000301',
-            'name': 'Bloquear acesso remoto nao homologado',
-            'description': 'Detecta AnyDesk, TeamViewer e ferramentas similares fora da equipe de TI.',
-            'type': 'prohibited',
-            'type_label': 'Proibido',
-            'software': 'AnyDesk',
-            'match_type': 'Contem',
-            'match_type_value': 'contains',
-            'publisher': 'AnyDesk Software GmbH',
-            'version': 'Qualquer',
-            'scope': 'Todos os endpoints',
-            'scope_type': 'all',
-            'scope_value': '',
-            'target_endpoints': [],
-            'target_endpoint_ids': [],
-            'severity': 'security',
-            'severity_label': 'Security',
-            'status': 'active',
-            'status_label': 'Ativa',
-            'is_active': True,
-            'monitor_only': False,
-            'create_alert': True,
-            'show_in_noc': True,
-            'create_audit_event': True,
-            'violations_open': 1,
-            'exceptions_active': 1,
-            'updated_at': '07/07 09:42',
-            'behavior': ['Gerar alerta', 'Mostrar no NOC', 'Criar auditoria'],
-        },
-        {
-            'id': '00000000-0000-4000-8000-000000000302',
-            'name': 'Bitdefender obrigatorio',
-            'description': 'Todos os endpoints Windows devem possuir Bitdefender ativo.',
-            'type': 'required',
-            'type_label': 'Obrigatorio',
-            'software': 'Bitdefender Endpoint Security Tools',
-            'match_type': 'Igual',
-            'match_type_value': 'equals',
-            'publisher': 'Bitdefender',
-            'version': 'Qualquer',
-            'scope': 'Todos os endpoints',
-            'scope_type': 'all',
-            'scope_value': '',
-            'target_endpoints': [],
-            'target_endpoint_ids': [],
-            'severity': 'critical',
-            'severity_label': 'Critical',
-            'status': 'active',
-            'status_label': 'Ativa',
-            'is_active': True,
-            'monitor_only': False,
-            'create_alert': True,
-            'show_in_noc': True,
-            'create_audit_event': True,
-            'violations_open': 1,
-            'exceptions_active': 0,
-            'updated_at': '07/07 10:05',
-            'behavior': ['Gerar alerta', 'Mostrar no NOC', 'Criar auditoria'],
-        },
-        {
-            'id': '00000000-0000-4000-8000-000000000303',
-            'name': 'Ferramentas admin somente TI',
-            'description': 'Monitora scanners e consoles administrativos em setores nao tecnicos.',
-            'type': 'restricted',
-            'type_label': 'Restrito',
-            'software': 'Advanced IP Scanner',
-            'match_type': 'Contem',
-            'match_type_value': 'contains',
-            'publisher': 'Famatech',
-            'version': 'Qualquer',
-            'scope': 'Departamento: TI',
-            'scope_type': 'department',
-            'scope_value': 'TI',
-            'target_endpoints': [],
-            'target_endpoint_ids': [],
-            'severity': 'warning',
-            'severity_label': 'Warning',
-            'status': 'monitor_only',
-            'status_label': 'Monitoramento',
-            'is_active': True,
-            'monitor_only': True,
-            'create_alert': False,
-            'show_in_noc': False,
-            'create_audit_event': True,
-            'violations_open': 0,
-            'exceptions_active': 0,
-            'updated_at': '06/07 17:31',
-            'behavior': ['Somente monitoramento', 'Criar auditoria'],
-        },
-    ]
-    violations = [
-        {'id': '00000000-0000-4000-8000-000000000401', 'policy_id': policies[0]['id'], 'endpoint_id': str(endpoints[3].id), 'endpoint': endpoints[3].hostname, 'endpoint_url': f'/endpoints/{endpoints[3].id}/', 'software_name': 'AnyDesk', 'software_version': '8.0.9', 'publisher': 'AnyDesk Software GmbH', 'severity': 'security', 'severity_label': 'Security', 'status': 'open', 'status_label': 'Aberta', 'first_seen_at': '07/07/2026 09:21', 'last_seen_at': '07/07/2026 10:02', 'alert_id': '', 'alert_label': 'Sem alerta', 'resolution_reason': ''},
-        {'id': '00000000-0000-4000-8000-000000000402', 'policy_id': policies[1]['id'], 'endpoint_id': str(endpoints[0].id), 'endpoint': endpoints[0].hostname, 'endpoint_url': f'/endpoints/{endpoints[0].id}/', 'software_name': 'Bitdefender Endpoint Security Tools', 'software_version': 'Ausente', 'publisher': 'Bitdefender', 'severity': 'critical', 'severity_label': 'Critical', 'status': 'open', 'status_label': 'Aberta', 'first_seen_at': '07/07/2026 08:51', 'last_seen_at': '07/07/2026 10:01', 'alert_id': '', 'alert_label': 'Sem alerta', 'resolution_reason': ''},
-    ]
-    exceptions = [
-        {'id': '00000000-0000-4000-8000-000000000501', 'policy_id': policies[0]['id'], 'policy': policies[0]['name'], 'endpoint_id': str(endpoints[7].id), 'endpoint': endpoints[7].hostname, 'endpoint_label': f'{endpoints[7].hostname} - {endpoints[7].domain} - {endpoints[7].status}', 'reason': 'Suporte remoto homologado para TI', 'exception_type': 'temporary', 'exception_type_label': 'Temporaria', 'expires_at': '31/07/2026 23:59', 'expires_value': '2026-07-31', 'status': 'active', 'status_label': 'Ativa', 'created_by': 'Night Owl', 'created_at': '07/07 08:30'},
-    ]
-    logs = {
-        policies[0]['id']: [{'time': '07/07 09:42', 'title': 'Politica criada', 'description': 'Regra de bloqueio cadastrada no preview.', 'severity': 'info', 'event_type': 'software_policy.created'}],
-        policies[1]['id']: [{'time': '07/07 10:05', 'title': 'Violacao detectada', 'description': 'FIN-012 sem Bitdefender.', 'severity': 'critical', 'event_type': 'software_policy.violation'}],
-    }
-    return policies, violations, exceptions, logs
 
 
 def redirect_back(request):
@@ -563,7 +263,7 @@ def normalize_powershell_path(path):
     return value.replace('\\\\', '\\')
 
 
-def build_agent_install_command(enrollment_token='', *, server_url=None, source_path=None, install_as_service=True, run_once=True, run_check=True, keep_scheduled_task_fallback=False, no_gui=False):
+def build_agent_install_command(enrollment_token='', *, server_url=None, source_path=None, install_as_service=True, run_check=True, keep_scheduled_task_fallback=False, no_gui=False):
     server_base = normalize_agent_server_base(
         server_url
         or getattr(settings, 'NIGHTOWL_AGENT_PUBLIC_SERVER_URL', '')
@@ -1352,43 +1052,6 @@ def build_endpoint_health_breakdown(endpoint, primary_disk, defender, endpoint_a
     ]
 
 
-def build_endpoint_patch_rows(endpoint):
-    now = timezone.now()
-    return [
-        {
-            'name': 'Windows Update - Qualidade',
-            'status': 'Pendente' if endpoint.status != AgentMachine.STATUS_OFFLINE else 'Nao coletado',
-            'severity': 'warning' if endpoint.status != AgentMachine.STATUS_OFFLINE else 'muted',
-            'installed_at': now - timedelta(days=11),
-        },
-        {
-            'name': 'Microsoft Defender Platform',
-            'status': 'Atualizado' if endpoint.status == AgentMachine.STATUS_ONLINE else 'Verificar',
-            'severity': 'success' if endpoint.status == AgentMachine.STATUS_ONLINE else 'warning',
-            'installed_at': now - timedelta(days=3),
-        },
-        {
-            'name': 'Drivers e firmware',
-            'status': 'Mock preview',
-            'severity': 'info',
-            'installed_at': None,
-        },
-    ]
-
-
-def build_endpoint_task_rows(endpoint):
-    now = timezone.now()
-    return [
-        {'name': 'Coleta de inventario', 'status': 'completed', 'started_at': now - timedelta(minutes=18), 'source': 'Agente'},
-        {'name': 'Verificacao de disco', 'status': 'queued', 'started_at': now - timedelta(minutes=4), 'source': 'Operador'},
-        {'name': 'Verificacao Defender', 'status': 'preview', 'started_at': None, 'source': 'Mock'},
-    ]
-
-
-def _pulse_value(value, fallback=''):
-    return value if value not in (None, '') else fallback
-
-
 def _pulse_sector_from_endpoint(row):
     hostname = (row.get('hostname') or '').upper()
     domain = row.get('domain') or 'CONTROL'
@@ -1569,27 +1232,6 @@ def build_pulse_context(endpoint_rows, alerts, events):
 
 def index(request):
     now = timezone.now()
-    if request.GET.get('mock') == '1' or not AgentMachine.objects.exists():
-        endpoints = mock_rmm_endpoints()
-        all_alerts = mock_rmm_alerts(endpoints)
-        alerts = [alert for alert in all_alerts if alert.status == EndpointAlert.STATUS_OPEN]
-        endpoint_rows = mock_endpoint_rows(endpoints)
-        events = mock_rmm_events(endpoints, all_alerts)
-        pulse_context = build_pulse_context(endpoint_rows, alerts, events)
-        context = {
-            'total_endpoints': len(endpoints),
-            'online_count': sum(endpoint.status == AgentMachine.STATUS_ONLINE for endpoint in endpoints),
-            'offline_count': sum(endpoint.status == AgentMachine.STATUS_OFFLINE for endpoint in endpoints),
-            'unknown_count': sum(endpoint.status == AgentMachine.STATUS_UNKNOWN for endpoint in endpoints),
-            'endpoints': endpoints,
-            'open_alerts_count': len(alerts),
-            'critical_alerts_count': sum(alert.severity == EndpointAlert.SEVERITY_CRITICAL for alert in alerts),
-            'recent_alerts': sorted(alerts, key=lambda item: item.last_seen_at, reverse=True)[:8],
-            'using_mock_rmm_data': True,
-            **pulse_context,
-        }
-        return render(request, 'dashboard/index.html', context)
-
     status_counts = {
         item['status']: item['count']
         for item in AgentMachine.objects.values('status').annotate(count=Count('id'))
@@ -1636,72 +1278,6 @@ def index(request):
 
 def alerts_list(request):
     now = timezone.now()
-    if request.GET.get('mock') == '1' or not EndpointAlert.objects.exists():
-        endpoints = mock_rmm_endpoints()
-        all_alerts = mock_rmm_alerts(endpoints)
-        if len(all_alerts) > 5:
-            all_alerts[5].muted_until = now + timedelta(hours=4)
-        status_filter = request.GET.get('status', EndpointAlert.STATUS_OPEN).strip() or EndpointAlert.STATUS_OPEN
-        severity_filter = request.GET.get('severity', 'all').strip() or 'all'
-        type_filter = request.GET.get('type', 'all').strip() or 'all'
-        period_filter = request.GET.get('period', 'all').strip() or 'all'
-        query = request.GET.get('q', '').strip().casefold()
-        alerts = all_alerts
-        if status_filter == 'muted':
-            alerts = [alert for alert in alerts if alert.is_muted]
-        elif status_filter != 'all':
-            alerts = [alert for alert in alerts if alert.status == status_filter]
-        if severity_filter != 'all':
-            alerts = [alert for alert in alerts if alert.severity == severity_filter]
-        if type_filter != 'all':
-            alerts = [alert for alert in alerts if alert.alert_type == type_filter]
-        if period_filter == 'today':
-            alerts = [alert for alert in alerts if timezone.localtime(alert.last_seen_at).date() == timezone.localdate()]
-        elif period_filter == '24h':
-            alerts = [alert for alert in alerts if alert.last_seen_at >= now - timedelta(hours=24)]
-        elif period_filter == '7d':
-            alerts = [alert for alert in alerts if alert.last_seen_at >= now - timedelta(days=7)]
-        if query:
-            alerts = [
-                alert for alert in alerts
-                if query in ' '.join([
-                    alert.title,
-                    alert.description,
-                    alert.endpoint.hostname,
-                    alert.endpoint.last_logged_user,
-                    alert.endpoint.last_ip,
-                ]).casefold()
-            ]
-        unmuted_open = [alert for alert in alerts if alert.status == EndpointAlert.STATUS_OPEN and not alert.is_muted]
-        top_map = {}
-        for alert in unmuted_open:
-            row = top_map.setdefault(alert.endpoint.id, {'endpoint': alert.endpoint, 'count': 0, 'max_severity': alert.severity})
-            row['count'] += 1
-            if alert.severity == EndpointAlert.SEVERITY_CRITICAL:
-                row['max_severity'] = alert.severity
-        context = {
-            'active_nav': 'alerts',
-            'alerts': alerts,
-            'filters': {'status': status_filter, 'severity': severity_filter, 'type': type_filter, 'period': period_filter, 'q': request.GET.get('q', '').strip()},
-            'alert_type_options': ALERT_TYPE_OPTIONS,
-            'period_options': PERIOD_OPTIONS,
-            'mute_durations': [(key, label) for key, (label, _delta) in MUTE_DURATIONS.items()],
-            'severity_options': EndpointAlert.SEVERITY_CHOICES,
-            'status_options': EndpointAlert.STATUS_CHOICES,
-            'open_count': len(unmuted_open),
-            'critical_count': sum(alert.severity == EndpointAlert.SEVERITY_CRITICAL for alert in unmuted_open),
-            'warning_count': sum(alert.severity == EndpointAlert.SEVERITY_WARNING for alert in unmuted_open),
-            'security_count': sum(alert.severity == EndpointAlert.SEVERITY_SECURITY for alert in unmuted_open),
-            'affected_endpoint_count': len({alert.endpoint.id for alert in unmuted_open}),
-            'recent_activity': sorted(all_alerts, key=lambda item: item.updated_at, reverse=True)[:8],
-            'resolved_recent': [alert for alert in all_alerts if alert.status == EndpointAlert.STATUS_RESOLVED][:6],
-            'toast_resolved_alerts': [alert for alert in all_alerts if alert.status == EndpointAlert.STATUS_RESOLVED][:2],
-            'top_endpoints': sorted(top_map.values(), key=lambda item: -item['count'])[:6],
-            'last_updated_at': now,
-            'using_mock_rmm_data': True,
-        }
-        return render(request, 'dashboard/alerts.html', context)
-
     queryset = EndpointAlert.objects.select_related('endpoint').prefetch_related('events')
 
     status_filter = request.GET.get('status', EndpointAlert.STATUS_OPEN).strip() or EndpointAlert.STATUS_OPEN
@@ -1907,67 +1483,6 @@ def noc_view(request):
 
 def events_list(request):
     now = timezone.now()
-    if request.GET.get('mock') == '1' or not AuditEvent.objects.exists():
-        endpoints = mock_rmm_endpoints()
-        alerts = mock_rmm_alerts(endpoints)
-        events = mock_rmm_events(endpoints, alerts)
-        query = request.GET.get('q', '').strip().casefold()
-        severity_filter = request.GET.get('severity', 'all').strip() or 'all'
-        event_type_filter = request.GET.get('event_type', 'all').strip() or 'all'
-        actor_type_filter = request.GET.get('actor_type', 'all').strip() or 'all'
-        endpoint_filter = request.GET.get('endpoint', '').strip()
-        period_filter = request.GET.get('period', '7d').strip() or '7d'
-        category_filter = request.GET.get('category', 'all').strip() or 'all'
-        filtered = events
-        if period_filter == '24h':
-            filtered = [event for event in filtered if event.created_at >= now - timedelta(hours=24)]
-        elif period_filter == '7d':
-            filtered = [event for event in filtered if event.created_at >= now - timedelta(days=7)]
-        elif period_filter == '30d':
-            filtered = [event for event in filtered if event.created_at >= now - timedelta(days=30)]
-        if severity_filter != 'all':
-            filtered = [event for event in filtered if event.severity == severity_filter]
-        if event_type_filter != 'all':
-            filtered = [event for event in filtered if event.event_type == event_type_filter]
-        if category_filter != 'all':
-            prefixes = EVENT_CATEGORY_PREFIXES.get(category_filter, [])
-            filtered = [event for event in filtered if any(event.event_type.startswith(prefix) for prefix in prefixes)]
-        if actor_type_filter != 'all':
-            filtered = [event for event in filtered if event.actor_type == actor_type_filter]
-        if endpoint_filter:
-            filtered = [event for event in filtered if str(event.endpoint.id) == endpoint_filter]
-        if query:
-            filtered = [
-                event for event in filtered
-                if query in ' '.join([event.title, event.description, event.event_type, event.endpoint.hostname, event.actor_name]).casefold()
-            ]
-        context = {
-            'active_nav': 'events',
-            'events': sorted(filtered, key=lambda item: item.created_at, reverse=True)[:250],
-            'filters': {
-                'q': request.GET.get('q', '').strip(),
-                'severity': severity_filter,
-                'event_type': event_type_filter,
-                'actor_type': actor_type_filter,
-                'endpoint': endpoint_filter,
-                'period': period_filter,
-                'category': category_filter,
-            },
-            'severity_options': AuditEvent.SEVERITY_CHOICES,
-            'actor_type_options': AuditEvent.ACTOR_CHOICES,
-            'event_type_options': sorted({event.event_type for event in events}),
-            'period_options': EVENT_PERIOD_OPTIONS,
-            'category_options': EVENT_CATEGORY_OPTIONS,
-            'endpoint_options': [{'id': endpoint.id, 'hostname': endpoint.hostname} for endpoint in endpoints],
-            'events_24h_count': sum(event.created_at >= now - timedelta(hours=24) for event in events),
-            'critical_count': sum(event.severity == AuditEvent.SEVERITY_CRITICAL for event in filtered),
-            'security_count': sum(event.severity == AuditEvent.SEVERITY_SECURITY for event in filtered),
-            'system_count': sum(event.actor_type in [AuditEvent.ACTOR_SYSTEM, AuditEvent.ACTOR_SCHEDULER] for event in filtered),
-            'user_count': sum(event.actor_type == AuditEvent.ACTOR_USER for event in filtered),
-            'using_mock_rmm_data': True,
-        }
-        return render(request, 'dashboard/events.html', context)
-
     queryset = AuditEvent.objects.select_related('endpoint', 'alert')
 
     query = request.GET.get('q', '').strip()
@@ -2042,7 +1557,6 @@ def jobs_list(request):
     execution_policies = request.GET.get('tab') == 'automations'
     context = {
         'active_nav': 'execution_policies' if execution_policies else 'jobs',
-        'using_mock_rmm_data': False,
     }
     return render(request, 'dashboard/jobs.html', context)
 
@@ -2370,50 +1884,41 @@ def endpoint_list(request):
     from .fleet_views import authorized
     fleet_context = {'can_bulk_policy': authorized(request, 'agents.change_agentmachine'),
                      'fleet_groups': AgentReleaseGroup.objects.all()}
-    if request.GET.get('mock') == '1' or not AgentMachine.objects.exists():
-        rows = mock_endpoint_rows()
-        filters = endpoint_filters_from_request(request)
-        filtered_rows = filter_endpoint_rows(rows, filters)
-        option_rows = rows
-        mock_data = True
-    else:
-        from .endpoint_list_data import load_endpoint_list_data
-        endpoints, snapshots = load_endpoint_list_data()
-        filters = endpoint_filters_from_request(request)
-        recommended_version = latest_agent_version()
-        asset_codes = {}
-        if request.user.is_authenticated and request.user.has_perm('agents.view_physicalasset'):
-            from agents.asset_registry import link_matches_endpoint
-            endpoints_by_id = {endpoint.pk: endpoint for endpoint in endpoints}
-            active_asset_links = AssetAgentLink.objects.filter(
-                endpoint_id__in=endpoints_by_id, ended_at__isnull=True,
-            ).select_related('asset').order_by('linked_at', 'pk')
-            for link in active_asset_links:
-                if link_matches_endpoint(link, endpoints_by_id[link.endpoint_id]):
-                    asset_codes.setdefault(link.endpoint_id, link.asset.asset_code)
-        rows = []
-        option_rows = []
-        for endpoint in endpoints:
-            snapshot = snapshots.get(endpoint.pk)
-            os_name = endpoint.os_name or (snapshot.os_name if snapshot else '')
-            domain = endpoint.domain or (snapshot.domain if snapshot else '')
-            logged_user = endpoint.last_logged_user or (snapshot.logged_user if snapshot else '')
-            option_rows.append({
-                'os_name': os_name, 'domain': domain,
-                'sector': infer_endpoint_sector(endpoint.hostname, domain, logged_user),
-            })
-            if ((filters['status'] and endpoint.status != filters['status'])
-                    or (filters['os'] and os_name != filters['os'])
-                    or (filters['domain'] and domain != filters['domain'])):
-                continue
-            row = build_endpoint_row(
-                endpoint, snapshot=snapshot, recommended_version=recommended_version,
-            )
-            row['asset_code'] = asset_codes.get(endpoint.pk, '')
-            rows.append(row)
-        filtered_rows = filter_endpoint_rows(rows, filters)
-        mock_data = False
-
+    from .endpoint_list_data import load_endpoint_list_data
+    endpoints, snapshots = load_endpoint_list_data()
+    filters = endpoint_filters_from_request(request)
+    recommended_version = latest_agent_version()
+    asset_codes = {}
+    if request.user.is_authenticated and request.user.has_perm('agents.view_physicalasset'):
+        from agents.asset_registry import link_matches_endpoint
+        endpoints_by_id = {endpoint.pk: endpoint for endpoint in endpoints}
+        active_asset_links = AssetAgentLink.objects.filter(
+            endpoint_id__in=endpoints_by_id, ended_at__isnull=True,
+        ).select_related('asset').order_by('linked_at', 'pk')
+        for link in active_asset_links:
+            if link_matches_endpoint(link, endpoints_by_id[link.endpoint_id]):
+                asset_codes.setdefault(link.endpoint_id, link.asset.asset_code)
+    rows = []
+    option_rows = []
+    for endpoint in endpoints:
+        snapshot = snapshots.get(endpoint.pk)
+        os_name = endpoint.os_name or (snapshot.os_name if snapshot else '')
+        domain = endpoint.domain or (snapshot.domain if snapshot else '')
+        logged_user = endpoint.last_logged_user or (snapshot.logged_user if snapshot else '')
+        option_rows.append({
+            'os_name': os_name, 'domain': domain,
+            'sector': infer_endpoint_sector(endpoint.hostname, domain, logged_user),
+        })
+        if ((filters['status'] and endpoint.status != filters['status'])
+                or (filters['os'] and os_name != filters['os'])
+                or (filters['domain'] and domain != filters['domain'])):
+            continue
+        row = build_endpoint_row(
+            endpoint, snapshot=snapshot, recommended_version=recommended_version,
+        )
+        row['asset_code'] = asset_codes.get(endpoint.pk, '')
+        rows.append(row)
+    filtered_rows = filter_endpoint_rows(rows, filters)
     page_size_raw = request.GET.get('page_size', '10')
     page_size = int(page_size_raw) if page_size_raw in {'10', '25', '50'} else 10
     page_obj = Paginator(filtered_rows, page_size).get_page(request.GET.get('page', 1))
@@ -2457,156 +1962,10 @@ def endpoint_list(request):
         'can_deploy_agents': is_nightowl_technical_user(request.user),
         'deployment_trust_ready': bool(_usable_deployment_trust_bundle()),
         **endpoint_filter_options(option_rows),
-        'using_mock_rmm_data': mock_data,
     }
     return render(request, 'dashboard/endpoint_list.html', context)
 
 
-def build_mock_endpoint_snapshot(endpoint):
-    hostname = (endpoint.hostname or '').upper()
-    disk_used = 93 if hostname in {'SRV-ERP-01', 'FIN-DC-02'} else 82 if hostname in {'REC-004', 'COM-017'} else 56
-    disk_size = 512 * 1024 ** 3
-    disk_free = round(disk_size * ((100 - disk_used) / 100))
-    has_bitdefender = hostname not in {'FIN-012', 'FIN-DC-02'}
-    installed_software = [
-        {
-            'name': 'Microsoft 365 Apps',
-            'publisher': 'Microsoft Corporation',
-            'version': '2407',
-        },
-        {
-            'name': 'Google Chrome',
-            'publisher': 'Google LLC',
-            'version': '126.0.6478',
-        },
-        {
-            'name': 'Bitdefender Endpoint Security Tools' if has_bitdefender else 'Windows Defender',
-            'publisher': 'Bitdefender' if has_bitdefender else 'Microsoft Corporation',
-            'version': '7.9.12' if has_bitdefender else '4.18.24060',
-        },
-    ]
-    if hostname == 'DIR-NB-03':
-        installed_software.append({
-            'name': 'AnyDesk',
-            'publisher': 'AnyDesk Software GmbH',
-            'version': '8.0.9',
-        })
-    if hostname == 'TI-NOC-01':
-        installed_software.append({
-            'name': 'Advanced IP Scanner',
-            'publisher': 'Famatech',
-            'version': '2.5.4594',
-        })
-
-    return SimpleNamespace(
-        received_at=endpoint.last_seen_at,
-        hostname=endpoint.hostname,
-        domain=endpoint.domain,
-        logged_user=endpoint.last_logged_user,
-        os_name=endpoint.os_name,
-        os_version='23H2' if '11' in (endpoint.os_name or '') else '22H2',
-        windows_build='22631.3880' if '11' in (endpoint.os_name or '') else '19045.4651',
-        ips=[endpoint.last_ip] if endpoint.last_ip else [],
-        serial_number=f'NO-MOCK-{str(endpoint.id)[-6:]}',
-        manufacturer='NightOwl Preview',
-        model='Endpoint mockado',
-        cpu='Intel Core i5-1240P',
-        memory_total_bytes=16 * 1024 ** 3,
-        uptime_seconds=420000 if endpoint.status == AgentMachine.STATUS_ONLINE else None,
-        disks=[
-            {
-                'name': 'C:',
-                'size_bytes': disk_size,
-                'free_bytes': disk_free,
-            },
-            {
-                'name': 'D:',
-                'size_bytes': 1024 * 1024 ** 3,
-                'free_bytes': 640 * 1024 ** 3,
-            },
-        ],
-        installed_software=installed_software,
-        defender_status={
-            'enabled': has_bitdefender,
-            'real_time_protection_enabled': has_bitdefender,
-            'engine_version': '1.1.24060.5' if has_bitdefender else '',
-            'antivirus_signature_last_updated': timezone.now().strftime('%d/%m/%Y %H:%M'),
-        },
-    )
-
-
-def build_mock_endpoint_detail_context(pk):
-    endpoints = mock_rmm_endpoints()
-    endpoint = next((item for item in endpoints if item.id == pk), None)
-    if endpoint is None:
-        raise Http404('Endpoint nao encontrado.')
-
-    endpoint.agent_mode = 'Preview'
-    endpoint.agent_install_path = r'C:\RMM'
-    endpoint.agent_task_name = 'NightOwl Agent Heartbeat'
-    endpoint.agent_runtime = 'PowerShell'
-    endpoint.agent_update_source = r'\\192.168.104.120\controlsul\Comum\_Agents'
-    endpoint.agent_runtime_version = '5.1'
-    endpoint.agent_reported_at = endpoint.last_seen_at
-
-    snapshot = build_mock_endpoint_snapshot(endpoint)
-    installed_software = snapshot.installed_software
-    disks = build_disk_rows(snapshot.disks)
-    software_rows = build_software_rows(installed_software)
-    defender = detail_defender_state(snapshot.defender_status, installed_software)
-    primary_disk = get_primary_disk(snapshot.disks)
-    health = calculate_health(endpoint, primary_disk, defender)
-    smart_badges = build_smart_badges(endpoint, primary_disk, defender, installed_software)
-
-    alerts = mock_rmm_alerts(endpoints)
-    events = mock_rmm_events(endpoints, alerts)
-    endpoint_alerts = MockList([
-        alert for alert in alerts
-        if alert.endpoint_id == endpoint.id
-        and alert.status in [EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED]
-    ][:8])
-    audit_events = MockList([
-        event for event in events
-        if getattr(getattr(event, 'endpoint', None), 'id', None) == endpoint.id
-    ][:8])
-    endpoint_sector = infer_endpoint_sector(endpoint.hostname, endpoint.domain, endpoint.last_logged_user)
-    endpoint_type = infer_endpoint_type(endpoint.hostname, endpoint.os_name, snapshot)
-    endpoint_attention = endpoint_attention_summary(endpoint, primary_disk, defender_filter_state(snapshot.defender_status), health, snapshot)
-
-    return {
-        'active_nav': 'endpoints',
-        'endpoint': endpoint,
-        'snapshot': snapshot,
-        'using_mock_rmm_data': True,
-        'memory_total_gb': format_bytes_gb(snapshot.memory_total_bytes),
-        'uptime_display': format_uptime(snapshot.uptime_seconds),
-        'disks': disks,
-        'installed_software': software_rows,
-        'defender': defender,
-        'primary_disk': primary_disk,
-        'health': health,
-        'health_breakdown': build_endpoint_health_breakdown(endpoint, primary_disk, defender, endpoint_alerts, snapshot),
-        'endpoint_attention': endpoint_attention,
-        'endpoint_sector': endpoint_sector,
-        'endpoint_type': endpoint_type,
-        'endpoint_type_label': endpoint_type_label(endpoint_type),
-        'smart_badges': smart_badges,
-        'primary_ip': endpoint.last_ip or (snapshot.ips[0] if snapshot.ips else ''),
-        'recommended_agent_version': latest_agent_version(),
-        'agent_version_state': agent_version_state(endpoint.agent_version, latest_agent_version()),
-        'endpoint_alerts': endpoint_alerts,
-        'audit_events': audit_events,
-        'related_tickets': [],
-        'patch_rows': build_endpoint_patch_rows(endpoint),
-        'task_rows': build_endpoint_task_rows(endpoint),
-        'can_view_printer_inventory': False,
-        'can_request_printer_inventory': False,
-        'printer_inventory': None,
-        'printer_inventory_collected_at': None,
-        'printer_inventory_received_at': None,
-        'printer_inventory_stale': True,
-        'printer_inventory_preview': True,
-    }
 def _iso_or_none(value):
     if not value:
         return None
@@ -3385,8 +2744,13 @@ def operational_action_availability(endpoint, user):
     scopes = getattr(settings, 'NIGHTOWL_ADMIN_ACTION_SCOPES', {})
     scope = scopes.get(str(endpoint.pk), {}) if isinstance(scopes, dict) else {}
     scope = scope if isinstance(scope, dict) else {}
+    from agents.service_manager import service_control_availability
+    service_controls = service_control_availability(endpoint, user)
     for definition in actions:
         name = definition.action_id
+        if name in admin.SERVICES:
+            result[name].update(service_controls[name])
+            continue
         try:
             authorize(user, name)
             authorize_scope(user, endpoint, name)
@@ -3397,32 +2761,60 @@ def operational_action_availability(endpoint, user):
                 if not getattr(settings, 'NIGHTOWL_ADMIN_ACTIONS_ENABLED', False):
                     result[name]['reason'] = 'Ações administrativas desativadas no backend.'
                     continue
-                if name in admin.SERVICES and not getattr(settings, 'NIGHTOWL_SERVICE_CONTROL_ENABLED', False):
-                    result[name]['reason'] = 'Controle de serviços desativado no backend.'
-                    continue
                 if name == 'gpupdate':
                     if scope.get(name) is not True:
                         result[name]['reason'] = 'Recurso não autorizado para este endpoint.'
-                        continue
-                else:
-                    allowed = scope.get(name)
-                    if not isinstance(allowed, list):
-                        result[name]['reason'] = 'Recurso não autorizado para este endpoint.'
-                        continue
-                    for service in allowed:
-                        try:
-                            admin.validate_parameters(name, {'service_name': service})
-                            result[name]['services'].append(service)
-                        except ValueError:
-                            continue
-                    if not result[name]['services']:
-                        result[name]['reason'] = 'Nenhum serviço autorizado para este endpoint.'
                         continue
             result[name]['enabled'] = True
         except PermissionError:
             result[name]['reason'] = 'Operação não autorizada para este usuário ou endpoint.'
             continue
     return result
+
+
+def _terminal_grant_management_access(user, endpoint):
+    from agents.assisted_terminal_grants import can_manage_assisted_grant
+    from agents.terminal_grants import PILOT_ENDPOINT_ID
+    from agents.terminal_sessions import has_explicit_admin_permission
+
+    conpty = can_manage_assisted_grant(user, endpoint.pk)
+    admin = (not settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY or endpoint.pk == PILOT_ENDPOINT_ID)
+    admin = bool(admin and is_nightowl_technical_user(user) and
+        has_explicit_admin_permission(user, 'manage_admin_terminal_grant'))
+    return conpty, admin
+
+
+@login_required
+def endpoint_terminal_grants(request, pk):
+    endpoint = resolve_agent_endpoint(pk)
+    if endpoint is None:
+        raise Http404('Endpoint nao encontrado.')
+    conpty_manage, admin_manage = _terminal_grant_management_access(request.user, endpoint)
+    if not (conpty_manage or admin_manage):
+        raise PermissionDenied
+
+    context = {'active_nav': 'endpoints', 'endpoint': endpoint,
+        'terminal_conpty_grant_manage': conpty_manage,
+        'terminal_admin_grant_manage': admin_manage}
+    if conpty_manage:
+        from agents.assisted_terminal_grants import inspect_assisted_grant
+        from agents.terminal_grants import PILOT_MACHINE_ID, PILOT_OPERATOR_USERNAME
+        from agents.terminal_sessions import has_explicit_admin_permission
+
+        context.update(terminal_conpty_grant_self_manage=(
+            str(request.user.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold() and
+            not has_explicit_admin_permission(request.user, 'manage_conpty_terminal_grant')),
+            terminal_conpty_grant_operator=PILOT_OPERATOR_USERNAME,
+            terminal_conpty_grant_machine_id=PILOT_MACHINE_ID)
+        try:
+            context['terminal_conpty_grant_status'] = inspect_assisted_grant(endpoint_id=endpoint.pk)
+        except (PermissionDenied, ValidationError):
+            context['terminal_conpty_grant_status'] = {'grant_current': False, 'allow_admin_auth': False}
+    if admin_manage and settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY:
+        from agents.terminal_grants import PILOT_MACHINE_ID, PILOT_OPERATOR_USERNAME
+        context.update(terminal_admin_grant_machine_id=PILOT_MACHINE_ID,
+            terminal_admin_grant_operator=PILOT_OPERATOR_USERNAME)
+    return render(request, 'dashboard/endpoint_terminal_grants.html', context)
 
 
 def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention, endpoint_sector, endpoint_type, endpoint_alerts, audit_events, related_tickets, *, request=None):
@@ -3809,8 +3201,8 @@ def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention
 def endpoint_detail(request, pk):
     endpoint = resolve_agent_endpoint(pk)
     if endpoint is None:
-        context = build_mock_endpoint_detail_context(pk)
-        return render(request, 'dashboard/endpoint_detail.html', context)
+        raise Http404('Endpoint nao encontrado.')
+
 
     snapshot = get_endpoint_detail_snapshot(endpoint)
 
@@ -3861,8 +3253,6 @@ def endpoint_detail(request, pk):
         'endpoint_alerts': endpoint_alerts,
         'audit_events': audit_events,
         'related_tickets': related_tickets,
-        'patch_rows': build_endpoint_patch_rows(endpoint),
-        'task_rows': build_endpoint_task_rows(endpoint),
     }
     printer_user = request.user
     context['can_view_printer_inventory'] = bool(
@@ -3943,9 +3333,7 @@ def endpoint_detail(request, pk):
         last_recovery = RemoteInstallJob.objects.filter(endpoint=endpoint, diagnostics__operation='offline_recovery').order_by('-created_at').first()
         context['winrm_authentication'] = 'validada na última recuperação' if last_recovery and last_recovery.status == 'COMPLETED' else 'não verificada'
         context['winrm_authentication_at'] = last_recovery.finished_at if last_recovery else None
-    from agents.terminal_sessions import (LIFETIME_SECONDS, authorize as authorize_terminal,
-        validate_mode as validate_terminal_mode, enabled as terminal_enabled)
-    from agents.internal_jobs import internal_capability
+    from agents.terminal_sessions import LIFETIME_SECONDS, mode_availability
     context['terminal_available'] = False
     context['terminal_session_limit_minutes'] = max(1, (LIFETIME_SECONDS + 59) // 60)
     context['terminal_conpty_inline_authorization'] = False
@@ -3954,110 +3342,19 @@ def endpoint_detail(request, pk):
     context['terminal_unavailable_reason'] = ''
     context['terminal_admin_auth_unavailable_reason'] = ''
     context['terminal_conpty_unavailable_reason'] = ''
-    from agents.terminal_grants import PILOT_ENDPOINT_ID, PILOT_MACHINE_ID, PILOT_OPERATOR_USERNAME
-    from agents.terminal_sessions import has_explicit_admin_permission
-    from agents.assisted_terminal_grants import can_manage_assisted_grant
-    pilot_terminal = settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY
-    if pilot_terminal and endpoint.pk == PILOT_ENDPOINT_ID and can_manage_assisted_grant(request.user, endpoint.pk):
-        context['terminal_conpty_grant_manage'] = True
-        context['terminal_conpty_grant_self_manage'] = (
-            str(request.user.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold() and
-            not has_explicit_admin_permission(request.user, 'manage_conpty_terminal_grant'))
-        context['terminal_conpty_grant_operator'] = PILOT_OPERATOR_USERNAME
-        context['terminal_conpty_grant_machine_id'] = PILOT_MACHINE_ID
-        from agents.assisted_terminal_grants import inspect_assisted_grant
-        try:
-            context['terminal_conpty_grant_status'] = inspect_assisted_grant(endpoint_id=endpoint.pk)
-        except (PermissionDenied, ValidationError):
-            context['terminal_conpty_grant_status'] = {'grant_current': False, 'allow_admin_auth': False}
-    if ((not pilot_terminal or endpoint.pk == PILOT_ENDPOINT_ID) and is_nightowl_technical_user(request.user) and
-            has_explicit_admin_permission(request.user, 'manage_admin_terminal_grant')):
-        context['terminal_admin_grant_manage'] = True
-        if pilot_terminal:
-            context['terminal_admin_grant_machine_id'] = PILOT_MACHINE_ID
-            context['terminal_admin_grant_operator'] = PILOT_OPERATOR_USERNAME
-    if getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False):
-        from agents.models import AdminTerminalAccessGrant
-        admin_grant = AdminTerminalAccessGrant.objects.filter(operator=request.user, endpoint=endpoint,
-            enabled=True, machine_id=endpoint.machine_id).first()
-        admin_grant_revoked = AdminTerminalAccessGrant.objects.filter(
-            operator=request.user, endpoint=endpoint, enabled=False).exists()
-        inline_admin_scope = (pilot_terminal and endpoint.pk == PILOT_ENDPOINT_ID and
-            str(endpoint.machine_id or '').casefold() == PILOT_MACHINE_ID.casefold() and
-            not admin_grant_revoked and
-            str(request.user.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold())
-        context['terminal_admin_inline_authorization'] = bool(inline_admin_scope)
-        admin_grant_current = bool(admin_grant and
-            (not settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY if admin_grant.expires_at is None
-             else admin_grant.expires_at > timezone.now()))
-        if not terminal_enabled():
-            context['terminal_admin_auth_unavailable_reason'] = 'Terminal remoto ou modo de processo único está desativado no backend.'
-        elif not endpoint.is_active or endpoint.has_terminal_lifecycle:
-            context['terminal_admin_auth_unavailable_reason'] = 'Endpoint inativo ou em ciclo de vida terminal.'
-        elif not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1:
-            context['terminal_admin_auth_unavailable_reason'] = 'A identidade do endpoint não está confirmada como única.'
-        elif not is_nightowl_technical_user(request.user) or not has_explicit_admin_permission(request.user, 'open_admin_terminalsession'):
-            context['terminal_admin_auth_unavailable_reason'] = 'Seu usuário não possui autorização RBAC para terminal administrativo.'
-        elif admin_grant_revoked:
-            context['terminal_admin_auth_unavailable_reason'] = 'A autorização administrativa foi revogada e exige restauração administrativa.'
-        elif not admin_grant_current and not inline_admin_scope:
-            context['terminal_admin_auth_unavailable_reason'] = 'Não existe grant administrativo vigente para este operador e endpoint.'
-        elif not internal_capability(endpoint, 'remote_terminal_transport:1'):
-            context['terminal_admin_auth_unavailable_reason'] = 'O heartbeat recente não confirmou remote_terminal_transport:1.'
-        elif not internal_capability(endpoint, 'remote_terminal_admin_auth:1'):
-            context['terminal_admin_auth_unavailable_reason'] = 'O heartbeat recente não confirmou remote_terminal_admin_auth:1.'
-        else:
-            try:
-                authorize_terminal(request.user, endpoint, 'admin_auth')
-                validate_terminal_mode(request.user, endpoint, 'admin_auth',
-                    inline_authorization=inline_admin_scope)
-                context['terminal_admin_auth_available'] = True
-            except (ValueError, PermissionError):
-                context['terminal_admin_auth_unavailable_reason'] = 'Outro requisito de autorização administrativa não foi atendido.'
+    context['terminal_grant_management_available'] = any(
+        _terminal_grant_management_access(request.user, endpoint))
+    admin_auth = mode_availability(request.user, endpoint, 'admin_auth')
+    conpty = mode_availability(request.user, endpoint, 'conpty')
+    context['terminal_admin_auth_available'] = admin_auth['available']
+    context['terminal_admin_inline_authorization'] = admin_auth['inline_authorization']
+    context['terminal_admin_auth_unavailable_reason'] = admin_auth['reason']
+    context['terminal_available'] = conpty['available']
+    context['terminal_conpty_inline_authorization'] = conpty['inline_authorization']
+    context['terminal_conpty_unavailable_reason'] = conpty['reason']
     if context['terminal_admin_auth_available'] and context['can_view_physical_assets']:
         from agents.asset_registry import registered_responsible
         context['terminal_registered_user'] = registered_responsible(endpoint)
-    if not terminal_enabled():
-        context['terminal_conpty_unavailable_reason'] = 'Terminal remoto ou modo de processo único está desativado no backend.'
-    elif not getattr(settings, 'NIGHTOWL_TERMINAL_BROWSER_ENABLED', False):
-        context['terminal_conpty_unavailable_reason'] = 'A interface de terminal no navegador está desativada no backend.'
-    elif not getattr(settings, 'NIGHTOWL_TERMINAL_CONPTY_ENABLED', False):
-        context['terminal_conpty_unavailable_reason'] = 'Terminal ConPTY está desativado no backend.'
-    else:
-        from agents.internal_jobs import internal_capability
-        from agents.models import TerminalAccessGrant
-        grant = TerminalAccessGrant.objects.filter(operator=request.user, endpoint=endpoint).first()
-        grant_current = bool(grant and grant.enabled and grant.allow_conpty and grant.expires_at and
-            grant.expires_at > timezone.now())
-        from agents.assisted_terminal_grants import can_issue_inline_assisted_grant
-        inline_conpty_scope = can_issue_inline_assisted_grant(request.user, endpoint.pk)
-        context['terminal_conpty_inline_authorization'] = bool(inline_conpty_scope)
-        if not endpoint.is_active or endpoint.has_terminal_lifecycle:
-            context['terminal_conpty_unavailable_reason'] = 'Endpoint inativo ou em ciclo de vida terminal.'
-        elif not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1:
-            context['terminal_conpty_unavailable_reason'] = 'A identidade do endpoint não está confirmada como única.'
-        elif (not is_nightowl_technical_user(request.user) or
-              not has_explicit_admin_permission(request.user, 'open_terminalsession')):
-            context['terminal_conpty_unavailable_reason'] = 'Seu usuário não tem autorização RBAC para terminal assistido.'
-        elif grant and not grant.enabled:
-            context['terminal_conpty_unavailable_reason'] = 'A autorização ConPTY foi revogada e exige restauração administrativa.'
-        elif grant and grant.allow_admin_auth:
-            context['terminal_conpty_unavailable_reason'] = 'A autorização existente mistura modos; solicite revisão administrativa.'
-        elif not grant_current and not inline_conpty_scope:
-            context['terminal_conpty_unavailable_reason'] = 'Este operador não está no escopo de autorização inline do piloto.'
-        elif not internal_capability(endpoint, 'remote_terminal_transport:1'):
-            context['terminal_conpty_unavailable_reason'] = 'O heartbeat recente não confirmou remote_terminal_transport:1.'
-        elif not internal_capability(endpoint, 'remote_terminal_conpty:1'):
-            context['terminal_conpty_unavailable_reason'] = 'O heartbeat recente não confirmou remote_terminal_conpty:1.'
-        else:
-            try:
-                use_inline_authorization = not grant_current
-                authorize_terminal(request.user, endpoint, 'conpty', inline_authorization=use_inline_authorization)
-                validate_terminal_mode(request.user, endpoint, 'conpty',
-                    inline_authorization=use_inline_authorization)
-                context['terminal_available'] = True
-            except (ValueError, PermissionError):
-                context['terminal_conpty_unavailable_reason'] = 'Outro requisito de autorização do terminal não foi atendido.'
     if not context['terminal_admin_auth_available'] and not context['terminal_available']:
         if getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False):
             context['terminal_unavailable_reason'] = (
@@ -5688,41 +4985,6 @@ def policy_audit_logs(policy):
 
 
 def software_policies(request):
-    if request.GET.get('mock') == '1' or not SoftwarePolicy.objects.exists():
-        endpoints = mock_rmm_endpoints()
-        policies, violations, exceptions, logs_by_policy = mock_policy_context(endpoints)
-        endpoint_options_data = [
-            {
-                'id': str(endpoint.id),
-                'label': f'{endpoint.hostname} - {endpoint.domain or "sem dominio"} - {endpoint.status}',
-            }
-            for endpoint in endpoints
-        ]
-        summary = {
-            'active': sum(policy['is_active'] and not policy['monitor_only'] for policy in policies),
-            'inactive': sum(not policy['is_active'] for policy in policies),
-            'monitoring': sum(policy['monitor_only'] for policy in policies),
-            'exceptions': len(exceptions),
-            'expired_exceptions': sum(exception['status'] == 'expired' for exception in exceptions),
-            'total': len(policies),
-        }
-        context = {
-            'active_nav': 'software_policies',
-            'policies': policies,
-            'violations': violations,
-            'exceptions': exceptions,
-            'logs_by_policy': logs_by_policy,
-            'summary': summary,
-            'endpoint_options': endpoints,
-            'endpoint_options_data': endpoint_options_data,
-            'policy_type_options': SoftwarePolicy.TYPE_CHOICES,
-            'match_type_options': SoftwarePolicy.MATCH_CHOICES,
-            'scope_type_options': SoftwarePolicy.SCOPE_CHOICES,
-            'severity_options': SoftwarePolicy.SEVERITY_CHOICES,
-            'using_mock_rmm_data': True,
-        }
-        return render(request, 'dashboard/software_policies.html', context)
-
     policy_queryset = SoftwarePolicy.objects.prefetch_related(
         'exceptions__endpoint',
         'violations__endpoint',

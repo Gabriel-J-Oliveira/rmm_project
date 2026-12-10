@@ -14,7 +14,6 @@
 <link rel="stylesheet" href="{% static 'vendor/xterm/xterm.css' %}">
 <link rel="stylesheet" href="{% static 'css/endpoint_terminal.css' %}">
 {% endif %}
-{% if terminal_conpty_grant_manage %}<link rel="stylesheet" href="{% static 'css/terminal_conpty_grant.css' %}?v=rc49-1a">{% endif %}
 <link rel="stylesheet" href="{% static 'css/endpoint_detail_refinement.css' %}?v=rc47-05-04b-2">
 <link rel="stylesheet" href="{% static 'css/endpoint_printer_inventory.css' %}?v=rc49-08a-1">
 {% if can_view_physical_assets %}<link rel="stylesheet" href="{% static 'css/endpoint_asset_records.css' %}?v=rc49-01a-1">{% endif %}
@@ -34,7 +33,6 @@
                 <h1 class="page-title"><span class="page-header-icon"><i data-lucide="monitor-cog"></i></span>{{ endpoint.hostname|default:"Endpoint" }}</h1>
                 <span class="status-badge status-{{ endpoint.status }}">{{ endpoint.get_status_display|default:"Unknown" }}</span>
                 {% if endpoint_data_badge %}<span class="smart-badge badge-success" data-endpoint-source-badge>{{ endpoint_data_badge }}</span>{% endif %}
-                {% if using_mock_rmm_data %}<span class="smart-badge badge-admin">Preview mockado</span>{% endif %}
             </div>
             <div class="endpoint-critical-strip">
                 <span class="endpoint-health-pill {{ health.class }}">{% if health.score != None %}Sa&uacute;de {{ health.score }}/100{% else %}Sa&uacute;de indispon&iacute;vel{% endif %}</span>
@@ -189,7 +187,7 @@
                 </article>
 
                 <article class="panel endpoint-dense-card endpoint-tickets-card" data-overview-card="tickets">
-                    <header><h2><i data-lucide="ticket"></i>Chamados relacionados</h2><button type="button" data-endpoint-action="create_ticket"><i data-lucide="ticket"></i>Criar chamado</button></header>
+                    <header><h2><i data-lucide="ticket"></i>Chamados relacionados</h2><a href="{% url 'tickets:create' %}?endpoint={{ endpoint.id }}"><i data-lucide="ticket"></i>Criar chamado</a></header>
                     <div data-overview-slot="tickets-body"><div class="endpoint-task-list endpoint-skeleton-list"><article></article></div></div>
                 </article>
             </section>
@@ -279,8 +277,6 @@
                     <div class="disk-meta"><span>Total: {{ disk.size_gb|default_if_none:"-" }} GiB</span><span>Livre: {{ disk.free_gb|default_if_none:"-" }} GiB</span></div>
                     {% if disk.used_percent != None %}<div class="disk-bar"><span class="disk-fill disk-{{ disk.level }}" style="width: {{ disk.used_percent }}%"></span></div>{% endif %}
                     <footer>
-                        <button type="button" data-endpoint-action="check_disk">Ver detalhes</button>
-                        <button type="button" data-endpoint-action="run_cleanup">Executar limpeza</button>
                         <a href="{% url 'tickets:create' %}?endpoint={{ endpoint.id }}">Criar chamado</a>
                     </footer>
                 </article>
@@ -316,7 +312,7 @@
                             <td class="mono">{{ software.version|default:"-" }}</td>
                             <td>{{ software.publisher|default:"-" }}</td>
                             <td>{% if snapshot.received_at %}{{ snapshot.received_at|date:"d/m/Y H:i" }}{% else %}-{% endif %}</td>
-                            <td class="software-actions"><button type="button" data-endpoint-action="copy_summary">Permitir</button><button type="button" data-endpoint-action="copy_summary">Proibir</button><button type="button" data-endpoint-action="create_ticket">Remover</button></td>
+                            <td class="software-actions">Somente leitura</td>
                         </tr>
                         {% empty %}
                         <tr><td colspan="7" class="empty-state">Nenhum software informado.</td></tr>
@@ -335,8 +331,8 @@
                 <dl class="endpoint-fact-list">
                     <div><dt>Engine</dt><dd class="mono">{{ snapshot.defender_status.engine_version|default:"-" }}</dd></div>
                     <div><dt>Assinatura</dt><dd class="mono">{{ snapshot.defender_status.antivirus_signature_last_updated|default:"-" }}</dd></div>
-                    <div><dt>Firewall</dt><dd>Ativo <span class="muted-inline">mock</span></dd></div>
-                    <div><dt>BitLocker</dt><dd>Coleta pendente <span class="muted-inline">mock</span></dd></div>
+                    <div><dt>Firewall</dt><dd>Não coletado</dd></div>
+                    <div><dt>BitLocker</dt><dd>Não coletado</dd></div>
                 </dl>
             </article>
             <article class="panel endpoint-dense-card">
@@ -360,12 +356,8 @@
 
     <section class="endpoint-tab-panel" data-endpoint-tab-panel="patches" data-dynamic-endpoint-panel hidden>
         <section class="panel endpoint-dense-card">
-            <header><h2><i data-lucide="badge-check"></i>Patches e conformidade</h2><span class="muted-inline">Preview</span></header>
-            <div class="endpoint-task-list">
-                {% for patch in patch_rows %}
-                <article><span class="severity-badge severity-{{ patch.severity }}">{{ patch.status }}</span><div><strong>{{ patch.name }}</strong><p>{% if patch.installed_at %}Refer&ecirc;ncia {{ patch.installed_at|relative_time }}{% else %}Sem data coletada{% endif %}</p></div></article>
-                {% endfor %}
-            </div>
+            <header><h2><i data-lucide="badge-check"></i>Patches e conformidade</h2></header>
+            <div class="endpoint-task-list"><p class="empty-state">Nenhuma evidência de patches foi recebida.</p></div>
         </section>
     </section>
 
@@ -488,8 +480,7 @@
                 <div data-endpoint-actions-critical></div>
                 {% if terminal_available %}<details class="endpoint-terminal-disclosure" data-terminal-conpty-panel><summary>Terminal PowerShell assistido</summary>{% include 'dashboard/endpoint_terminal.html' %}</details>{% endif %}
                 {% if terminal_admin_auth_available %}{% include 'dashboard/terminal_admin_auth.html' %}{% endif %}
-                {% if terminal_admin_grant_manage %}{% include 'dashboard/terminal_admin_grant.html' %}{% endif %}
-                {% if terminal_conpty_grant_manage %}{% include 'dashboard/terminal_conpty_grant.html' %}{% endif %}
+                {% if terminal_grant_management_available %}<a class="endpoint-terminal-grant-link" href="{% url 'dashboard:endpoint-terminal-grants' endpoint.pk %}">Gerenciar autorizações de terminal</a>{% endif %}
             </div>
             <aside class="panel endpoint-dense-card endpoint-jobs-panel" aria-labelledby="endpoint-jobs-title">
                 <header class="endpoint-jobs-header"><h2 id="endpoint-jobs-title"><i data-lucide="history"></i>&Uacute;ltimos jobs</h2><button type="button" data-refresh-endpoint aria-label="Atualizar jobs"><i data-lucide="refresh-ccw"></i></button></header>
@@ -591,8 +582,6 @@
 {% if terminal_available %}
 <script src="{% static 'js/endpoint_terminal.js' %}"></script>
 {% endif %}
-{% if terminal_admin_grant_manage %}<script src="{% static 'js/terminal_admin_grant.js' %}?v=rc49-grant-2"></script>{% endif %}
-{% if terminal_conpty_grant_manage %}<script src="{% static 'js/terminal_conpty_grant.js' %}?v=rc49-1a"></script>{% endif %}
 <script src="{% static 'js/nightowl_operational.js' %}"></script>
 <script src="{% static 'js/endpoint_monitoring.js' %}?v=telemetry-management-3"></script>
 <script src="{% static 'js/job_display.js' %}"></script>

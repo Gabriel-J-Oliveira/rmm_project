@@ -23,20 +23,6 @@
         return element ? element.closest("[data-endpoint-row]") : null;
     }
 
-    function runEndpointAction(action, row, message) {
-        const endpoint = row ? row.dataset.endpoint : "Endpoints";
-        if (operational && typeof operational.runAction === "function") {
-            operational.runAction(action, {
-                endpoint,
-                card: row,
-                toastOptions: { target: toast, timeout: 2800 },
-                description: message || `${action} solicitado para ${endpoint}.`
-            });
-            return;
-        }
-        showToast(message || `${action} solicitado para ${endpoint}.`);
-    }
-
     async function copyValue(value, label) {
         if (!value) {
             showToast(`${label || "Valor"} indisponivel.`);
@@ -374,13 +360,6 @@
                 copyValue(type === "ip" ? row?.dataset.ip : row?.dataset.endpoint, type === "ip" ? "IP" : "Hostname");
                 return;
             }
-            const actionButton = target.closest("[data-endpoint-action]");
-            if (actionButton) {
-                event.preventDefault();
-                event.stopPropagation();
-                runEndpointAction(actionButton.dataset.endpointAction, row);
-                root.querySelectorAll(".endpoint-action-popover").forEach(item => { item.hidden = true; });
-            }
         });
 
         document.addEventListener("click", function (event) {
@@ -395,26 +374,6 @@
                 notifySelectionChanged();
             }
         };
-
-        root.querySelectorAll("[data-bulk-endpoint-action]").forEach(function (button) {
-            button.addEventListener("click", function () {
-                const selected = Array.from(selectedEndpoints.entries());
-                if (!selected.length) {
-                    showToast("Selecione pelo menos um endpoint.");
-                    return;
-                }
-                selected.forEach(([id, hostname]) => {
-                    if (operational && typeof operational.runAction === "function") {
-                        operational.runAction(button.dataset.bulkEndpointAction, {
-                            endpoint: hostname,
-                            toastOptions: { target: toast, timeout: 2800 },
-                            description: `${button.textContent.trim()} aplicado em ${hostname}.`
-                        });
-                    }
-                });
-                showToast(`${button.textContent.trim()} aplicado em ${selected.length} endpoint(s).`);
-            });
-        });
 
         if (!serverPaginated) {
             const tableRows = Array.from(root.querySelectorAll("tr[data-endpoint-row]"));
@@ -442,15 +401,4 @@
         }
     }
 
-    document.querySelectorAll("[data-endpoint-action]").forEach(function (button) {
-        if (root && root.contains(button)) return;
-        button.addEventListener("click", function () {
-            const endpoint = button.dataset.endpoint || "Endpoints";
-            if (operational && typeof operational.runAction === "function") {
-                operational.runAction(button.dataset.endpointAction, { endpoint, toastOptions: { target: toast, timeout: 2800 } });
-                return;
-            }
-            showToast(`${button.textContent.trim()} solicitado.`);
-        });
-    });
 }());

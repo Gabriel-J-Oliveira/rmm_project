@@ -16,11 +16,6 @@
     var currentPayload = "";
 
     if (operational) {
-        operational.renderStoredEvents(root);
-    }
-
-    root.__nightowlEvents = operational ? operational.collectEventItems(root) : [];
-    if (operational) {
         operational.initOperationalChrome(root, { countSelector: "[data-event-card]", staleAfterSeconds: 240 });
     }
 
@@ -221,50 +216,13 @@
         }
     });
 
-    window.addEventListener("nightowl:event-created", function () {
-        if (operational) {
-            operational.renderStoredEvents(root);
-        }
-    });
-
     root.querySelectorAll("[data-event-copy]").forEach(function (button) {
         button.addEventListener("click", function () {
-            if (navigator.clipboard && currentPayload) {
-                navigator.clipboard.writeText(currentPayload).then(function () {
-                    if (operational) {
-                        operational.runAction("copy_summary", {
-                            toastOptions: { target: toast, timeout: 2600 },
-                            description: "Payload técnico copiado no frontend."
-                        });
-                    } else {
-                        showToast("Detalhes do evento copiados.");
-                    }
-                }).catch(function () {
-                    showToast("Não foi possível copiar automaticamente.");
-                });
-                return;
-            }
-            if (operational) {
-                operational.runAction("copy_summary", {
-                    toastOptions: { target: toast, timeout: 2600 },
-                    description: "Payload técnico disponível no drawer."
-                });
-            } else {
-                showToast("Detalhes disponíveis no payload técnico.");
-            }
-        });
-    });
-
-    root.querySelectorAll("[data-events-export]").forEach(function (button) {
-        button.addEventListener("click", function () {
-            if (operational) {
-                operational.runAction("export_events", {
-                    toastOptions: { target: toast, timeout: 2600 },
-                    description: "Exportação mockada de eventos solicitada na tela de auditoria."
-                });
-            } else {
-                showToast("Exportação de eventos preparada no mock. Backend real entra na próxima etapa.");
-            }
+            if (!currentPayload) return showToast("Não há payload disponível para copiar.");
+            var copy = operational ? operational.copyText(currentPayload) : navigator.clipboard.writeText(currentPayload);
+            copy.then(function () { showToast("Detalhes do evento copiados."); }).catch(function () {
+                showToast("Não foi possível copiar automaticamente.");
+            });
         });
     });
 

@@ -6,7 +6,6 @@
         return;
     }
 
-    const api = window.MockNightowlApi;
     const operational = window.NightOwlOperational;
     const toast = document.querySelector("[data-endpoint-toast]");
     const drawer = document.querySelector("[data-endpoint-drawer]");
@@ -499,24 +498,6 @@
         };
     }
 
-    function mergeEndpointDetails(realDetail, mockDetail) {
-        if (!realDetail) return mockDetail || null;
-        if (!mockDetail) return realDetail;
-        const merged = Object.assign({}, mockDetail, realDetail);
-        merged.source = "mixed";
-        merged.inventory = realDetail.inventory || null;
-        merged.disks = realDetail.disks && realDetail.disks.length ? realDetail.disks : [];
-        merged.software = realDetail.software && realDetail.software.length ? realDetail.software : [];
-        merged.security = realDetail.security || null;
-        merged.patches = realDetail.patches || null;
-        merged.events = realDetail.events && realDetail.events.length ? realDetail.events : [];
-        merged.jobs = realDetail.jobs && realDetail.jobs.length ? realDetail.jobs : [];
-        merged.alerts = realDetail.alerts && realDetail.alerts.length ? realDetail.alerts : mockDetail.alerts || [];
-        merged.tickets = realDetail.tickets && realDetail.tickets.length ? realDetail.tickets : mockDetail.tickets || [];
-        merged.collectionState = realDetail.collectionState || {};
-        return merged;
-    }
-
     function factList(items) {
         return '<dl class="endpoint-fact-list rmm-info-grid">' + items.map(function (item) {
             const rawValue = item.value == null || item.value === "" ? "-" : item.value;
@@ -723,8 +704,7 @@
         }
         return '<article class="disk-row"><div class="disk-row-header"><strong class="mono">' + escapeHtml(name) + '</strong><span class="disk-pill disk-pill-' + escapeHtml(severity) + '">' + escapeHtml(usedPercent) + '% usado</span></div>' +
             '<div class="disk-meta"><span>Total: ' + escapeHtml(totalGb) + ' GiB</span><span>Livre: ' + escapeHtml(freeGb) + ' GiB</span><span>FS: ' + escapeHtml(filesystem) + '</span><span>BitLocker: ' + escapeHtml(bitlockerStatus) + '</span><span>Saude: ' + escapeHtml(healthStatus) + '</span></div>' +
-            '<div class="disk-bar"><span class="disk-fill disk-' + escapeHtml(severity) + '" style="width:' + escapeHtml(usedPercent) + '%"></span></div>' +
-            '<footer>' + actionButton("check_disk", "Verificar disco", "hard-drive") + actionButton("run_cleanup", "Executar limpeza", "sparkles") + actionButton("create_ticket", "Criar chamado", "ticket") + "</footer></article>";
+            '<div class="disk-bar"><span class="disk-fill disk-' + escapeHtml(severity) + '" style="width:' + escapeHtml(usedPercent) + '%"></span></div></article>';
     }
 
     function renderDiskList(disks, compact) {
@@ -841,25 +821,16 @@
         }[value] || "sem atualizacao recente";
     }
 
-    function actionGroup(title, buttons, groupId) {
-        return '<section class="endpoint-action-group"' + (groupId ? ' data-action-group="' + escapeHtml(groupId) + '"' : '') + '><h3>' + escapeHtml(title) + '</h3><div>' + buttons.join("") + '</div></section>';
-    }
-
     function renderQuickActions() {
-        return '<div class="endpoint-action-groups">' +
-            actionGroup("Inventario", [
-                actionButton("force_inventory", "Forcar inventario", "refresh-ccw"),
-                actionButton("collect_software", "Coletar software", "package-search"),
-                actionButton("check_disk", "Coletar discos", "hard-drive")
-            ], "inventory") +
-            actionGroup("Seguranca", [
-                actionButton("check_defender", "Verificar Defender", "shield-check")
-            ]) +
-            actionGroup("Agente", [
-                actionButton("restart_agent", "Reiniciar agente", "rotate-ccw"),
-                actionButton("update_agent", "Atualizar agente", "download-cloud")
-            ]) +
-        '</div>';
+        const items = Object.values(asObject(endpointDetail && endpointDetail.nativeActions)).filter(function (item) {
+            return item && item.display_in_quick_actions;
+        });
+        if (!items.length) return emptyState("Nenhuma ação disponível", "As ações autorizadas aparecerão quando houver suporte e elegibilidade confirmados.", "lock");
+        return '<div class="endpoint-action-groups"><section class="endpoint-action-group"><h3>Ações disponíveis</h3><div>' + items.map(function (item) {
+            const available = asObject(item.availability);
+            const reason = available.reason || "Ação indisponível";
+            return '<div class="endpoint-action-availability"><button type="button" class="endpoint-quick-action-button" data-endpoint-action="' + escapeHtml(item.id) + '"' + (available.enabled ? "" : ' disabled title="' + escapeHtml(reason) + '"') + '><i data-lucide="' + escapeHtml(item.icon || "circle") + '"></i><span>' + escapeHtml(item.name) + '</span></button>' + (available.enabled ? "" : "<small>" + escapeHtml(reason) + "</small>") + "</div>";
+        }).join("") + "</div></section></div>";
     }
 
     function jobResultLabel(job) {
@@ -1181,7 +1152,7 @@
                 return '<button class="software-chip ' + (softwareRisk === risk ? "active" : "") + '" type="button" data-software-risk="' + risk + '">' + escapeHtml(risk === "all" ? "Todos os riscos" : risk) + "</button>";
             }).join("") + '</div>' +
             (filtered.length ? '<div class="table-wrap software-table-wrap"><table class="endpoint-table software-table"><thead><tr><th>Nome</th><th>Categoria</th><th>Risco</th><th>Versao</th><th>Fabricante</th><th>Arquitetura</th><th>Origem</th><th>Instalado em</th><th>Acoes futuras</th></tr></thead><tbody>' + filtered.map(function (software) {
-                return '<tr><td><strong>' + escapeHtml(software.name) + '</strong></td><td><span class="software-badge category-' + escapeHtml(software.category) + '">' + escapeHtml(software.category) + '</span></td><td><span class="software-badge risk-' + escapeHtml(software.risk) + '">' + escapeHtml(software.risk) + '</span></td><td class="mono">' + escapeHtml(software.version || "-") + '</td><td>' + escapeHtml(software.publisher || "-") + '</td><td>' + escapeHtml(software.architecture || "-") + '</td><td class="mono">' + escapeHtml(software.source || "-") + '</td><td>' + escapeHtml(formatDate(software.installedAt)) + '</td><td class="software-actions"><button type="button" data-endpoint-action="copy_summary">Permitir</button><button type="button" data-endpoint-action="copy_summary">Proibir</button><button type="button" data-endpoint-action="create_ticket">Solicitar remocao</button></td></tr>';
+                return '<tr><td><strong>' + escapeHtml(software.name) + '</strong></td><td><span class="software-badge category-' + escapeHtml(software.category) + '">' + escapeHtml(software.category) + '</span></td><td><span class="software-badge risk-' + escapeHtml(software.risk) + '">' + escapeHtml(software.risk) + '</span></td><td class="mono">' + escapeHtml(software.version || "-") + '</td><td>' + escapeHtml(software.publisher || "-") + '</td><td>' + escapeHtml(software.architecture || "-") + '</td><td class="mono">' + escapeHtml(software.source || "-") + '</td><td>' + escapeHtml(formatDate(software.installedAt)) + '</td><td class="software-actions">Somente leitura</td></tr>';
             }).join("") + "</tbody></table></div>" : emptyState("Nenhum software no filtro", "Ajuste busca, categoria ou risco.", "package")) + "</section>";
     }
 
@@ -1207,7 +1178,7 @@
                 { label: "BitLocker", value: security.bitlocker },
                 { label: "RDP", value: security.rdpEnabled == null ? "-" : security.rdpEnabled ? "Habilitado" : "Desabilitado" },
                 { label: "UAC", value: security.uacEnabled == null ? "-" : security.uacEnabled ? "Habilitado" : "Desabilitado" }
-            ]) + '<div class="endpoint-remote-actions-grid">' + actionButton("check_defender", "Verificar Defender", "shield-check") + actionButton("execute_check", "Verificar seguranca", "shield-alert") + actionButton("create_ticket", "Criar chamado", "ticket") + actionButton("copy_summary", "Criar regra", "file-plus-2") + '</div></article>' +
+            ]) + '</article>' +
             '<article class="panel endpoint-dense-card endpoint-security-events"><header><h2>' + icon("history") + 'Ultimos eventos de seguranca</h2></header>' + renderEvents(securityEvents, 5, false) + '</article>' +
             '<article class="panel endpoint-dense-card"><header><h2>' + icon("radio-tower") + 'Acesso remoto</h2></header>' + ((security.remoteTools || []).length ? '<div class="endpoint-task-list">' + security.remoteTools.map(function (tool) { return '<article><span class="severity-badge severity-security">Risco</span><div><strong>' + escapeHtml(tool) + '</strong><p>Ferramenta de acesso remoto detectada.</p></div></article>'; }).join("") + '</div>' : emptyState("Sem acesso remoto de risco", "Nenhuma ferramenta sensivel listada.", "check-circle")) + '</article>' +
             '<article class="panel endpoint-dense-card"><header><h2>' + icon("users") + 'Administradores locais</h2></header>' + (admins.length ? '<div class="endpoint-task-list">' + admins.map(function (admin) { return '<article><span class="severity-badge severity-info">Admin</span><div><strong class="mono">' + escapeHtml(admin) + '</strong><p>Membro local detectado pelo agente.</p></div></article>'; }).join("") + '</div>' : emptyState("Sem administradores coletados", "A coleta ainda nao retornou membros locais.", "users")) + '</article>' +
@@ -1225,8 +1196,8 @@
         return '<div class="endpoint-compact-grid security-grid">' +
             '<article class="panel endpoint-dense-card"><header><h2>' + icon("badge-check") + 'Compliance</h2><span class="endpoint-health-pill ' + healthClass(patches.compliance) + '">' + escapeHtml(patches.compliance || 0) + '%</span></header>' +
             '<div class="endpoint-score-block"><strong>' + escapeHtml(patches.compliance || 0) + '</strong><span>%</span></div><div class="health-bar"><span class="health-fill ' + healthClass(patches.compliance) + '" style="width:' + escapeHtml(patches.compliance || 0) + '%"></span></div>' +
-            factList([{ label: "Ultima verificacao", value: formatDate(patches.lastScan) }, { label: "Ultima instalacao", value: formatDate(patches.lastInstall) }, { label: "Pendentes", value: patches.criticalPending }, { label: "Hotfixes instalados", value: patches.installedHotfixCount }, { label: "Build Windows", value: patches.windowsBuild, mono: true }, { label: "Reboot pendente", value: patches.rebootPending ? "Sim" : "Nao" }, { label: "Motivos reboot", value: (patches.rebootReasons || []).join(", ") || "-" }]) +
-            '<div class="endpoint-remote-actions-grid">' + actionButton("windows_update_scan", "Verificar atualizacoes", "search-check") + '<button type="button" data-windows-update-open>' + icon("download-cloud") + 'Instalar atualizacoes autorizadas</button>' + actionButton("copy_summary", "Agendar manutencao", "calendar-clock") + actionButton("copy_summary", "Criar tarefa", "list-plus") + '</div></article>' +
+            factList([{ label: "Ultima verificacao", value: formatDate(patches.lastScan) }, { label: "Ultima instalacao", value: formatDate(patches.lastInstall) }, { label: "Pendentes", value: patches.criticalPending }, { label: "Hotfixes instalados", value: patches.installedHotfixCount }, { label: "Build Windows", value: patches.windowsBuild, mono: true }, { label: "Reboot pendente", value: patches.rebootPending == null ? "Indeterminado" : patches.rebootPending ? "Sim" : "Não" }, { label: "Motivos reboot", value: (patches.rebootReasons || []).join(", ") || "-" }]) +
+            '<div class="endpoint-remote-actions-grid">' + actionButton("windows_update_scan", "Verificar atualizações", "search-check") + '<button type="button" data-windows-update-open>' + icon("download-cloud") + 'Instalar atualizações autorizadas</button></div></article>' +
             '<article class="panel endpoint-dense-card"><header><h2>' + icon("download") + 'Patches pendentes</h2></header>' + (pending.length ? '<div class="endpoint-task-list">' + pending.map(function (patch) { return '<article><span class="severity-badge severity-' + escapeHtml(patch.severity || "info") + '">' + escapeHtml(patch.kb || "KB") + '</span><div><strong>' + escapeHtml(patch.title) + '</strong><p>' + escapeHtml(labels[patch.severity] || patch.severity || "Info") + '</p></div></article>'; }).join("") + '</div>' : emptyState("Sem patches pendentes", "A coleta read-only nao retornou atualizacoes pendentes.", "check-circle")) + '</article>' +
             '<article class="panel endpoint-dense-card endpoint-span-2"><header><h2>' + icon("history") + 'Historico recente</h2></header>' + (history.length ? '<div class="endpoint-task-list">' + history.map(function (item) { return '<article><span class="agent-version-pill agent-current">' + escapeHtml(item.status || "ok") + '</span><div><strong>' + escapeHtml(item.title) + '</strong><p>' + escapeHtml(item.when || "-") + '</p></div></article>'; }).join("") + '</div>' : emptyState("Sem historico de patches", "Nenhuma execucao registrada.", "history")) + '</article></div>';
     }
@@ -1529,9 +1500,6 @@
         if (window.lucide && typeof window.lucide.createIcons === "function") {
             window.lucide.createIcons();
         }
-        if (operational && typeof operational.applyMockAlertState === "function") {
-            operational.applyMockAlertState(root);
-        }
     }
 
     function activateTab(name) {
@@ -1689,48 +1657,19 @@
             return realEndpointPayload;
         });
         return fetchPromise.then(function () {
-        const realDetail = normalizeRealEndpointPayload(realEndpointPayload);
-        if (realDetail) {
-            endpointDetail = realDetail;
-            setSourceBadge("Dados reais");
-            renderActivePanel();
-            activateTab(activeTab);
-            return Promise.resolve(realDetail);
-        }
-        const id = root.dataset.endpointId || root.dataset.endpoint;
-        if (!api || typeof api.getEndpointById !== "function") {
-            if (endpointDetail) return Promise.resolve(endpointDetail);
-            showToast("Camada mockNightowlApi indisponivel.");
-            return Promise.resolve(null);
-        }
-        return api.getEndpointById(id).then(function (mockDetail) {
-            if (mockDetail || !realDetail) return mockDetail;
-            return api.getEndpointById(root.dataset.endpoint || "").then(function (byHostname) {
-                return byHostname || mockDetail;
-            });
-        }).then(function (mockDetail) {
-            const detail = mergeEndpointDetails(realDetail, mockDetail);
+            const detail = normalizeRealEndpointPayload(realEndpointPayload);
             if (!detail) {
                 root.querySelectorAll("[data-dynamic-endpoint-panel]").forEach(function (target) {
-                    target.innerHTML = emptyState("Endpoint nao encontrado", "A API real e a camada mockada nao retornaram dados para este identificador.", "monitor-x");
+                    target.innerHTML = emptyState("Dados do endpoint indisponíveis", "Não foi possível carregar uma resposta válida da API do NightOwl.", "monitor-x");
                 });
+                setSourceBadge("Indisponível");
                 return null;
             }
             endpointDetail = detail;
-            setSourceBadge(detail.source === "mixed" ? "Misto" : detail.source === "real" ? "Dados reais" : "Preview mockado");
+            setSourceBadge("Dados reais");
             renderActivePanel();
             activateTab(activeTab);
             return detail;
-        }).catch(function () {
-            if (realDetail) {
-                endpointDetail = realDetail;
-                setSourceBadge("Dados reais");
-                renderActivePanel();
-                activateTab(activeTab);
-                return realDetail;
-            }
-            return null;
-        });
         });
     }
 
@@ -2685,19 +2624,24 @@
 
     function runEndpointAction(action, origin) {
         if (!endpointDetail) return;
+        if (action === "copy_summary") {
+            copyText(buildEndpointSummary(endpointDetail)).then(function () { showToast("Resumo copiado."); })
+                .catch(function () { showToast("Não foi possível copiar o resumo."); });
+            return;
+        }
+        if (action === "create_ticket") {
+            window.location.assign("/tickets/create/?endpoint=" + encodeURIComponent(root.dataset.endpointId || endpointDetail.id || ""));
+            return;
+        }
         const nativeAction = asObject(endpointDetail.nativeActions)[action];
         if (nativeAction && nativeAction.category === 'operations') {
             const availability = asObject(nativeAction.availability);
-            if (endpointDetail.source === 'mock' || !availability.enabled) { showToast(availability.reason || 'Ação indisponível.'); return; }
+            if (!availability.enabled) { showToast(availability.reason || 'Ação indisponível.'); return; }
             openNativeActionForm(nativeAction,availability);
             return;
         }
-        if (action === "execute_check" || action === "run_cleanup") {
-            showToast("Esta acao ainda esta bloqueada ate liberarmos scripts/limpeza remota com seguranca.");
-            return;
-        }
         const lifecycleActions = ["update_agent", "update_trusted_release_keys", "repair_agent", "restart_agent", "remove_agent"];
-        if (nativeAction && endpointDetail.source !== 'mock') {
+        if (nativeAction) {
             const availability = asObject(nativeAction.availability);
             if (!availability.enabled) { showToast(availability.reason || 'Ação indisponível.'); return; }
             if (Object.keys(asObject(nativeAction.parameter_schema).properties).length) {
@@ -2705,7 +2649,7 @@
                 return;
             }
         }
-        if (endpointDetail.source !== "mock" && (nativeAction || lifecycleActions.indexOf(action) >= 0)) {
+        if (nativeAction || lifecycleActions.indexOf(action) >= 0) {
             let jobOptions = {};
             if (nativeAction) jobOptions.parameters = {};
             if (isEndpointUninstalled(endpointDetail) && ["update_agent", "repair_agent", "remove_agent"].indexOf(action) >= 0) {
@@ -2763,24 +2707,7 @@
             });
             return;
         }
-        const endpoint = endpointDetail.hostname || endpointDetail.id;
-        if (operational && typeof operational.runAction === "function") {
-            const result = operational.runAction(action, {
-                endpoint: endpoint,
-                endpointId: endpointDetail.id,
-                title: "Atendimento RMM - " + endpointDetail.hostname,
-                copyText: buildEndpointSummary(endpointDetail),
-                summary: buildEndpointSummary(endpointDetail),
-                toastOptions: { target: toast, timeout: 3000 },
-                description: (labels[action] || action) + " solicitado para " + endpointDetail.hostname + "."
-            });
-            const promise = result && result.apiPromise && typeof result.apiPromise.then === "function" ? result.apiPromise : Promise.resolve();
-            promise.finally(function () {
-                window.setTimeout(reloadEndpoint, 120);
-            });
-            return;
-        }
-        showToast((labels[action] || action) + " solicitado para " + endpointDetail.hostname + ".");
+        showToast("Esta ação não está disponível para o endpoint. Nenhum job foi criado.");
     }
 
     function buildEndpointSummary(detail) {
@@ -3066,22 +2993,6 @@
         });
     }
 
-    function handleJobRerun(id) {
-        if (!api || typeof api.rerunJob !== "function") return;
-        api.rerunJob(id).then(function () {
-            showToast("Tarefa reenfileirada no mock.");
-            return reloadEndpoint();
-        });
-    }
-
-    function handleJobCancel(id) {
-        if (!api || typeof api.cancelJob !== "function") return;
-        api.cancelJob(id).then(function () {
-            showToast("Tarefa cancelada no mock.");
-            return reloadEndpoint();
-        });
-    }
-
     root.addEventListener("submit", function (event) {
         const form = event.target.closest("[data-telemetry-form]");
         if (!form) return;
@@ -3227,16 +3138,6 @@
             return;
         }
 
-        const jobRerun = event.target.closest("[data-rerun-job]");
-        if (jobRerun) {
-            handleJobRerun(jobRerun.dataset.rerunJob);
-            return;
-        }
-
-        const jobCancel = event.target.closest("[data-cancel-job]");
-        if (jobCancel) {
-            handleJobCancel(jobCancel.dataset.cancelJob);
-        }
     });
 
     root.addEventListener("input", function (event) {
@@ -3325,15 +3226,6 @@
             handleJobCopy(jobCopy.dataset.copyJob);
             return;
         }
-        const jobRerun = event.target.closest("[data-rerun-job]");
-        if (jobRerun) {
-            handleJobRerun(jobRerun.dataset.rerunJob);
-            return;
-        }
-        const jobCancel = event.target.closest("[data-cancel-job]");
-        if (jobCancel) {
-            handleJobCancel(jobCancel.dataset.cancelJob);
-        }
     });
 
     root.querySelectorAll("a[href*='tickets']").forEach(function (link) {
@@ -3343,7 +3235,7 @@
         });
     });
 
-    ["nightowl:job-created", "nightowl:job-updated", "nightowl:event-created", "nightowl:alert-updated", "nightowl:mock-api-event"].forEach(function (eventName) {
+    ["nightowl:job-created", "nightowl:job-updated", "nightowl:event-created", "nightowl:alert-updated"].forEach(function (eventName) {
         window.addEventListener(eventName, function () {
             window.setTimeout(reloadEndpoint, 140);
         });

@@ -30,8 +30,8 @@ assert(source.includes("repair_agent"), "repair_agent action must be exposed in 
 assert(source.includes("Deseja reparar o agente"), "repair_agent must ask for confirmation before creating a job");
 assert(source.includes("Job de reparo do agente enfileirado"), "repair_agent must show a queued job toast");
 assert(source.includes('uninstall_agent: "trash-2"'), "uninstall_agent jobs must render with the trash icon");
-assert(source.includes("data-action-group=\"' + escapeHtml(groupId)"), "quick-action groups can be styled through a stable identifier");
-assert(source.includes('], "inventory")'), "inventory quick actions use their own stable layout group");
+assert(source.includes("data-action-category=\"' + escapeHtml(options.id || '')"), "quick-action categories expose stable styling identifiers");
+assert(source.includes('id:"diagnostics"') && source.includes('id:"operations"'), "diagnostic and operational actions use distinct layout groups");
 assert(source.includes("function jobFactsMarkup(items)"), "job drawer filters unavailable facts from its presentation");
 assert(source.includes("Identificacao tecnica e diagnostico"), "secondary identifiers remain available in the drawer");
 assert(source.includes("jobJsonSection(\"Payload sanitizado\", job.payload)"), "sanitized payload is shown only when it contains data");

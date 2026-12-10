@@ -1,4 +1,7 @@
-body.page-endpoint-detail .terminal-grant-panel {
+.terminal-grant-panel {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
     margin-top: 1rem;
     border: 1px solid var(--border-active);
     border-radius: 6px;
@@ -6,7 +9,8 @@ body.page-endpoint-detail .terminal-grant-panel {
     color: var(--text-primary);
 }
 
-body.page-endpoint-detail .terminal-grant-panel > summary {
+.terminal-grant-panel > summary {
+    overflow-wrap: anywhere;
     padding: .85rem 1rem;
     color: var(--text-primary);
     font-weight: 650;
@@ -128,6 +132,12 @@ body.page-endpoint-detail .terminal-grant-panel > summary {
     color: var(--text-muted);
     font-size: .82rem;
     line-height: 1.5;
+}
+
+@media (max-width: 980px) {
+    body.page-endpoint-terminal-grants .app-shell.has-sidebar {
+        grid-template-columns: minmax(0, 1fr);
+    }
 }
 
 @media (max-width: 560px) {

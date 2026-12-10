@@ -132,15 +132,9 @@
 
     document.querySelectorAll("[data-noc-copy-summary]").forEach(function (button) {
         button.addEventListener("click", function () {
-            if (operational) {
-                operational.runAction("copy_summary", {
-                    toastOptions: { target: toast, timeout: 3200 },
-                    copyText: nocSummaryText(),
-                    description: "Resumo do NOC copiado."
-                });
-            } else {
-                showToast("Resumo do NOC preparado.");
-            }
+            const copy = operational ? operational.copyText(nocSummaryText()) : navigator.clipboard.writeText(nocSummaryText());
+            copy.then(() => showToast("Resumo do NOC copiado."))
+                .catch(() => showToast("Não foi possível copiar o resumo do NOC."));
         });
     });
 
