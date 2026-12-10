@@ -17,13 +17,12 @@
             <span class="command-icon page-header-icon"><i data-lucide="alert-triangle"></i></span>
             <div>
                 <h1 class="page-title">Central de Alertas</h1>
-                <p class="page-subtitle">Fila operacional de problemas tratáveis: reconhecer, atribuir, silenciar, resolver ou abrir chamado.</p>
+                <p class="page-subtitle">Fila operacional de problemas tratáveis: reconhecer, silenciar, resolver ou abrir chamado.</p>
             </div>
         </div>
         <div class="alerts-header-actions page-actions">
             <span class="refresh-meta">Atualizado em {{ last_updated_at|date:"H:i:s" }}</span>
             <span class="ops-chip"><i data-lucide="clock-3"></i>Idade <strong data-operational-age>agora</strong></span>
-            <span class="ops-chip"><i data-lucide="sparkles"></i>Novo desde abertura <strong data-operational-new-count>0</strong></span>
             <span class="ops-chip"><i data-lucide="list-filter"></i>Filtrados <strong data-filtered-count>{{ alerts|length }}</strong></span>
             <span class="ops-chip ops-command-hint"><kbd>Ctrl</kbd><kbd>K</kbd></span>
             <span class="auto-refresh-chip"><i data-lucide="refresh-cw"></i>Auto-refresh <span data-refresh-countdown>60s</span></span>
@@ -126,14 +125,6 @@
                 </div>
             </div>
 
-            <div class="alert-bulk-bar" data-alert-bulk-bar>
-                <label><input type="checkbox" data-alert-select-all> Selecionar visíveis</label>
-                <span><strong data-alert-selected-count>0</strong> selecionado(s)</span>
-                <button type="button" data-bulk-action="Reconhecer"><i data-lucide="eye"></i>Reconhecer</button>
-                <button type="button" data-bulk-action="Silenciar"><i data-lucide="bell-off"></i>Silenciar</button>
-                <button type="button" data-bulk-action="Resolver"><i data-lucide="check-circle"></i>Resolver</button>
-                <button type="button" data-bulk-action="Criar chamado"><i data-lucide="ticket"></i>Criar chamado</button>
-            </div>
             <div class="ops-skeleton-row" data-skeleton aria-hidden="true">
                 <span></span><span></span><span></span>
             </div>
@@ -143,23 +134,19 @@
                 <article class="alert-operation-card severity-border-{{ alert.severity }} status-card-{{ alert.status }} {% if alert.is_muted %}is-muted{% endif %}"
                     data-alert-card
                     data-alert-id="{{ alert.id }}"
-                    data-mock-alert-id="{{ alert.title|escape }}"
                     data-endpoint="{{ alert.endpoint.hostname|default:'Endpoint'|escape }}"
                     data-title="{{ alert.title|escape }}"
                     data-description="{{ alert.description|escape }}"
                     data-status="{% if alert.is_muted %}Silenciado{% elif alert.status == 'open' %}Novo{% elif alert.status == 'acknowledged' %}Reconhecido{% elif alert.status == 'resolved' %}Resolvido{% else %}{{ alert.get_status_display }}{% endif %}"
                     data-severity="{{ alert.get_severity_display }}"
                     data-type="{{ alert.alert_type|escape }}"
-                    data-owner="{% cycle 'Não atribuído' 'Gabriel Oliveira' 'Não atribuído' 'Renan Santos' as owner_cycle silent %}{{ owner_cycle }}"
-                    data-ticket="{% if alert.severity == 'critical' %}#1042{% elif alert.alert_type == 'disk_low' %}#1032{% else %}Sem chamado vinculado{% endif %}"
+                    data-owner="Não atribuído"
+                    data-ticket="Sem chamado vinculado"
                     data-recurrence="{{ alert.events.all|length }} ocorrência(s)"
                     data-open-time="{{ alert.first_seen_at|relative_time }}"
                     data-sla="{% if alert.severity == 'critical' %}30 min{% elif alert.severity == 'security' %}2h{% elif alert.severity == 'warning' %}4h{% else %}8h{% endif %}"
                     data-events="{% for event in alert.events.all %}{% if forloop.counter <= 4 %}{{ event.get_event_type_display }} · {{ event.created_at|relative_time }}{% if not forloop.last %} | {% endif %}{% endif %}{% empty %}Sem eventos relacionados{% endfor %}"
                     data-endpoint-url="{% url 'endpoint-detail' alert.endpoint.id %}">
-                    <div class="alert-select-cell">
-                        <input type="checkbox" data-alert-select aria-label="Selecionar alerta {{ alert.title }}">
-                    </div>
                     <button type="button" class="alert-type-icon severity-{{ alert.severity }}" data-alert-open aria-label="Abrir detalhes do alerta">
                         {% if alert.alert_type == "disk_low" %}
                         <i data-lucide="hard-drive"></i>
@@ -204,19 +191,12 @@
                         <div class="alert-operation-meta">
                             <a class="table-link mono" href="{% url 'endpoint-detail' alert.endpoint.id %}"><i data-lucide="monitor"></i>{{ alert.endpoint.hostname|default:"-" }}</a>
                             <span class="mono">{{ alert.alert_type }}</span>
-                            <span><i data-lucide="user-round"></i><span data-owner-label>{{ owner_cycle }}</span></span>
-                            {% if alert.severity == "critical" %}
-                            <span><i data-lucide="ticket"></i>Chamado <span data-ticket-label>#1042</span></span>
-                            {% elif alert.alert_type == "disk_low" %}
-                            <span><i data-lucide="ticket"></i>Chamado <span data-ticket-label>#1032</span></span>
-                            {% else %}
-                            <span><i data-lucide="ticket-plus"></i><span data-ticket-label>Sem chamado</span></span>
-                            {% endif %}
+                            <span><i data-lucide="user-round"></i>Não atribuído</span>
+                            <span><i data-lucide="ticket-plus"></i>Sem chamado vinculado</span>
                             <span><i data-lucide="repeat-2"></i>{{ alert.events.all|length }} ocorrência(s)</span>
                             <span>Última: <time title="{{ alert.last_seen_at|date:'d/m/Y H:i:s' }}">{{ alert.last_seen_at|date:"d/m H:i" }}</time></span>
                         </div>
                         <div class="quick-actions">
-                            <button type="button" data-assign-me><i data-lucide="user-plus"></i>Atribuir a mim</button>
                             <a href="{% url 'endpoint-detail' alert.endpoint.id %}"><i data-lucide="external-link"></i>Abrir endpoint</a>
                             <a href="{% url 'events-list' %}?q={{ alert.endpoint.hostname|urlencode }}"><i data-lucide="history"></i>Ver eventos</a>
                             <a href="{% url 'tickets:create' %}?alert={{ alert.id }}&endpoint={{ alert.endpoint.id }}"><i data-lucide="ticket"></i>Criar chamado</a>
@@ -380,18 +360,6 @@
                 <p>Recorrência: <strong data-alert-drawer-recurrence>--</strong></p>
                 <p data-alert-drawer-events>--</p>
             </section>
-            <section>
-                <h3>Observações</h3>
-                <textarea rows="4" data-alert-drawer-note placeholder="Registrar observação operacional"></textarea>
-                <button type="button" data-alert-note-save><i data-lucide="save"></i>Salvar observação</button>
-            </section>
-            <div class="alert-drawer-actions">
-                <button type="button" data-drawer-action="Reconhecer"><i data-lucide="eye"></i>Reconhecer</button>
-                <button type="button" data-drawer-action="Silenciar"><i data-lucide="bell-off"></i>Silenciar</button>
-                <button type="button" data-drawer-action="Resolver"><i data-lucide="check-circle"></i>Resolver</button>
-                <button type="button" data-drawer-action="Criar chamado"><i data-lucide="ticket"></i>Criar chamado</button>
-                <button type="button" data-drawer-action="open_events"><i data-lucide="history"></i>Ver eventos</button>
-            </div>
         </div>
     </aside>
     <div class="alert-action-toast" data-alert-action-toast hidden></div>

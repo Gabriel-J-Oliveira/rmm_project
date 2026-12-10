@@ -36,9 +36,6 @@
                     <a href="{% url 'alerts-list' %}?q={{ row.hostname|urlencode }}"><i data-lucide="bell"></i>Ver alertas</a>
                     <a href="{% url 'events-list' %}?endpoint={{ row.endpoint.id }}"><i data-lucide="history"></i>Ver eventos</a>
                     <a href="{% url 'tickets:create' %}?endpoint={{ row.endpoint.id }}"><i data-lucide="ticket"></i>Criar chamado</a>
-                    <button type="button" data-endpoint-action="force_inventory"><i data-lucide="refresh-ccw"></i>For&ccedil;ar invent&aacute;rio</button>
-                    <button type="button" data-endpoint-action="execute_check"><i data-lucide="scan-line"></i>Executar verifica&ccedil;&atilde;o</button>
-                    <button type="button" data-endpoint-action="ping"><i data-lucide="terminal"></i>Ping</button>
                 </div>
             </div>
         </div>

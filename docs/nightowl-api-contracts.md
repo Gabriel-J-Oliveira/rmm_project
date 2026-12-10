@@ -1,12 +1,12 @@
-# NightOwl RMM - contratos futuros de API
+# NightOwl RMM - contratos históricos de API
 
-Este documento descreve os contratos esperados pelo frontend do NightOwl RMM com base na camada mockada atual `MockNightowlApi` (`static/js/mock_nightowl_api.js`).
+> Documento de referência histórica, não é a fonte de verdade dos contratos operacionais atuais. A camada `MockNightowlApi` foi removida; consulte as views, serializers e contratos das funcionalidades implementadas antes de utilizar qualquer payload abaixo.
 
 Escopo:
 
-- Documentar formato esperado de dados para backend/agente futuros.
+- Preservar os formatos originalmente propostos durante a evolução do backend.
 - Preservar os nomes usados atualmente no frontend sempre que possivel.
-- Servir como ponte para substituir `MockNightowlApi` por endpoints reais.
+- Não presumir que os exemplos aqui correspondem às APIs atualmente publicadas.
 
 Fora de escopo:
 
@@ -690,7 +690,7 @@ Resposta:
 - O frontend atual espera camelCase nos campos (`healthScore`, `createdAt`, `endpointId`).
 - Datas devem ser ISO 8601.
 - IDs podem ser UUIDs ou strings estaveis, desde que nao mudem entre requests.
-- A troca de `MockNightowlApi` por API real deve preservar os contratos acima ou adaptar em uma camada unica de client.
+- Os contratos atuais devem ser derivados das APIs implementadas; este documento não exige compatibilidade com os antigos exemplos.
 - Falhas de operacao devem retornar JSON amigavel, sem stacktrace:
 
 ```json

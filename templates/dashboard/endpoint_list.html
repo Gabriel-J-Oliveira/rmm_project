@@ -17,12 +17,7 @@
         <p class="page-subtitle">Fila operacional do parque monitorado, focada em sa&uacute;de, aten&ccedil;&atilde;o e a&ccedil;&otilde;es r&aacute;pidas.</p>
     </div>
     <div class="endpoint-ops-hero-actions">
-        {% if using_mock_rmm_data %}
-        <span class="hero-chip module-badge">Preview mockado</span>
-        {% endif %}
         {% if can_deploy_agents %}<button class="ghost-button compact" type="button" data-deployment-open><i data-lucide="plus-circle"></i>Adicionar dispositivo</button>{% endif %}
-        <button class="ghost-button compact" type="button" data-endpoint-action="force_inventory" data-endpoint="Todos"><i data-lucide="refresh-ccw"></i>For&ccedil;ar invent&aacute;rio</button>
-        <button class="ghost-button compact" type="button" data-endpoint-action="export_events" data-endpoint="Endpoints"><i data-lucide="download"></i>Exportar</button>
     </div>
 </section>
 
@@ -184,15 +179,10 @@
     </div>
 
     <div class="endpoint-bulk-bar" data-endpoint-bulk-bar hidden>
-        {% if can_bulk_policy and not using_mock_rmm_data %}<button type="button" data-fleet-open><i data-lucide="sliders-horizontal"></i>Editar politicas</button>{% endif %}
+        {% if can_bulk_policy %}<button type="button" data-fleet-open><i data-lucide="sliders-horizontal"></i>Editar politicas</button>{% endif %}
         <strong><span data-endpoint-selected-count>0</span> selecionado(s)</strong>
         <span data-endpoint-selection-hidden hidden></span>
         <button type="button" data-endpoint-selection-clear>Limpar sele&ccedil;&atilde;o</button>
-        <button type="button" data-bulk-endpoint-action="force_inventory"><i data-lucide="refresh-ccw"></i>For&ccedil;ar invent&aacute;rio</button>
-        <button type="button" data-bulk-endpoint-action="check_defender"><i data-lucide="shield-check"></i>Verificar Defender</button>
-        <button type="button" data-bulk-endpoint-action="create_ticket"><i data-lucide="ticket"></i>Criar chamado</button>
-        <button type="button" data-bulk-endpoint-action="execute_check"><i data-lucide="scan-line"></i>Executar a&ccedil;&atilde;o</button>
-        <button type="button" data-bulk-endpoint-action="export_events"><i data-lucide="download"></i>Exportar selecionados</button>
     </div>
 
     <div class="endpoint-view endpoint-view-table {% if active_view == 'table' %}is-active{% endif %}" data-endpoint-view-panel="table" data-endpoint-loaded="{% if active_view == 'table' %}true{% else %}false{% endif %}" {% if active_view != 'table' %}hidden{% endif %}>
@@ -249,7 +239,7 @@
 {% if can_deploy_agents %}{% include 'dashboard/manual_deployment_modal.html' %}{% endif %}
 
 <div class="alert-action-toast endpoint-action-toast" data-endpoint-toast hidden></div>
-{% if can_bulk_policy and not using_mock_rmm_data %}{% include 'dashboard/fleet_bulk_policy.html' %}{% endif %}
+{% if can_bulk_policy %}{% include 'dashboard/fleet_bulk_policy.html' %}{% endif %}
 {% endblock %}
 
 {% block scripts %}
