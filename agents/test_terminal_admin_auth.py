@@ -831,14 +831,16 @@ class AdminAuthVisualBrowserTests(LiveServerTestCase):
         self.addCleanup(pilot_context.stop)
         self.addCleanup(assisted_context.stop)
         with override_settings(NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY=True):
-            grant_page = grant_client.get(reverse('endpoint-detail', args=[machine.pk]))
+            grant_url = reverse('dashboard:endpoint-terminal-grants', args=[machine.pk])
+            grant_page = grant_client.get(grant_url)
         self.assertContains(grant_page, 'data-conpty-grant')
         completed = subprocess.run(
             ['node', str(Path(__file__).resolve().parent.parent / 'tests/frontend/test_terminal_admin_visual.cjs')],
             env={**os.environ, 'NIGHTOWL_E2E_SERVER': self.live_server_url,
                  'NIGHTOWL_E2E_SESSION': self.client.cookies['sessionid'].value,
                  'NIGHTOWL_E2E_MANAGER_SESSION': grant_client.cookies['sessionid'].value,
-                 'NIGHTOWL_E2E_ENDPOINT': str(machine.pk)}, capture_output=True, text=True, timeout=120)
+                 'NIGHTOWL_E2E_ENDPOINT': str(machine.pk),
+                 'NIGHTOWL_E2E_GRANTS_URL': grant_url}, capture_output=True, text=True, timeout=120)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertFalse(TerminalSession.objects.exists(), 'Visual preview must not create a terminal session.')
         print(completed.stdout.strip())
