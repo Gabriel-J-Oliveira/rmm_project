@@ -85,9 +85,7 @@ from agents.services import (
 )
 from agents.software_catalog import (
     ADMIN_NETWORK_SOFTWARE,
-    CATEGORY_LABELS,
     REMOTE_ACCESS_SOFTWARE,
-    RISK_LABELS,
     SECURITY_SOFTWARE,
     classify_software as classify_software_catalog,
     normalize_key,
@@ -187,9 +185,6 @@ def latest_agent_version():
         if version:
             return version
     return getattr(settings, 'NIGHTOWL_RECOMMENDED_AGENT_VERSION', '').strip()
-
-SOFTWARE_CATEGORY_OPTIONS = [('all', 'Todas'), *CATEGORY_LABELS.items()]
-SOFTWARE_RISK_OPTIONS = [('all', 'Todos'), *RISK_LABELS.items()]
 
 MUTE_DURATIONS = {
     '1h': ('1 hora', timedelta(hours=1)),
@@ -563,7 +558,7 @@ def normalize_powershell_path(path):
     return value.replace('\\\\', '\\')
 
 
-def build_agent_install_command(enrollment_token='', *, server_url=None, source_path=None, install_as_service=True, run_once=True, run_check=True, keep_scheduled_task_fallback=False, no_gui=False):
+def build_agent_install_command(enrollment_token='', *, server_url=None, source_path=None, install_as_service=True, run_check=True, keep_scheduled_task_fallback=False, no_gui=False):
     server_base = normalize_agent_server_base(
         server_url
         or getattr(settings, 'NIGHTOWL_AGENT_PUBLIC_SERVER_URL', '')
@@ -1383,10 +1378,6 @@ def build_endpoint_task_rows(endpoint):
         {'name': 'Verificacao de disco', 'status': 'queued', 'started_at': now - timedelta(minutes=4), 'source': 'Operador'},
         {'name': 'Verificacao Defender', 'status': 'preview', 'started_at': None, 'source': 'Mock'},
     ]
-
-
-def _pulse_value(value, fallback=''):
-    return value if value not in (None, '') else fallback
 
 
 def _pulse_sector_from_endpoint(row):
@@ -2544,11 +2535,6 @@ def build_mock_endpoint_detail_context(pk):
     endpoint.agent_mode = 'Preview'
     endpoint.agent_install_path = r'C:\RMM'
     endpoint.agent_task_name = 'NightOwl Agent Heartbeat'
-    endpoint.agent_runtime = 'PowerShell'
-    endpoint.agent_update_source = r'\\192.168.104.120\controlsul\Comum\_Agents'
-    endpoint.agent_runtime_version = '5.1'
-    endpoint.agent_reported_at = endpoint.last_seen_at
-
     snapshot = build_mock_endpoint_snapshot(endpoint)
     installed_software = snapshot.installed_software
     disks = build_disk_rows(snapshot.disks)

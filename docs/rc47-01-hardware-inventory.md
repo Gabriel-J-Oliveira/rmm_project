@@ -13,7 +13,7 @@ A nova página `/hardware-inventory/` utiliza projeções de `AgentMachine`, do 
 | `telemetry_diagnostics` | APIs de telemetria, testes e APIs antigas de Capacidade | Preservado integralmente |
 | `telemetry_continuous` | Consolidação de janelas e criação de alertas `continuous_telemetry` | Preservado; alertas continuam visíveis na nova tela como registros ativos |
 | Alertas derivados do inventário | `agents/alerting.py` e central de alertas | Regras não alteradas; consulta de leitura reaproveitada |
-| `capacity.js` e `capacity_series` | Página/API legada e testes de compatibilidade | Arquivos e rotas antigas mantidos; a nova página carrega `hardware_inventory.js` |
+| `capacity_series` | API legada e testes de compatibilidade | Rota preservada; a página `/capacity/` usa `hardware_inventory.js`. Os assets sem referência `capacity.js` e `capacity.css` foram removidos. |
 
 Nenhum consumidor de `build_endpoint_telemetry_summary`, `build_resource_diagnostics` ou `build_capacity_assessment` foi removido. A rotina de alertas exclui `source='continuous_telemetry'` da reconciliação de alertas não temporários, evitando que a avaliação legada encerre alertas contínuos.
 

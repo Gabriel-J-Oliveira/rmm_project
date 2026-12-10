@@ -4,13 +4,13 @@ from threading import Barrier
 from types import SimpleNamespace
 
 from django.contrib.auth import get_user_model
-from django.db import close_old_connections, connection
+from django.db import close_old_connections
 from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.urls import reverse
 from django.utils import timezone
 
-from .disk_cleanup import (normalize_parameters, preview_digest, unresolved_job,
-                           validate_preview_binding, validate_result)
+from .disk_cleanup import (_invalid_timestamp, normalize_parameters, preview_digest,
+                           unresolved_job, validate_preview_binding, validate_result)
 from .models import AgentJob, AgentMachine, InventorySnapshot
 
 
@@ -23,6 +23,11 @@ def add_heartbeat(endpoint):
 
 
 class DiskCleanupContractTests(TestCase):
+    def test_timestamp_validation_requires_parseable_utc_timestamp(self):
+        self.assertFalse(_invalid_timestamp('2026-01-01T00:00:00.0000000Z'))
+        self.assertTrue(_invalid_timestamp('not-a-timestamp'))
+        self.assertTrue(_invalid_timestamp('2026-01-01T00:00:00'))
+
     def setUp(self):
         self.endpoint, _ = AgentMachine.create_with_token(
             hostname='SYNTHETIC-CLEANUP', machine_id=str(uuid.uuid4()), last_seen_at=timezone.now())
