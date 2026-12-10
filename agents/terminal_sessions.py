@@ -178,6 +178,115 @@ def validate_mode(operator, endpoint, mode, *, inline_authorization=False, sessi
         raise PermissionError('terminal_execution_not_authorized')
 
 
+def _mode_availability(available=False, code='', reason='', inline=False):
+    return {'available': available, 'inline_authorization': inline,
+        'reason_code': code, 'reason': reason}
+
+
+def _mode_configuration_block(endpoint, mode):
+    if not enabled():
+        return _mode_availability(code='terminal_disabled',
+            reason='Terminal remoto ou modo de processo único está desativado no backend.')
+    if mode == 'conpty' and not getattr(settings, 'NIGHTOWL_TERMINAL_BROWSER_ENABLED', False):
+        return _mode_availability(code='terminal_browser_disabled',
+            reason='A interface de terminal no navegador está desativada no backend.')
+    if mode == 'conpty' and not getattr(settings, 'NIGHTOWL_TERMINAL_CONPTY_ENABLED', False):
+        return _mode_availability(code='conpty_disabled', reason='Terminal ConPTY está desativado no backend.')
+    if mode == 'admin_auth' and not getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False):
+        return _mode_availability(code='admin_auth_disabled', reason='Terminal administrativo está desativado no backend.')
+    if not endpoint.is_active or endpoint.has_terminal_lifecycle:
+        return _mode_availability(code='endpoint_unavailable',
+            reason='Endpoint inativo ou em ciclo de vida terminal.')
+    if (not endpoint.machine_id or
+            AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1):
+        return _mode_availability(code='identity_unavailable',
+            reason='A identidade do endpoint não está confirmada como única.')
+    return None
+
+
+def _admin_auth_mode_availability(operator, endpoint):
+    from .models import AdminTerminalAccessGrant
+    from .terminal_grants import PILOT_ENDPOINT_ID, PILOT_MACHINE_ID, PILOT_OPERATOR_USERNAME
+
+    if not is_nightowl_technical_user(operator) or not has_explicit_admin_permission(
+            operator, 'open_admin_terminalsession'):
+        return _mode_availability(code='rbac_denied',
+            reason='Seu usuário não possui autorização RBAC para terminal administrativo.')
+    revoked = AdminTerminalAccessGrant.objects.filter(
+        operator=operator, endpoint=endpoint, enabled=False).exists()
+    if revoked:
+        return _mode_availability(code='grant_revoked',
+            reason='A autorização administrativa foi revogada e exige restauração administrativa.')
+    grant = AdminTerminalAccessGrant.objects.filter(operator=operator, endpoint=endpoint,
+        enabled=True, machine_id=endpoint.machine_id).first()
+    grant_current = bool(grant and (grant.expires_at is None and
+        not getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY', True) or
+        grant.expires_at and grant.expires_at > timezone.now()))
+    inline = (getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY', True) and
+        endpoint.pk == PILOT_ENDPOINT_ID and
+        str(endpoint.machine_id or '').casefold() == PILOT_MACHINE_ID.casefold() and
+        str(operator.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold())
+    if not grant_current and not inline:
+        return _mode_availability(code='grant_missing', inline=inline,
+            reason='Não existe grant administrativo vigente para este operador e endpoint.')
+    for capability in ('remote_terminal_transport:1', 'remote_terminal_admin_auth:1'):
+        if not internal_capability(endpoint, capability):
+            return _mode_availability(code='capability_unconfirmed', inline=inline,
+                reason=f'O heartbeat recente não confirmou {capability}.')
+    try:
+        authorize(operator, endpoint, 'admin_auth')
+        validate_mode(operator, endpoint, 'admin_auth', inline_authorization=inline)
+    except (ValueError, PermissionError):
+        return _mode_availability(code='authorization_unavailable', inline=inline,
+            reason='Outro requisito de autorização administrativa não foi atendido.')
+    return _mode_availability(available=True, code='available', inline=inline)
+
+
+def _conpty_mode_availability(operator, endpoint):
+    from .assisted_terminal_grants import can_issue_inline_assisted_grant
+
+    if not is_nightowl_technical_user(operator) or not has_explicit_admin_permission(
+            operator, 'open_terminalsession'):
+        return _mode_availability(code='rbac_denied',
+            reason='Seu usuário não tem autorização RBAC para terminal assistido.')
+    grant = TerminalAccessGrant.objects.filter(operator=operator, endpoint=endpoint).first()
+    grant_current = bool(grant and grant.enabled and grant.allow_conpty and grant.expires_at and
+        grant.expires_at > timezone.now())
+    inline = can_issue_inline_assisted_grant(operator, endpoint.pk)
+    if grant and not grant.enabled:
+        return _mode_availability(code='grant_revoked', inline=inline,
+            reason='A autorização ConPTY foi revogada e exige restauração administrativa.')
+    if grant and grant.allow_admin_auth:
+        return _mode_availability(code='grant_mode_conflict', inline=inline,
+            reason='A autorização existente mistura modos; solicite revisão administrativa.')
+    if not grant_current and not inline:
+        return _mode_availability(code='grant_missing', inline=inline,
+            reason='Este operador não está no escopo de autorização inline do piloto.')
+    for capability in ('remote_terminal_transport:1', 'remote_terminal_conpty:1'):
+        if not internal_capability(endpoint, capability):
+            return _mode_availability(code='capability_unconfirmed', inline=inline,
+                reason=f'O heartbeat recente não confirmou {capability}.')
+    try:
+        authorize(operator, endpoint, 'conpty', inline_authorization=not grant_current)
+        validate_mode(operator, endpoint, 'conpty', inline_authorization=not grant_current)
+    except (ValueError, PermissionError):
+        return _mode_availability(code='authorization_unavailable', inline=inline,
+            reason='Outro requisito de autorização do terminal não foi atendido.')
+    return _mode_availability(available=True, code='available', inline=inline)
+
+
+def mode_availability(operator, endpoint, mode):
+    """Return page diagnostics using the same authorization gates as session creation."""
+    if mode not in ('conpty', 'admin_auth'):
+        return _mode_availability(code='terminal_mode_invalid', reason='Modalidade de terminal inválida.')
+    blocked = _mode_configuration_block(endpoint, mode)
+    if blocked:
+        return blocked
+    if mode == 'admin_auth':
+        return _admin_auth_mode_availability(operator, endpoint)
+    return _conpty_mode_availability(operator, endpoint)
+
+
 @transaction.atomic
 def close_session(session_id, reason, status='closed'):
     session = TerminalSession.objects.select_for_update(of=('self',)).select_related('endpoint', 'operator').get(pk=session_id)

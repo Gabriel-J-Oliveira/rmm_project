@@ -93,7 +93,7 @@ def _service_action_reason(code, action=None):
     }.get(code, 'Ação indisponível por política ou requisito do agente.')
 
 
-def _service_control_availability(endpoint, user):
+def service_control_availability(endpoint, user):
     """Evaluate each allowlisted operation through the same dispatcher validator."""
     actions = {}
     scopes = getattr(settings, 'NIGHTOWL_ADMIN_ACTION_SCOPES', {})
@@ -226,7 +226,7 @@ class ServiceManagerAvailabilityView(APIView):
                                    'page_size': (PAGE_SIZE_V3 if version == 3 else PAGE_SIZE) if available else None,
                                    'max_page_bytes': PAGE_RESULT_BYTES_V3 if version == 3 else None,
                                    'max_services': MAX_SERVICES if available else None,
-                                   'service_actions': _service_control_availability(endpoint, request.user)}))
+                                   'service_actions': service_control_availability(endpoint, request.user)}))
 
 
 class ServiceManagerJobView(APIView):

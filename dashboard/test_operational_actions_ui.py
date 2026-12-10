@@ -1,4 +1,5 @@
 from django.test import TestCase, override_settings
+from unittest.mock import patch
 from dashboard.views import operational_action_availability
 from agents.test_administrative_actions import AdministrativeActionTests
 
@@ -18,3 +19,13 @@ class ActionAvailabilityTests(AdministrativeActionTests):
             self.assertFalse(operational_action_availability(self.machine, self.operator)['start_service']['enabled'])
         self.machine.status = 'offline'
         self.assertFalse(operational_action_availability(self.machine, self.operator)['gpupdate']['enabled'])
+
+    def test_service_controls_use_dispatcher_availability_reasons(self):
+        self.machine.status = 'online'
+        self.machine.save(update_fields=['status'])
+        with patch('agents.operational_actions.validate_dispatch',
+                   side_effect=ValueError('action_capability_unconfirmed')):
+            item = operational_action_availability(self.machine, self.operator)['start_service']
+        self.assertFalse(item['enabled'])
+        self.assertEqual(item['reason_code'], 'action_capability_unconfirmed')
+        self.assertIn('operational_action:start_service:1', item['reason'])

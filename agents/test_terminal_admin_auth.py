@@ -87,7 +87,11 @@ class AdminAuthControlTests(TestCase):
             PILOT_OPERATOR_USERNAME=operator.username.lower())
         data = dict(machine_id=machine.machine_id, reason='Human pilot validation', approval_ref='TEST-RC49-1')
         with patch.multiple('agents.terminal_grants', **binding):
-            self.assertContains(self.client.get(reverse('endpoint-detail', args=[machine.pk])), 'data-admin-grant')
+            detail = self.client.get(reverse('endpoint-detail', args=[machine.pk]))
+            self.assertContains(detail, reverse('dashboard:endpoint-terminal-grants', args=[machine.pk]))
+            self.assertNotContains(detail, 'data-admin-grant')
+            grant_page = self.client.get(reverse('dashboard:endpoint-terminal-grants', args=[machine.pk]))
+            self.assertContains(grant_page, 'data-admin-grant')
             csrf_client = Client(enforce_csrf_checks=True)
             csrf_client.force_login(manager)
             self.assertEqual(csrf_client.post(url, dict(data, action='grant', ttl_minutes=20),
@@ -127,6 +131,12 @@ class AdminAuthControlTests(TestCase):
         with self.assertRaises(PermissionDenied):
             change_admin_terminal_grant(actor=operator, endpoint_id=machine.pk, machine_id='wrong',
                 action='grant', ttl_minutes=10, reason='Test', approval_ref='TEST')
+
+    def test_secondary_grant_page_requires_explicit_management_permission(self):
+        machine, _, operator = fixture('grant-page-access-control')
+        self.client.force_login(operator)
+        response = self.client.get(reverse('dashboard:endpoint-terminal-grants', args=[machine.pk]))
+        self.assertEqual(response.status_code, 403)
 
     def test_conpty_grant_does_not_authorize_admin_auth_or_dashboard_gate(self):
         machine, _, operator = fixture('admin-auth-separated-grants')
@@ -517,7 +527,39 @@ class InlineTerminalAuthorizationTests(TestCase):
         response = self.client.get(reverse('endpoint-detail', args=[self.machine.pk]))
         self.assertTrue(response.context['terminal_available'], response.context['terminal_conpty_unavailable_reason'])
         self.assertTrue(response.context['terminal_admin_auth_available'], response.context['terminal_admin_auth_unavailable_reason'])
+        self.assertContains(response, reverse('dashboard:endpoint-terminal-grants', args=[self.machine.pk]))
+        self.assertNotContains(response, 'data-conpty-grant')
+        grant_page = self.client.get(reverse('dashboard:endpoint-terminal-grants', args=[self.machine.pk]))
+        self.assertContains(grant_page, 'data-conpty-grant')
         self.assertFalse(AdminTerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).exists())
+
+    def test_mode_availability_is_read_only_and_reports_independent_modes(self):
+        from .terminal_sessions import mode_availability
+
+        self.operator.user_permissions.add(self.admin_permission)
+        TerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).delete()
+        assisted = mode_availability(self.operator, self.machine, 'conpty')
+        administrative = mode_availability(self.operator, self.machine, 'admin_auth')
+        self.assertTrue(assisted['available'], assisted)
+        self.assertTrue(administrative['available'], administrative)
+        self.assertTrue(assisted['inline_authorization'])
+        self.assertTrue(administrative['inline_authorization'])
+        self.assertFalse(TerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).exists())
+        self.assertFalse(AdminTerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).exists())
+
+    def test_mode_availability_keeps_admin_independent_when_conpty_capability_is_missing(self):
+        from .terminal_sessions import mode_availability
+
+        self.operator.user_permissions.add(self.admin_permission)
+        snapshot = InventorySnapshot.objects.get(machine=self.machine)
+        snapshot.raw_payload['agent']['capabilities'].remove('remote_terminal_conpty:1')
+        snapshot.save(update_fields=['raw_payload'])
+        assisted = mode_availability(self.operator, self.machine, 'conpty')
+        administrative = mode_availability(self.operator, self.machine, 'admin_auth')
+        self.assertFalse(assisted['available'])
+        self.assertEqual(assisted['reason_code'], 'capability_unconfirmed')
+        self.assertIn('remote_terminal_conpty:1', assisted['reason'])
+        self.assertTrue(administrative['available'], administrative)
 
     def test_assisted_grant_manager_without_self_service_permission_is_not_offered_inline(self):
         from . import assisted_terminal_grants
