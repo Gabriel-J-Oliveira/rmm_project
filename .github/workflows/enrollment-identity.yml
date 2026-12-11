@@ -143,6 +143,47 @@ jobs:
         run: npm install --no-save --no-package-lock --ignore-scripts playwright@1.63.0
       - name: Build the Windows agent test executable
         run: dotnet build NightOwl.Agent.Windows.Tests/NightOwl.Agent.Windows.Tests.csproj -c Release
+      - name: Verify real administrative logon in LocalSystem context
+        shell: powershell
+        run: |
+          dotnet run --project NightOwl.Agent.Windows.Tests/NightOwl.Agent.Windows.Tests.csproj -c Release --no-build -- --terminal-admin-auth-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $name = 'NwAuth' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+          $plain = 'Nw!' + [guid]::NewGuid().ToString('N') + 'aA7'
+          $taskName = 'NightOwl-AdminToken-' + [guid]::NewGuid().ToString('N')
+          $credentialPath = Join-Path $env:RUNNER_TEMP ($taskName + '.json')
+          $resultPath = Join-Path $env:RUNNER_TEMP ($taskName + '.result')
+          $user = $null
+          try {
+            $secure = ConvertTo-SecureString $plain -AsPlainText -Force
+            $user = New-LocalUser -Name $name -Password $secure -PasswordNeverExpires -AccountNeverExpires
+            Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $user
+            [System.IO.File]::WriteAllText($credentialPath, (@{ username = $name; password = $plain } | ConvertTo-Json -Compress))
+            [System.IO.File]::WriteAllText($resultPath, '')
+            $runnerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            foreach ($path in @($credentialPath, $resultPath)) {
+              & icacls.exe $path /inheritance:r /grant:r "*$($runnerSid):(F)" '*S-1-5-18:(F)' | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'Could not protect temporary test files' }
+            }
+            $testExe = Join-Path $PWD 'NightOwl.Agent.Windows.Tests\bin\Release\net8.0-windows\NightOwl.Agent.Windows.Tests.exe'
+            $action = New-ScheduledTaskAction -Execute $testExe -Argument "--terminal-admin-auth-file `"$credentialPath`" `"$resultPath`""
+            $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
+            Start-ScheduledTask -TaskName $taskName
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not (Test-Path -LiteralPath $resultPath)) {
+              Start-Sleep -Milliseconds 250
+              if ((Get-Date) -gt $deadline) { throw 'LocalSystem token integration test timed out' }
+            }
+            $taskResult = (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult
+            if ($taskResult -ne 0 -or -not (Test-Path -LiteralPath $resultPath) -or (Get-Content -LiteralPath $resultPath -Raw) -ne 'PASS') {
+              throw "LocalSystem token integration test failed (task result $taskResult)"
+            }
+          } finally {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            if ($user) { Remove-LocalUser -InputObject $user -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $credentialPath,$resultPath -Force -ErrorAction SilentlyContinue
+          }
       - name: Verify isolated Windows removal staging
         run: dotnet run --project NightOwl.Agent.Uninstaller.Tests/NightOwl.Agent.Uninstaller.Tests.csproj -c Release -- --verified-only
       - name: Verify real Windows PowerShell repair runner

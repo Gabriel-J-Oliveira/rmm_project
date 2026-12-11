@@ -19,7 +19,7 @@ public sealed record TerminalIdentityPolicy
 }
 
 public sealed record TerminalAuthorization(Guid SessionId, string MachineId, string OperatorId, DateTimeOffset ExpiresAt);
-public sealed record TerminalTokenFacts(string Sid, int SessionId, long LogonId, int Integrity, bool Elevated, bool Administrator, bool Interactive, bool DangerousPrivileges = false);
+public sealed record TerminalTokenFacts(string Sid, int SessionId, long LogonId, int Integrity, bool Elevated, bool Administrator, bool Interactive, bool DangerousPrivileges = false, int ElevationType = 1, int TokenType = 1);
 
 /// <summary>Explicit target + per-session user DPAPI consent. Never selects an active user implicitly.</summary>
 public sealed class TerminalUserIdentity : IDisposable
@@ -90,7 +90,8 @@ public sealed class TerminalUserIdentity : IDisposable
             }
             // Reject powerful privileges even if disabled: a child could enable them.
             return new(sid, Integer(12), logon, int.Parse(level.Split('-')[^1]), Integer(20) != 0,
-                Member("S-1-5-32-544"), Member("S-1-5-4"), dangerous);
+                Member("S-1-5-32-544"), Member("S-1-5-4"), dangerous,
+                ElevationType: Integer(18), TokenType: Integer(8));
         }
         finally { Marshal.FreeHGlobal(user); Marshal.FreeHGlobal(integrity); Marshal.FreeHGlobal(statistics); Marshal.FreeHGlobal(privileges); }
     }

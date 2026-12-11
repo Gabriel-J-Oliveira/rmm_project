@@ -5,9 +5,14 @@ using NightOwl.Agent.Shared;
 
 namespace NightOwl.Agent.Windows.Services;
 
-// Isolated foundation only: no transport, persistence, token elevation or process creation.
+// Authenticates credentials and uses only the full UAC token Windows linked to that logon.
 public static class TerminalAdministrativeAuthentication
 {
+    private const int TokenLinkedToken = 19;
+    private const int TokenElevationTypeLimited = 3;
+    private const int TokenElevationTypeFull = 2;
+    private const int TokenPrimary = 1;
+
     public static SafeAccessTokenHandle Authenticate(string account, string? domain, char[] password)
     {
         ArgumentNullException.ThrowIfNull(password);
@@ -24,7 +29,28 @@ public static class TerminalAdministrativeAuthentication
                 throw new InvalidOperationException("terminal_auth_failed");
             try
             {
-                Validate(TerminalUserIdentity.Inspect(token));
+                var facts = TerminalUserIdentity.Inspect(token);
+                if (facts.ElevationType == TokenElevationTypeLimited)
+                {
+                    var linked = GetLinkedToken(token);
+                    try
+                    {
+                        var linkedFacts = TerminalUserIdentity.Inspect(linked);
+                        if (!string.Equals(linkedFacts.Sid, facts.Sid, StringComparison.Ordinal) ||
+                            linkedFacts.ElevationType != TokenElevationTypeFull || linkedFacts.TokenType != TokenPrimary)
+                            throw new InvalidOperationException("terminal_auth_not_administrator");
+                        Validate(linkedFacts);
+                        token.Dispose();
+                        return linked;
+                    }
+                    catch
+                    {
+                        linked.Dispose();
+                        throw;
+                    }
+                }
+
+                Validate(facts);
                 return token;
             }
             catch { token.Dispose(); throw; }
@@ -52,9 +78,30 @@ public static class TerminalAdministrativeAuthentication
     public static void Validate(TerminalTokenFacts facts)
     {
         if (facts.Sid is "S-1-5-18" or "S-1-5-19" or "S-1-5-20" ||
+            facts.TokenType != TokenPrimary || facts.ElevationType == TokenElevationTypeLimited ||
             !facts.Administrator || !facts.Elevated || facts.Integrity < 12288)
             throw new InvalidOperationException("terminal_auth_not_administrator");
     }
+
+    private static SafeAccessTokenHandle GetLinkedToken(SafeAccessTokenHandle token)
+    {
+        int size = IntPtr.Size;
+        nint buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            if (!GetTokenInformation(token, TokenLinkedToken, buffer, size, out _))
+                throw new InvalidOperationException("terminal_auth_not_administrator");
+            nint linkedToken = Marshal.ReadIntPtr(buffer);
+            if (linkedToken == 0) throw new InvalidOperationException("terminal_auth_not_administrator");
+            return new SafeAccessTokenHandle(linkedToken);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int informationClass,
+        nint information, int informationLength, out int returnLength);
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "LogonUserW")]
     [return: MarshalAs(UnmanagedType.Bool)]
