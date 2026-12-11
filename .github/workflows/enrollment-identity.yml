@@ -159,7 +159,7 @@ jobs:
             $user = New-LocalUser -Name $name -Password $secure -PasswordNeverExpires -AccountNeverExpires
             Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $user
             [System.IO.File]::WriteAllText($credentialPath, (@{ username = $name; password = $plain } | ConvertTo-Json -Compress))
-            [System.IO.File]::WriteAllText($resultPath, '')
+            [System.IO.File]::WriteAllText($resultPath, 'PENDING')
             $runnerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
             foreach ($path in @($credentialPath, $resultPath)) {
               & icacls.exe $path /inheritance:r /grant:r "*$($runnerSid):(F)" '*S-1-5-18:(F)' | Out-Null
@@ -171,12 +171,14 @@ jobs:
             Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
             Start-ScheduledTask -TaskName $taskName
             $deadline = (Get-Date).AddSeconds(60)
-            while (-not (Test-Path -LiteralPath $resultPath)) {
+            do {
               Start-Sleep -Milliseconds 250
               if ((Get-Date) -gt $deadline) { throw 'LocalSystem token integration test timed out' }
-            }
+              $result = Get-Content -LiteralPath $resultPath -Raw
+              $taskState = (Get-ScheduledTask -TaskName $taskName).State
+            } while ($result.Trim() -ne 'PASS' -or $taskState -eq 'Running')
             $taskResult = (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult
-            if ($taskResult -ne 0 -or -not (Test-Path -LiteralPath $resultPath) -or (Get-Content -LiteralPath $resultPath -Raw) -ne 'PASS') {
+            if ($taskResult -ne 0 -or $result.Trim() -ne 'PASS') {
               throw "LocalSystem token integration test failed (task result $taskResult)"
             }
           } finally {
