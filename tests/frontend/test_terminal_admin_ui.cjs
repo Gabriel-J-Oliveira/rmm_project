@@ -48,10 +48,12 @@ const localStorage = {
     setItem(key, value) { storage.set(key, value); },
     removeItem(key) { storage.delete(key); }
 };
+const documentListeners = {};
 const document = {
     activeElement: null,
-    querySelector: selector => selector === '[data-admin-auth]' ? panel : selector === '[data-terminal-open]' ? open : null,
-    addEventListener() {}
+    querySelector: selector => selector === '[data-admin-auth]' ? panel : null,
+    addEventListener(type, listener) { (documentListeners[type] ||= []).push(listener); },
+    dispatchEvent(event) { for (const listener of documentListeners[event.type] || []) listener(event); }
 };
 let ws;
 class Socket {
@@ -102,9 +104,10 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
 }
 
 (async () => {
+    const chooseAdminMode = () => document.dispatchEvent({type: 'nightowl:terminal-mode-selected', detail: {mode: 'admin_auth'}});
     assert.equal(storage.has('nightowl.terminal.accounts.operator-1.endpoint-1'), false, 'legacy terminal account key is removed');
     assert.equal(storage.get('nightowl.preferences.theme'), 'dark', 'unrelated localStorage key is preserved');
-    open.click();
+    chooseAdminMode();
     assert.equal(nodes['[data-auth-modal]'].hidden, false, 'credentials open directly');
     assert.equal(form.elements.account.value, '');
     assert.equal(form.elements.password.value, '');
@@ -133,7 +136,7 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
         const identityMessage = JSON.parse(ws.sent.find(item => typeof item === 'string' && item.includes('windows_auth')));
         assert.deepEqual({account: identityMessage.account, domain: identityMessage.domain}, {account: expectedAccount, domain: expectedDomain});
         nodes['[data-cancel]'].click();
-        open.click();
+        chooseAdminMode();
     }
     const beforeInvalidFormat = calls.length;
     form.elements.account.value = 'A\\B\\C'; form.elements.password.value = 'must-be-cleared';
@@ -205,7 +208,7 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
         ['CONTROL\\admin', '', 'Usuário logado no terminal: CONTROL\\admin'],
         ['', '', 'Usuário logado no terminal: nome não identificado']
     ]) {
-        open.click();
+        chooseAdminMode();
         form.elements.account.value = 'SomeFormAccount'; form.elements.password.value = 'synthetic-secret';
         await form.listeners.submit({preventDefault(){}}); ws.onopen();
         ws.onmessage({data: JSON.stringify({type: 'transport_ready', mode: 'admin_auth', execution: true})});
@@ -218,7 +221,7 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
         nodes['[data-terminal-close]'].click();
     }
 
-    open.click();
+    chooseAdminMode();
     form.elements.account.value = 'Rejected'; form.elements.password.value = 'bad-secret';
     await form.listeners.submit({preventDefault(){}}); ws.onopen();
     ws.onmessage({data: JSON.stringify({type: 'transport_ready', mode: 'admin_auth', execution: true})});
@@ -233,7 +236,7 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
     assert(!JSON.stringify(events.map(event => event.detail)).includes('bad-secret'));
     nodes['[data-cancel]'].click();
 
-    open.click(); form.elements.account.value = 'valid-but-not-admin'; form.elements.password.value = 'not-admin-secret';
+    chooseAdminMode(); form.elements.account.value = 'valid-but-not-admin'; form.elements.password.value = 'not-admin-secret';
     await form.listeners.submit({preventDefault(){}}); ws.onopen();
     ws.onmessage({data: JSON.stringify({type: 'transport_ready', mode: 'admin_auth', execution: true})});
     ws.onmessage({data: JSON.stringify({type: 'windows_auth_result', result: 'rejected', reason: 'administrator_required'})});
@@ -242,7 +245,7 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
     assert(!JSON.stringify(calls).includes('not-admin-secret'));
     nodes['[data-cancel]'].click();
 
-    open.click(); form.elements.account.value = 'LAB\\Admin'; form.elements.password.value = 'system-token-secret';
+    chooseAdminMode(); form.elements.account.value = 'LAB\\Admin'; form.elements.password.value = 'system-token-secret';
     await form.listeners.submit({preventDefault(){}}); ws.onopen();
     ws.onmessage({data: JSON.stringify({type: 'transport_ready', mode: 'admin_auth', execution: true})});
     ws.onmessage({data: JSON.stringify({type: 'windows_auth_result', result: 'accepted'})});
@@ -255,7 +258,7 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
     assert.equal(nodes['[data-terminal-modal]'].hidden, true);
     nodes['[data-cancel]'].click();
 
-    open.click(); form.elements.account.value = 'cancel-me'; form.elements.password.value = 'cancel-secret';
+    chooseAdminMode(); form.elements.account.value = 'cancel-me'; form.elements.password.value = 'cancel-secret';
     nodes['[data-cancel]'].click();
     assert.equal(form.elements.account.value, ''); assert.equal(form.elements.password.value, '');
     assert.equal(nodes['[data-auth-modal]'].hidden, true);
