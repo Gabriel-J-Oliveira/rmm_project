@@ -1,0 +1,21 @@
+<div class="terminal-mode-chooser" data-terminal-mode-chooser hidden>
+  <section class="terminal-mode-chooser__dialog" role="dialog" aria-modal="true" aria-labelledby="terminal-mode-title">
+    <h2 id="terminal-mode-title">Escolha o tipo de terminal</h2>
+    <p>Selecione a modalidade disponível para este endpoint.</p>
+    <div class="terminal-mode-chooser__options">
+      {% if terminal_available %}
+      <button type="button" data-terminal-mode-select="conpty">
+        <strong>Terminal assistido</strong>
+        <span>PowerShell com autorização temporária e consentimento pelo Tray.</span>
+      </button>
+      {% endif %}
+      {% if terminal_admin_auth_available %}
+      <button type="button" data-terminal-mode-select="admin_auth">
+        <strong>Terminal administrativo</strong>
+        <span>PowerShell após autenticação Windows administrativa.</span>
+      </button>
+      {% endif %}
+    </div>
+    <footer><button type="button" data-terminal-mode-cancel>Cancelar</button></footer>
+  </section>
+</div>

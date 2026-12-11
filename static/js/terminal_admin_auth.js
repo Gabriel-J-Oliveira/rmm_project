@@ -89,8 +89,8 @@
     }
     account.addEventListener('input', updateAuthPrincipal);
     domain.addEventListener('input', updateAuthPrincipal);
-    document.querySelector('[data-terminal-open]')?.addEventListener('click', () => {
-        if (terminalModal.hidden && authModal.hidden) openCredentials();
+    document.addEventListener('nightowl:terminal-mode-selected', event => {
+        if (event.detail?.mode === 'admin_auth' && terminalModal.hidden && authModal.hidden) openCredentials();
     });
     panel.querySelector('[data-cancel]').addEventListener('click', () => finish('Cancelado'));
     panel.querySelector('[data-terminal-close]').addEventListener('click', () => finish('Desconectado'));

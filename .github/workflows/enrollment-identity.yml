@@ -71,6 +71,10 @@ jobs:
           node tests/frontend/test_endpoint_detail_update_modal.js
           node tests/frontend/test_endpoint_update_channel.cjs
           node --check static/js/endpoint_terminal.js
+          node --check static/js/terminal_admin_auth.js
+          node --check static/js/endpoint_terminal_mode.js
+          node tests/frontend/test_terminal_mode_launcher.cjs
+          node tests/frontend/test_terminal_admin_ui.cjs
           node tests/frontend/test_endpoint_terminal_clipboard.cjs
           node --check static/js/endpoint_printer_operations.js
           node --check tests/frontend/test_endpoint_printer_operations_e2e.cjs
