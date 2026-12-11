@@ -65,6 +65,17 @@ try
         return;
     }
     if (args.Contains("--terminal-admin-auth-only", StringComparer.Ordinal)) { TerminalAdministrativeAuthenticationTests.Run(); return; }
+    if (args.Length == 3 && args[0] == "--terminal-admin-auth-file")
+    {
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (identity.User?.Value != "S-1-5-18") throw new InvalidOperationException("Windows token integration test must run as LocalSystem");
+        using var input = JsonDocument.Parse(File.ReadAllText(args[1]));
+        string username = input.RootElement.GetProperty("username").GetString() ?? throw new InvalidDataException("test username missing");
+        string password = input.RootElement.GetProperty("password").GetString() ?? throw new InvalidDataException("test password missing");
+        TerminalAdministrativeAuthenticationTests.RunRealWindowsAuthentication(username, password);
+        File.WriteAllText(args[2], "PASS");
+        return;
+    }
     if (args.Contains("--terminal-consent-only", StringComparer.Ordinal)) { TerminalConsentTests.Run(); return; }
     if (args.Contains("--terminal-browser-agent", StringComparer.Ordinal)) { await ConPtyTests.BrowserAgentAsync(); return; }
     if (args.Contains("--conpty-only", StringComparer.Ordinal)) { await ConPtyTests.RunAsync(); return; }
