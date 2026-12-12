@@ -58,6 +58,13 @@ try
         if (!new Uri(baseUrl).IsLoopback) throw new InvalidOperationException("Loopback only");
         var config = new AgentConfig { ServerBaseUrl = baseUrl, MachineId = Environment.GetEnvironmentVariable("NIGHTOWL_TEST_MACHINE")!,
             RemoteTerminalTransportEnabled = true, TerminalAdministrativeAuthenticationEnabled = true };
+        if (Environment.GetEnvironmentVariable("NIGHTOWL_TEST_HOLD_CONPTY_ADMISSION") == "1")
+        {
+            var admission = (SemaphoreSlim?)typeof(ConPtyTerminal).GetField("Admission",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)?.GetValue(null)
+                ?? throw new InvalidOperationException("ConPTY admission gate unavailable in test harness");
+            if (!await admission.WaitAsync(0)) throw new InvalidOperationException("ConPTY admission gate already occupied");
+        }
         using var session = JsonDocument.Parse(Console.In.ReadToEnd());
         var runtime = new RemoteTerminalTransport(null!, null!);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));

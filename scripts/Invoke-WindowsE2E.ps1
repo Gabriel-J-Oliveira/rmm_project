@@ -4,17 +4,35 @@ $ErrorActionPreference = 'Stop'
 # GitHub's hosted runner is elevated. The real assisted ConPTY contract requires
 # an explicitly authenticated interactive standard user, not a reduced test token.
 $user = 'nw-e2e-' + [guid]::NewGuid().ToString('N').Substring(0, 10)
-$password = ConvertTo-SecureString ('Nw!' + [guid]::NewGuid().ToString('N') + '9a') -AsPlainText -Force
+$plainPassword = 'Nw!' + [guid]::NewGuid().ToString('N') + '9a'
+$password = ConvertTo-SecureString $plainPassword -AsPlainText -Force
 $credential = [pscredential]::new(".\$user", $password)
+$adminUser = 'nwae2e-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+$plainAdminPassword = 'Nw!' + [guid]::NewGuid().ToString('N') + 'aA7'
+$adminPassword = ConvertTo-SecureString $plainAdminPassword -AsPlainText -Force
 $workspace = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE).TrimEnd('\')
 $work = [IO.Path]::GetFullPath((Join-Path $workspace '.windows-e2e'))
 if ([IO.Path]::GetDirectoryName($work) -ine $workspace) { throw 'Invalid test workspace path' }
 $created = $false
+$adminCreated = $false
 $profileRoot = $null
+$systemRoot = $null
 $env:NIGHTOWL_E2E_ARTIFACT_DIR = Join-Path $work 'terminal-admin-artifacts'
 try {
     $account = New-LocalUser -Name $user -Password $password -AccountNeverExpires
     $created = $true
+    Write-Output "::add-mask::$plainPassword"
+    $env:NIGHTOWL_TEST_STANDARD_USER = $user
+    $env:NIGHTOWL_TEST_STANDARD_PASSWORD = $plainPassword
+    if (-not $BrowserOnly) {
+        $adminAccount = New-LocalUser -Name $adminUser -Password $adminPassword -PasswordNeverExpires -AccountNeverExpires
+        Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $adminAccount
+        $adminCreated = $true
+        Write-Output "::add-mask::$plainAdminPassword"
+        $env:NIGHTOWL_TEST_ADMIN_USER = $adminUser
+        $env:NIGHTOWL_TEST_ADMIN_PASSWORD = $plainAdminPassword
+        $env:NIGHTOWL_TEST_ADMIN_SID = $adminAccount.SID.Value
+    }
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     $acl = Get-Acl $env:GITHUB_WORKSPACE
     $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
@@ -103,6 +121,90 @@ try {
     Get-Content $out
     Get-Content $err
     $e2eExitCode = $process.ExitCode
+    if (-not $BrowserOnly -and $e2eExitCode -eq 0) {
+        # Administrative CreateProcessAsUser must be exercised from the same
+        # LocalSystem context as the installed agent, against this loopback relay.
+        $systemTaskName = 'NightOwl-AdminTerminal-E2E-' + [guid]::NewGuid().ToString('N')
+        $systemRoot = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP $systemTaskName))
+        if ([IO.Path]::GetDirectoryName($systemRoot) -ine [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')) { throw 'Invalid SYSTEM E2E workspace' }
+        New-Item -ItemType Directory -Path $systemRoot | Out-Null
+        $runnerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & icacls.exe $systemRoot /inheritance:r /grant:r "*$($runnerSid):(OI)(CI)(F)" '*S-1-5-18:(OI)(CI)(F)' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not protect temporary SYSTEM E2E workspace' }
+        $settingsPath = Join-Path $systemRoot 'settings.json'
+        $wrapperPath = Join-Path $systemRoot 'run.ps1'
+        $systemLog = Join-Path $systemRoot 'test.log'
+        $systemResult = Join-Path $systemRoot 'result.txt'
+        $settings = @{
+            python = $python
+            dotnet = $dotnet
+            workspace = $env:GITHUB_WORKSPACE
+            log = $systemLog
+            result = $systemResult
+            admin_user = $adminUser
+            admin_password = $plainAdminPassword
+            admin_sid = $adminAccount.SID.Value
+            standard_user = $user
+            standard_password = $plainPassword
+        } | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($settingsPath, $settings)
+        & icacls.exe $settingsPath /inheritance:r /grant:r "*$($runnerSid):(F)" '*S-1-5-18:(F)' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not protect temporary SYSTEM E2E settings' }
+        $wrapper = @'
+$ErrorActionPreference = 'Stop'
+$settings = Get-Content -LiteralPath '__SETTINGS_PATH__' -Raw | ConvertFrom-Json
+$env:DJANGO_SETTINGS_MODULE = 'config.settings_test_browser'
+$env:DJANGO_DEBUG = 'True'
+$env:DJANGO_SECRET_KEY = 'synthetic-enrollment-ci-key-not-production'
+$env:NIGHTOWL_TEST_ADMIN_USER = $settings.admin_user
+$env:NIGHTOWL_TEST_ADMIN_PASSWORD = $settings.admin_password
+$env:NIGHTOWL_TEST_ADMIN_SID = $settings.admin_sid
+$env:NIGHTOWL_TEST_STANDARD_USER = $settings.standard_user
+$env:NIGHTOWL_TEST_STANDARD_PASSWORD = $settings.standard_password
+$env:NIGHTOWL_TEST_DOTNET = $settings.dotnet
+Set-Location -LiteralPath $settings.workspace
+& $settings.python manage.py test agents.test_terminal_admin_auth.AdminAuthIntegrationTests.test_real_agent_admin_auth_handshake_and_conpty --noinput --verbosity 2 *> $settings.log
+$exitCode = $LASTEXITCODE
+[IO.File]::WriteAllText($settings.result, [string]$exitCode)
+exit $exitCode
+'@
+        $wrapper = $wrapper.Replace('__SETTINGS_PATH__', $settingsPath.Replace("'", "''"))
+        [IO.File]::WriteAllText($wrapperPath, $wrapper)
+        & icacls.exe $wrapperPath /inheritance:r /grant:r "*$($runnerSid):(F)" '*S-1-5-18:(F)' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not protect temporary SYSTEM E2E runner' }
+        $powershell = (Get-Command powershell.exe -CommandType Application | Select-Object -First 1).Source
+        $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$wrapperPath`"" -WorkingDirectory $env:GITHUB_WORKSPACE
+        $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        try {
+            Register-ScheduledTask -TaskName $systemTaskName -Action $action -Principal $principal -Force | Out-Null
+            Start-ScheduledTask -TaskName $systemTaskName
+            $deadline = (Get-Date).AddMinutes(5)
+            do {
+                Start-Sleep -Seconds 1
+                $systemState = (Get-ScheduledTask -TaskName $systemTaskName).State
+                if ((Get-Date) -gt $deadline) { Stop-ScheduledTask -TaskName $systemTaskName -ErrorAction SilentlyContinue; throw 'SYSTEM admin terminal E2E timed out' }
+            } while ($systemState -eq 'Running')
+            $systemInfo = Get-ScheduledTaskInfo -TaskName $systemTaskName
+            if ($systemInfo.LastTaskResult -ne 0 -or -not (Test-Path -LiteralPath $systemResult) -or
+                (Get-Content -LiteralPath $systemResult -Raw).Trim() -ne '0') {
+                if (Test-Path -LiteralPath $systemLog) { Get-Content -LiteralPath $systemLog }
+                throw "SYSTEM admin terminal E2E failed (task result $($systemInfo.LastTaskResult))"
+            }
+            Get-Content -LiteralPath $systemLog
+        } finally {
+            try {
+                if ((Get-ScheduledTask -TaskName $systemTaskName -ErrorAction Stop).State -eq 'Running') {
+                    Stop-ScheduledTask -TaskName $systemTaskName -ErrorAction SilentlyContinue
+                }
+            } catch { }
+            Unregister-ScheduledTask -TaskName $systemTaskName -Confirm:$false -ErrorAction SilentlyContinue
+            $resolvedTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')
+            if ([IO.Path]::GetDirectoryName($systemRoot) -ine $resolvedTemp -or
+                (((Get-Item -LiteralPath $systemRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw 'SYSTEM E2E cleanup target changed' }
+            Remove-Item -LiteralPath $systemRoot -Recurse -Force -ErrorAction Continue
+            $systemRoot = $null
+        }
+    }
     if ($BrowserOnly -and $e2eExitCode -eq 0) {
         $env:NIGHTOWL_E2E_ARTIFACT_DIR = Join-Path $work 'noc-artifacts'
         $nocArguments = @('manage.py', 'test', 'dashboard.test_noc_operations.NocVisualTests',
@@ -253,6 +355,14 @@ try {
     if ($e2eExitCode -ne 0) { throw "Windows E2E failed with exit code $e2eExitCode" }
 }
 finally {
+    Remove-Item Env:NIGHTOWL_TEST_STANDARD_USER,Env:NIGHTOWL_TEST_STANDARD_PASSWORD,Env:NIGHTOWL_TEST_ADMIN_USER,Env:NIGHTOWL_TEST_ADMIN_PASSWORD,Env:NIGHTOWL_TEST_ADMIN_SID -ErrorAction SilentlyContinue
+    if ($adminCreated) { Remove-LocalUser -Name $adminUser -ErrorAction Continue }
+    if ($systemRoot -and (Test-Path -LiteralPath $systemRoot)) {
+        $resolvedTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')
+        if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($systemRoot)) -ine $resolvedTemp -or
+            (((Get-Item -LiteralPath $systemRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw 'SYSTEM E2E cleanup target changed' }
+        Remove-Item -LiteralPath $systemRoot -Recurse -Force -ErrorAction Continue
+    }
     if ($created) {
         # Only processes owned by the uniquely created test identity are eligible.
         $testSid = $account.SID.Value
