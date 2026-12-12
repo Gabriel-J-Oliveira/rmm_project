@@ -165,9 +165,16 @@ $env:NIGHTOWL_TEST_DOTNET = $settings.dotnet
 try {
     Set-Location -LiteralPath $settings.workspace
     [IO.File]::WriteAllText($settings.log, 'SYSTEM_WRAPPER_STARTED')
-    & $settings.python manage.py test agents.test_terminal_admin_auth.AdminAuthIntegrationTests.test_real_agent_admin_auth_handshake_and_conpty --noinput --verbosity 2 *> $settings.log
-    $exitCode = $LASTEXITCODE
-    [IO.File]::AppendAllText($settings.log, "`r`nSYSTEM_DJANGO_EXIT=$exitCode")
+    $stdoutPath = $settings.log + '.stdout'
+    $stderrPath = $settings.log + '.stderr'
+    $process = Start-Process -FilePath $settings.python -ArgumentList @(
+        'manage.py', 'test', 'agents.test_terminal_admin_auth.AdminAuthIntegrationTests.test_real_agent_admin_auth_handshake_and_conpty',
+        '--noinput', '--verbosity', '2') -WorkingDirectory $settings.workspace -RedirectStandardOutput $stdoutPath `
+        -RedirectStandardError $stderrPath -Wait -PassThru
+    $exitCode = $process.ExitCode
+    $output = if (Test-Path -LiteralPath $stdoutPath) { [IO.File]::ReadAllText($stdoutPath) } else { '' }
+    $errorOutput = if (Test-Path -LiteralPath $stderrPath) { [IO.File]::ReadAllText($stderrPath) } else { '' }
+    [IO.File]::WriteAllText($settings.log, "$output`r`n$errorOutput`r`nSYSTEM_DJANGO_EXIT=$exitCode")
     [IO.File]::WriteAllText($settings.result, [string]$exitCode)
     exit $exitCode
 } catch {
