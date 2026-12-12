@@ -1,5 +1,7 @@
 # Prompt de retomada — novo chat NightOwl (27/11/2026)
 
+> **Atualização de 12/12/2026:** este documento é histórico. Para retomar o projeto, use o [handoff RC49.2](rc49-handoff-contexto-20261212.md) e o [novo prompt](rc49-prompt-novo-chat-20261212.md).
+
 > Copie o texto abaixo integralmente para o novo chat, preferencialmente com GitHub conectado. Esta é uma instrução de leitura/diagnóstico, **não uma autorização de merge ou deploy**.
 
 ---

@@ -1,5 +1,7 @@
 # NightOwl — Handoff canônico de contexto RC49 (27/11/2026)
 
+> **Atualização de 12/12/2026:** este documento é histórico. Para retomar o projeto, use o [handoff RC49.2](rc49-handoff-contexto-20261212.md) e o [novo prompt](rc49-prompt-novo-chat-20261212.md).
+
 > **Leia este arquivo primeiro em novos chats e sessões Codex.** É a fotografia de desenvolvimento conferida no GitHub em 27/11/2026 (13h BRT), **não um relatório de deploy ou homologação real**.
 > **Main de código:** `97a5f61518edf9d686f21dc84a23488f7dcb4770`. Confirmar GitHub a cada retomada; PR documental não representa deploy.
 > Fonte funcional: [deploy-RC49.md](deploy-RC49.md); visão completa: [nightowl-visao-produto-roadmap-rc49.md](nightowl-visao-produto-roadmap-rc49.md). Handoffs específicos: [Codex 1](rc49-codex1-handoff-20261127.md) e [Codex 2](rc49-codex2-handoff-20261127.md).
