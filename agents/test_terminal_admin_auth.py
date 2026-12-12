@@ -817,7 +817,7 @@ class AdminAuthIntegrationTests(TransactionTestCase):
         standard_user = os.environ.get('NIGHTOWL_TEST_STANDARD_USER', '')
         standard_password = os.environ.get('NIGHTOWL_TEST_STANDARD_PASSWORD', '')
         if not all((admin_user, admin_password, admin_sid, standard_user, standard_password)):
-            self.fail('Isolated temporary Windows accounts are required by the Windows E2E workflow')
+            self.skipTest('Real agent/ConPTY integration requires the isolated Windows E2E runner accounts')
 
         machine, token, operator = await sync_to_async(fixture)('admin-auth-real-agent')
         await sync_to_async(enable_admin)(machine, operator)
