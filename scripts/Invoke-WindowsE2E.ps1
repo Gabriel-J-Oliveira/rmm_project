@@ -162,11 +162,20 @@ $env:NIGHTOWL_TEST_ADMIN_SID = $settings.admin_sid
 $env:NIGHTOWL_TEST_STANDARD_USER = $settings.standard_user
 $env:NIGHTOWL_TEST_STANDARD_PASSWORD = $settings.standard_password
 $env:NIGHTOWL_TEST_DOTNET = $settings.dotnet
-Set-Location -LiteralPath $settings.workspace
-& $settings.python manage.py test agents.test_terminal_admin_auth.AdminAuthIntegrationTests.test_real_agent_admin_auth_handshake_and_conpty --noinput --verbosity 2 *> $settings.log
-$exitCode = $LASTEXITCODE
-[IO.File]::WriteAllText($settings.result, [string]$exitCode)
-exit $exitCode
+try {
+    Set-Location -LiteralPath $settings.workspace
+    [IO.File]::WriteAllText($settings.log, 'SYSTEM_WRAPPER_STARTED')
+    & $settings.python manage.py test agents.test_terminal_admin_auth.AdminAuthIntegrationTests.test_real_agent_admin_auth_handshake_and_conpty --noinput --verbosity 2 *> $settings.log
+    $exitCode = $LASTEXITCODE
+    [IO.File]::AppendAllText($settings.log, "`r`nSYSTEM_DJANGO_EXIT=$exitCode")
+    [IO.File]::WriteAllText($settings.result, [string]$exitCode)
+    exit $exitCode
+} catch {
+    $failure = "SYSTEM_WRAPPER_FAILURE:$($_.Exception.GetType().Name):0x{0:X8}" -f $_.Exception.HResult
+    try { [IO.File]::AppendAllText($settings.log, "`r`n$failure") } catch { }
+    try { [IO.File]::WriteAllText($settings.result, $failure) } catch { }
+    exit 1
+}
 '@
         $wrapper = $wrapper.Replace('__SETTINGS_PATH__', $settingsPath.Replace("'", "''"))
         [IO.File]::WriteAllText($wrapperPath, $wrapper)
@@ -187,8 +196,10 @@ exit $exitCode
             $systemInfo = Get-ScheduledTaskInfo -TaskName $systemTaskName
             if ($systemInfo.LastTaskResult -ne 0 -or -not (Test-Path -LiteralPath $systemResult) -or
                 (Get-Content -LiteralPath $systemResult -Raw).Trim() -ne '0') {
+                $systemResultValue = if (Test-Path -LiteralPath $systemResult) { (Get-Content -LiteralPath $systemResult -Raw).Trim() } else { 'NO_RESULT' }
+                Write-Output "SYSTEM admin E2E result: $systemResultValue"
                 if (Test-Path -LiteralPath $systemLog) { Get-Content -LiteralPath $systemLog }
-                throw "SYSTEM admin terminal E2E failed (task result $($systemInfo.LastTaskResult))"
+                throw "SYSTEM admin terminal E2E failed (task result $($systemInfo.LastTaskResult); $systemResultValue)"
             }
             Get-Content -LiteralPath $systemLog
         } finally {
