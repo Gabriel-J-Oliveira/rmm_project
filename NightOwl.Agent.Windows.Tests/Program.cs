@@ -79,8 +79,16 @@ try
         using var input = JsonDocument.Parse(File.ReadAllText(args[1]));
         string username = input.RootElement.GetProperty("username").GetString() ?? throw new InvalidDataException("test username missing");
         string password = input.RootElement.GetProperty("password").GetString() ?? throw new InvalidDataException("test password missing");
-        TerminalAdministrativeAuthenticationTests.RunRealWindowsAuthentication(username, password);
-        File.WriteAllText(args[2], "PASS");
+        try
+        {
+            TerminalAdministrativeAuthenticationTests.RunRealWindowsAuthentication(username, password);
+            File.WriteAllText(args[2], "PASS");
+        }
+        catch (Exception exception)
+        {
+            File.WriteAllText(args[2], $"FAIL:{exception.GetType().Name}:0x{exception.HResult:X8}");
+            throw;
+        }
         return;
     }
     if (args.Contains("--terminal-consent-only", StringComparer.Ordinal)) { TerminalConsentTests.Run(); return; }
