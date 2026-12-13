@@ -2,6 +2,7 @@ import asyncio
 from django.test import tag
 import json
 import os
+import re
 import subprocess
 import uuid
 from pathlib import Path
@@ -865,20 +866,42 @@ class AdminAuthIntegrationTests(TransactionTestCase):
                         self.assertIs(identity['elevated'], True)
                         self.assertTrue(identity['account_name'].casefold().endswith('\\' + username.casefold()))
                         self.assertNotIn(identity['sid'], ('S-1-5-18', 'S-1-5-19', 'S-1-5-20'))
+                        async def read_conpty_output_until(predicate, timeout_seconds, failure_message):
+                            output = bytearray()
+                            deadline = asyncio.get_running_loop().time() + timeout_seconds
+                            while asyncio.get_running_loop().time() < deadline:
+                                try:
+                                    event = await asyncio.wait_for(
+                                        browser.read(),
+                                        max(.1, deadline - asyncio.get_running_loop().time()),
+                                    )
+                                except asyncio.TimeoutError:
+                                    continue
+                                if isinstance(event, dict) and event.get('type') == 'ping':
+                                    await browser.control({'type': 'pong', 'nonce': event['nonce']})
+                                elif isinstance(event, bytes) and event[:1] == b'\x01':
+                                    output.extend(event[9:])
+                                    if len(output) > 8192:
+                                        del output[:-8192]
+                                    if predicate(output):
+                                        return bytes(output)
+                            diagnostic = bytes(output[-512:]).decode('utf-8', errors='replace')
+                            self.fail(f'{failure_message}; recent terminal output={diagnostic!r}')
+
+                        await read_conpty_output_until(
+                            lambda output: re.search(rb'(?m)PS [^\r\n]{1,300}>', output) is not None,
+                            15,
+                            'PowerShell prompt did not arrive after the relay ready handshake',
+                        )
                         marker = 'NIGHTOWL_RC493_HANDSHAKE_OK'
                         command = b"Write-Output ('NIGHTOWL_RC493_' + 'HANDSHAKE_OK')\r"
                         self.assertNotIn(marker.encode(), command, 'the marker must not be echoed from the submitted command')
                         await browser.binary(0, 1, command)
-                        deadline = asyncio.get_running_loop().time() + 10
-                        observed = False
-                        while asyncio.get_running_loop().time() < deadline:
-                            event = await asyncio.wait_for(browser.read(), max(.1, deadline - asyncio.get_running_loop().time()))
-                            if isinstance(event, dict) and event.get('type') == 'ping':
-                                await browser.control({'type': 'pong', 'nonce': event['nonce']})
-                            elif isinstance(event, bytes) and event[:1] == b'\x01' and marker.encode() in event[9:]:
-                                observed = True
-                                break
-                        self.assertTrue(observed, 'the authenticated ConPTY must execute and return a harmless PowerShell marker')
+                        await read_conpty_output_until(
+                            lambda output: marker.encode() in output,
+                            10,
+                            'the authenticated ConPTY did not execute and return the harmless PowerShell marker',
+                        )
                         session = await sync_to_async(TerminalSession.objects.get)(pk=info['session_id'])
                         self.assertEqual(session.admin_auth_attempt_status, 'succeeded')
                         self.assertEqual(session.identity_sid, admin_sid)
