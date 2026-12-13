@@ -865,14 +865,17 @@ class AdminAuthIntegrationTests(TransactionTestCase):
                         self.assertIs(identity['elevated'], True)
                         self.assertTrue(identity['account_name'].casefold().endswith('\\' + username.casefold()))
                         self.assertNotIn(identity['sid'], ('S-1-5-18', 'S-1-5-19', 'S-1-5-20'))
-                        await browser.binary(0, 1, b"Write-Output 'NIGHTOWL_RC493_HANDSHAKE_OK'\r")
+                        marker = 'NIGHTOWL_RC493_HANDSHAKE_OK'
+                        command = b"Write-Output ('NIGHTOWL_RC493_' + 'HANDSHAKE_OK')\r"
+                        self.assertNotIn(marker.encode(), command, 'the marker must not be echoed from the submitted command')
+                        await browser.binary(0, 1, command)
                         deadline = asyncio.get_running_loop().time() + 10
                         observed = False
                         while asyncio.get_running_loop().time() < deadline:
                             event = await asyncio.wait_for(browser.read(), max(.1, deadline - asyncio.get_running_loop().time()))
                             if isinstance(event, dict) and event.get('type') == 'ping':
                                 await browser.control({'type': 'pong', 'nonce': event['nonce']})
-                            elif isinstance(event, bytes) and event[:1] == b'\x01' and b'NIGHTOWL_RC493_HANDSHAKE_OK' in event[9:]:
+                            elif isinstance(event, bytes) and event[:1] == b'\x01' and marker.encode() in event[9:]:
                                 observed = True
                                 break
                         self.assertTrue(observed, 'the authenticated ConPTY must execute and return a harmless PowerShell marker')
