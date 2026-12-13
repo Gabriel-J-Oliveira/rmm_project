@@ -226,7 +226,7 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
     await form.listeners.submit({preventDefault(){}}); ws.onopen();
     ws.onmessage({data: JSON.stringify({type: 'transport_ready', mode: 'admin_auth', execution: true})});
     ws.onmessage({data: JSON.stringify({type: 'windows_auth_result', result: 'rejected'})});
-    assert.match(nodes['[data-auth-status]'].textContent, /Não foi possível autenticar/);
+    assert.match(nodes['[data-auth-status]'].textContent, /Credenciais Windows rejeitadas/);
     assert.equal(nodes['[data-terminal-modal]'].hidden, true);
     assert.equal(nodes['[data-auth-modal]'].hidden, false);
     assert.equal(form.elements.password.value, '');
@@ -256,6 +256,43 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
     assert.equal(nodes['[data-identity-technical]'].hidden, true);
     assert.equal(form.elements.password.value, '');
     assert.equal(nodes['[data-terminal-modal]'].hidden, true);
+    nodes['[data-cancel]'].click();
+
+    const startFailedAttempt = async () => {
+        chooseAdminMode(); form.elements.account.value = 'LAB\\Admin'; form.elements.password.value = 'temporary-secret';
+        await form.listeners.submit({preventDefault(){}}); ws.onopen();
+        ws.onmessage({data: JSON.stringify({type: 'transport_ready', mode: 'admin_auth', execution: true})});
+    };
+    for (const [code, expected] of [
+        ['unsupported_control', /handshake do terminal/],
+        ['admin_terminal_start_failed', /não conseguiu iniciar o processo/],
+        ['session_expired_or_revoked', /expirou ou foi revogada/],
+        ['join_timeout', /expirou antes que o agente/]
+    ]) {
+        await startFailedAttempt();
+        const queuedClose = ws.onclose;
+        ws.onmessage({data: JSON.stringify({type: 'closed', code})});
+        assert.match(nodes['[data-auth-status]'].textContent, expected, `${code} is explained to the operator`);
+        queuedClose?.();
+        assert.match(nodes['[data-auth-status]'].textContent, expected, `${code} survives a queued socket close`);
+        nodes['[data-cancel]'].click();
+    }
+
+    await startFailedAttempt();
+    ws.onmessage({data: JSON.stringify({type: 'error', code: 'conpty_start_failed'})});
+    assert.match(nodes['[data-auth-status]'].textContent, /não conseguiu iniciar o terminal interativo/);
+    nodes['[data-cancel]'].click();
+
+    await startFailedAttempt();
+    ws.onerror();
+    assert.match(nodes['[data-auth-status]'].textContent, /Falha de conexão com o serviço de terminal/);
+    nodes['[data-cancel]'].click();
+
+    await startFailedAttempt();
+    ws.onmessage({data: JSON.stringify({type: 'ready', mode: 'admin_auth', execution: true,
+        identity: {sid: 'S-1-5-21-1-2-3-1002', integrity: 12288, elevated: true, windows_session_id: 2}})});
+    ws.onmessage({data: JSON.stringify({type: 'closed', code: 'disconnected'})});
+    assert.equal(nodes['[data-terminal-status]'].textContent, 'Sessão encerrada.');
     nodes['[data-cancel]'].click();
 
     chooseAdminMode(); form.elements.account.value = 'cancel-me'; form.elements.password.value = 'cancel-secret';

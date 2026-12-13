@@ -239,6 +239,15 @@ public sealed class RemoteTerminalTransport(AgentApiClient api, JsonlLogger logg
                     finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(System.Runtime.InteropServices.MemoryMarshal.AsBytes(password.AsSpan())); Array.Clear(buffer); }
                     var adminAuthorization = new TerminalAuthorization(correlationId, config.MachineId,
                         session.GetProperty("operator_id").GetString()!, expires);
+                    try
+                    {
+                        await SendControl(socket, new { type = "windows_auth_result", result = "accepted" }, lifetime.Token, sendGate);
+                    }
+                    catch
+                    {
+                        token.Dispose();
+                        throw;
+                    }
                     try { terminal = await ConPtyTerminal.StartAdministrativeAsync(token, adminAuthorization, 80, 24, lifetime.Token); }
                     catch (Exception ex)
                     {

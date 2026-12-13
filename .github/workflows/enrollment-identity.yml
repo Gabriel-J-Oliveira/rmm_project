@@ -179,7 +179,7 @@ jobs:
             } while ($result.Trim() -ne 'PASS' -or $taskState -eq 'Running')
             $taskResult = (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult
             if ($taskResult -ne 0 -or $result.Trim() -ne 'PASS') {
-              throw "LocalSystem token integration test failed (task result $taskResult)"
+              throw "LocalSystem token integration test failed (task result $taskResult; $($result.Trim()))"
             }
           } finally {
             Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue

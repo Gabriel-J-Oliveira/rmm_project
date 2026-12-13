@@ -31,7 +31,7 @@
     const csrf = csrfInput.value;
     let socket = null, sessionId = null, generation = 0, terminal = null, fit = null, observer = null;
     let resizeTimer = null, credentialDraft = null, sent = 0n, received = 0n, pending = 0, totalInput = 0;
-    let ready = false, menuIndex = 0, stageStartedAt = 0, authStartedAt = 0, sessionStartedAt = 0;
+    let ready = false, terminalOutcomeHandled = false, menuIndex = 0, stageStartedAt = 0, authStartedAt = 0, sessionStartedAt = 0;
     const MAX_DATA = 16 * 1024, MAX_BUFFER = 256 * 1024, MAX_COPY_BYTES = 256 * 1024, MAX_PASTE_BYTES = 64 * 1024;
 
     // Remove only the legacy account-history namespace owned by this terminal UI.
@@ -55,6 +55,25 @@
     function setState(label, state) {
         status.textContent = label;
         indicator.dataset.state = state;
+    }
+    function terminalEndMessage(value, wasReady) {
+        const code = typeof value.code === 'string' ? value.code : '';
+        const messages = {
+            administrator_required: 'Credenciais válidas, mas a conta não recebeu token administrativo elevado. Verifique grupos e políticas do Windows; o NightOwl não eleva a conta.',
+            admin_terminal_start_failed: 'As credenciais foram aceitas, mas o Windows não conseguiu iniciar o processo do terminal.',
+            conpty_start_failed: 'O Windows não conseguiu iniciar o terminal interativo.',
+            unsupported_control: 'O agente e o relay não concluíram o handshake do terminal. Verifique a compatibilidade do agente.',
+            session_expired_or_revoked: 'A autorização da sessão expirou ou foi revogada.',
+            join_timeout: 'A sessão expirou antes que o agente concluísse a conexão.',
+            keepalive_timeout: 'A conexão com o agente foi perdida por falta de resposta.',
+            control_timeout: 'O servidor não respondeu a tempo para concluir a sessão.',
+            peer_closed: 'A outra ponta encerrou a sessão.',
+            disconnected: wasReady ? 'Sessão encerrada.' : 'A conexão foi encerrada antes de o terminal ficar pronto.',
+            operator_closed: 'Sessão encerrada.'
+        };
+        if (code === 'credentials_rejected') return 'Credenciais Windows rejeitadas. Confira usuário, domínio e senha.';
+        if (messages[code]) return messages[code];
+        return value.type === 'closed' && wasReady ? 'Sessão encerrada.' : 'Não foi possível estabelecer o terminal. Consulte a auditoria do NightOwl.';
     }
     function openCredentials() {
         clearFields();
@@ -158,6 +177,7 @@
                 account.focus();
             }
         }
+        terminalOutcomeHandled = true;
         submit.disabled = account.disabled = domain.disabled = password.disabled = authorizationDuration.disabled = false;
     }
 
@@ -320,6 +340,7 @@
             const info = await response.json();
             if (gen !== generation) { cancelSession(info.session_id); return; }
             sessionId = info.session_id;
+            terminalOutcomeHandled = false;
             const expectedPath = `/ws/terminal/${sessionId}/operator/`;
             if (typeof sessionId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(sessionId) ||
                 info.mode !== 'admin_auth' || info.execution !== true || info.websocket_path !== expectedPath ||
@@ -366,23 +387,30 @@
                             return;
                         }
                         if (value.result !== 'rejected' || value.reason !== undefined && !['credentials_rejected', 'administrator_required'].includes(value.reason)) throw new Error('auth_result');
-                        const message = value.reason === 'administrator_required' ?
-                            'Credenciais válidas, mas a conta não recebeu token administrativo elevado. Verifique grupos e políticas do Windows; o NightOwl não eleva a conta.' :
-                            'Não foi possível autenticar essa identidade Windows. Confira usuário, domínio, senha e política de logon.';
+                        const message = value.reason === 'administrator_required' ? terminalEndMessage({code: value.reason}, false) :
+                            terminalEndMessage({code: 'credentials_rejected'}, false);
                         finish(message, true);
                     } else if (value.type === 'ready' && value.mode === 'admin_auth' && value.execution === true) {
                         metric('credentials_sent_to_agent_ready', authStartedAt);
                         createTerminal(value.identity, gen);
                     } else if (value.type === 'error' || value.type === 'closed') {
-                        const expired = ['session_expired_or_revoked', 'join_timeout', 'keepalive_timeout', 'control_timeout'].includes(value.code);
-                        const label = value.code === 'admin_terminal_start_failed' ? 'Falha ao iniciar terminal Windows' :
-                            value.type === 'error' ? 'Falha na sessão' : expired ? 'Sessão expirada ou revogada' : 'Desconectado';
-                        finish(label, true, false);
+                        terminalOutcomeHandled = true;
+                        finish(terminalEndMessage(value, ready), true, false);
                     }
                 } catch (_) { finish('Falha na sessão', true); }
             };
-            socket.onerror = () => { if (gen === generation) finish('Desconectado: falha de conexão', true); };
-            socket.onclose = () => { if (gen === generation) finish('Desconectado', true, false); };
+            socket.onerror = () => {
+                if (gen === generation && !terminalOutcomeHandled) {
+                    terminalOutcomeHandled = true;
+                    finish('Falha de conexão com o serviço de terminal.', true);
+                }
+            };
+            socket.onclose = () => {
+                if (gen === generation && !terminalOutcomeHandled) {
+                    terminalOutcomeHandled = true;
+                    finish(terminalEndMessage({type: 'closed'}, ready), true, false);
+                }
+            };
         } catch (_) {
             if (gen === generation) finish('Falha ao solicitar conexão', true);
         }

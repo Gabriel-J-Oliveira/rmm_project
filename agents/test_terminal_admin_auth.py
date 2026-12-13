@@ -810,6 +810,184 @@ class AdminAuthIntegrationTests(TransactionTestCase):
         self.assertNotIn(secret, rows)
         self.assertNotIn(json.dumps(secret)[1:-1], rows)
 
+    async def test_real_agent_admin_auth_handshake_and_conpty(self):
+        admin_user = os.environ.get('NIGHTOWL_TEST_ADMIN_USER', '')
+        admin_password = os.environ.get('NIGHTOWL_TEST_ADMIN_PASSWORD', '')
+        admin_sid = os.environ.get('NIGHTOWL_TEST_ADMIN_SID', '')
+        standard_user = os.environ.get('NIGHTOWL_TEST_STANDARD_USER', '')
+        standard_password = os.environ.get('NIGHTOWL_TEST_STANDARD_PASSWORD', '')
+        if not all((admin_user, admin_password, admin_sid, standard_user, standard_password)):
+            self.skipTest('Real agent/ConPTY integration requires the isolated Windows E2E runner accounts')
+
+        machine, token, operator = await sync_to_async(fixture)('admin-auth-real-agent')
+        await sync_to_async(enable_admin)(machine, operator)
+        client = Client(HTTP_AUTHORIZATION='Bearer ' + token)
+        transport.HUB = transport.TerminalHub()
+        root = Path(__file__).resolve().parent.parent
+        dll = root / 'NightOwl.Agent.Windows.Tests' / 'bin' / 'Release' / 'net8.0-windows' / 'NightOwl.Agent.Windows.Tests.dll'
+
+        async def run_real_agent(username, password, expected_result, startup_failure=False):
+            info = await sync_to_async(sessions.create_session)(operator, machine.pk, 'admin_auth')
+            poll = await sync_to_async(client.post)(reverse('terminal-agent-poll'), {'machine_id': machine.machine_id},
+                content_type='application/json', secure=True)
+            self.assertEqual(poll.status_code, 200)
+            agent_info = poll.json()['session']
+            async with LoopbackASGI() as server:
+                browser = await WSClient.connect(server, info['websocket_path'], info['credential'])
+                self.assertEqual((await browser.until('connected'))['role'], 'operator')
+                process = await asyncio.create_subprocess_exec(os.environ.get('NIGHTOWL_TEST_DOTNET', 'dotnet'), str(dll), '--terminal-admin-auth-agent',
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    env={**os.environ, 'NIGHTOWL_TEST_SERVER': server.origin, 'NIGHTOWL_TEST_MACHINE': machine.machine_id,
+                        'NIGHTOWL_TEST_HOLD_CONPTY_ADMISSION': '1' if startup_failure else '0'})
+                try:
+                    process.stdin.write(json.dumps(agent_info).encode()); await process.stdin.drain()
+                    process.stdin.close(); process.stdin = None
+                    await browser.until('transport_ready')
+                    await browser.control({'type': 'windows_auth', 'account': username, 'domain': '.', 'password': password})
+                    auth_result = await browser.until('windows_auth_result')
+                    self.assertEqual(auth_result, {'type': 'windows_auth_result', 'result': expected_result,
+                        **({'reason': 'administrator_required'} if expected_result == 'rejected' else {})})
+                    if expected_result == 'accepted' and startup_failure:
+                        self.assertEqual((await browser.until('closed'))['code'], 'admin_terminal_start_failed')
+                        session = await sync_to_async(TerminalSession.objects.get)(pk=info['session_id'])
+                        self.assertNotEqual(session.status, 'ready')
+                        self.assertNotEqual(session.admin_auth_attempt_status, 'succeeded')
+                        failed_audit = await sync_to_async(AuditEvent.objects.filter(
+                            event_type='terminal.admin_authentication_succeeded',
+                            metadata__session_id=str(info['session_id'])).exists)()
+                        self.assertFalse(failed_audit)
+                        await browser.close()
+                    elif expected_result == 'accepted':
+                        ready = await browser.until('ready')
+                        identity = ready['identity']
+                        self.assertEqual(identity['sid'], admin_sid)
+                        self.assertGreaterEqual(identity['integrity'], 12288)
+                        self.assertIs(identity['elevated'], True)
+                        self.assertTrue(identity['account_name'].casefold().endswith('\\' + username.casefold()))
+                        self.assertNotIn(identity['sid'], ('S-1-5-18', 'S-1-5-19', 'S-1-5-20'))
+                        input_sequence = 0
+                        async def read_conpty_output_until(predicate, timeout_seconds, failure_message):
+                            nonlocal input_sequence
+                            output = bytearray()
+                            pending_control = bytearray()
+                            deadline = asyncio.get_running_loop().time() + timeout_seconds
+                            while asyncio.get_running_loop().time() < deadline:
+                                try:
+                                    event = await asyncio.wait_for(
+                                        browser.read(),
+                                        max(.1, deadline - asyncio.get_running_loop().time()),
+                                    )
+                                except asyncio.TimeoutError:
+                                    continue
+                                if isinstance(event, dict) and event.get('type') == 'ping':
+                                    await browser.control({'type': 'pong', 'nonce': event['nonce']})
+                                elif isinstance(event, bytes) and event[:1] == b'\x01':
+                                    terminal_output = event[9:]
+                                    output.extend(terminal_output)
+                                    if len(output) > 8192:
+                                        del output[:-8192]
+                                    pending_control.extend(terminal_output)
+                                    while True:
+                                        query_end = pending_control.find(b'\x1b[6n')
+                                        if query_end < 0:
+                                            if len(pending_control) > 3:
+                                                del pending_control[:-3]
+                                            break
+                                        del pending_control[:query_end + 4]
+                                        input_sequence += 1
+                                        await browser.binary(0, input_sequence, b'\x1b[1;1R')
+                                    if predicate(output):
+                                        return bytes(output)
+                            diagnostic = bytes(output[-512:]).decode('utf-8', errors='replace')
+                            self.fail(f'{failure_message}; recent terminal output={diagnostic!r}')
+
+                        marker = 'NIGHTOWL_RC493_HANDSHAKE_OK'
+                        command = b"[Console]::WriteLine('NIGHTOWL_RC493_'+'HANDSHAKE_OK')\r"
+                        self.assertNotIn(marker.encode(), command, 'the marker must not be echoed from the submitted command')
+                        input_sequence += 1
+                        await browser.binary(0, input_sequence, command)
+                        await read_conpty_output_until(
+                            lambda output: marker.encode() in output,
+                            10,
+                            'the authenticated ConPTY did not execute and return the harmless PowerShell marker',
+                        )
+                        session = await sync_to_async(TerminalSession.objects.get)(pk=info['session_id'])
+                        self.assertEqual(session.admin_auth_attempt_status, 'succeeded')
+                        self.assertEqual(session.identity_sid, admin_sid)
+                        self.assertGreaterEqual(session.identity_integrity, 12288)
+                        success_audit = await sync_to_async(AuditEvent.objects.filter(
+                            event_type='terminal.admin_authentication_succeeded',
+                            metadata__session_id=str(info['session_id'])).exists)()
+                        self.assertTrue(success_audit)
+                        await browser.close()
+                    else:
+                        await browser.control({'type': 'close'})
+                        self.assertEqual((await browser.until('closed'))['code'], 'peer_closed')
+                        await browser.close()
+                    output, error = await asyncio.wait_for(process.communicate(), 15)
+                    self.assertEqual(process.returncode, 0, error.decode(errors='replace'))
+                    self.assertNotIn(password.encode(), output + error)
+                    if expected_result == 'accepted' and not startup_failure:
+                        closed_session = await sync_to_async(TerminalSession.objects.get)(pk=info['session_id'])
+                        self.assertEqual(closed_session.status, 'closed')
+                        self.assertEqual(closed_session.admin_auth_attempt_status, 'succeeded')
+                finally:
+                    if process.returncode is None:
+                        process.kill(); await process.wait()
+
+        await run_real_agent(admin_user, admin_password, 'accepted')
+        await run_real_agent(admin_user, admin_password, 'accepted', startup_failure=True)
+        await run_real_agent(standard_user, standard_password, 'rejected')
+
+    async def test_admin_start_failure_after_auth_acceptance_never_marks_session_ready(self):
+        machine, token, operator = await sync_to_async(fixture)('admin-auth-start-failure')
+        await sync_to_async(enable_admin)(machine, operator)
+        info = await sync_to_async(sessions.create_session)(operator, machine.pk, 'admin_auth')
+        agent_info = (await sync_to_async(Client(HTTP_AUTHORIZATION='Bearer ' + token).post)(reverse('terminal-agent-poll'),
+            {'machine_id': machine.machine_id}, content_type='application/json', secure=True)).json()['session']
+        transport.HUB = transport.TerminalHub()
+        async with LoopbackASGI() as server:
+            browser = await WSClient.connect(server, info['websocket_path'], info['credential'])
+            agent = await WSClient.connect(server, agent_info['websocket_path'], agent_info['credential'], origin=False)
+            await browser.until('transport_ready'); await agent.until('transport_ready')
+            await browser.control({'type': 'windows_auth', 'account': 'test', 'domain': '.', 'password': 'synthetic-secret'})
+            await agent.until('windows_auth')
+            await agent.control({'type': 'windows_auth_result', 'result': 'accepted'})
+            await browser.until('windows_auth_result')
+            await agent.control({'type': 'error', 'code': 'admin_terminal_start_failed'})
+            self.assertEqual((await browser.until('closed'))['code'], 'admin_terminal_start_failed')
+            await browser.close(); await agent.close()
+        session = await sync_to_async(TerminalSession.objects.get)(pk=info['session_id'])
+        self.assertNotEqual(session.status, 'ready')
+        self.assertNotEqual(session.admin_auth_attempt_status, 'succeeded')
+        self.assertFalse(await sync_to_async(AuditEvent.objects.filter(
+            event_type='terminal.admin_authentication_succeeded',
+            metadata__session_id=str(info['session_id'])).exists)())
+
+    async def test_admin_process_ready_before_authentication_confirmation_is_rejected(self):
+        machine, token, operator = await sync_to_async(fixture)('admin-auth-preauth-ready')
+        await sync_to_async(enable_admin)(machine, operator)
+        info = await sync_to_async(sessions.create_session)(operator, machine.pk, 'admin_auth')
+        agent_info = (await sync_to_async(Client(HTTP_AUTHORIZATION='Bearer ' + token).post)(reverse('terminal-agent-poll'),
+            {'machine_id': machine.machine_id}, content_type='application/json', secure=True)).json()['session']
+        transport.HUB = transport.TerminalHub()
+        async with LoopbackASGI() as server:
+            browser = await WSClient.connect(server, info['websocket_path'], info['credential'])
+            agent = await WSClient.connect(server, agent_info['websocket_path'], agent_info['credential'], origin=False)
+            await browser.until('transport_ready'); await agent.until('transport_ready')
+            await browser.control({'type': 'windows_auth', 'account': 'test', 'domain': '.', 'password': 'synthetic-secret'})
+            await agent.until('windows_auth')
+            await agent.control({'type': 'process_ready', 'mode': 'admin_auth', 'execution': True, 'non_system': True,
+                'identity': {'sid': 'S-1-5-21-1-2-3-1001', 'windows_session_id': 1, 'integrity': 12288, 'elevated': True}})
+            self.assertEqual((await browser.until('closed'))['code'], 'unsupported_control')
+            await browser.close(); await agent.close()
+        session = await sync_to_async(TerminalSession.objects.get)(pk=info['session_id'])
+        self.assertNotEqual(session.status, 'ready')
+        self.assertNotEqual(session.admin_auth_attempt_status, 'succeeded')
+        self.assertFalse(await sync_to_async(AuditEvent.objects.filter(
+            event_type='terminal.admin_authentication_succeeded',
+            metadata__session_id=str(info['session_id'])).exists)())
+
 
 @override_settings(NIGHTOWL_TERMINAL_ENABLED=True, NIGHTOWL_TERMINAL_SINGLE_PROCESS=True,
     NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=True, NIGHTOWL_TERMINAL_TEST_LOOPBACK=True, ALLOWED_HOSTS=['testserver', '127.0.0.1', 'localhost'])
