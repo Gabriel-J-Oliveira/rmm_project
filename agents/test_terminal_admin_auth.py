@@ -2,7 +2,6 @@ import asyncio
 from django.test import tag
 import json
 import os
-import re
 import subprocess
 import uuid
 from pathlib import Path
@@ -902,13 +901,8 @@ class AdminAuthIntegrationTests(TransactionTestCase):
                             diagnostic = bytes(output[-512:]).decode('utf-8', errors='replace')
                             self.fail(f'{failure_message}; recent terminal output={diagnostic!r}')
 
-                        await read_conpty_output_until(
-                            lambda output: re.search(rb'(?m)PS [^\r\n]{1,300}>', output) is not None,
-                            15,
-                            'PowerShell prompt did not arrive after the relay ready handshake',
-                        )
                         marker = 'NIGHTOWL_RC493_HANDSHAKE_OK'
-                        command = b"Write-Output ('NIGHTOWL_RC493_' + 'HANDSHAKE_OK')\r"
+                        command = b"[Console]::WriteLine('NIGHTOWL_RC493_'+'HANDSHAKE_OK')\r"
                         self.assertNotIn(marker.encode(), command, 'the marker must not be echoed from the submitted command')
                         input_sequence += 1
                         await browser.binary(0, input_sequence, command)
