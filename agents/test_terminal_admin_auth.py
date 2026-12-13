@@ -866,11 +866,12 @@ class AdminAuthIntegrationTests(TransactionTestCase):
                         self.assertIs(identity['elevated'], True)
                         self.assertTrue(identity['account_name'].casefold().endswith('\\' + username.casefold()))
                         self.assertNotIn(identity['sid'], ('S-1-5-18', 'S-1-5-19', 'S-1-5-20'))
+                        input_sequence = 0
                         async def read_conpty_output_until(predicate, timeout_seconds, failure_message):
+                            nonlocal input_sequence
                             output = bytearray()
                             pending_control = bytearray()
                             deadline = asyncio.get_running_loop().time() + timeout_seconds
-                            input_sequence = 0
                             while asyncio.get_running_loop().time() < deadline:
                                 try:
                                     event = await asyncio.wait_for(
