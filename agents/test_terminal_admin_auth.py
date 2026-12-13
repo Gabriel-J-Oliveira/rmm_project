@@ -868,7 +868,9 @@ class AdminAuthIntegrationTests(TransactionTestCase):
                         self.assertNotIn(identity['sid'], ('S-1-5-18', 'S-1-5-19', 'S-1-5-20'))
                         async def read_conpty_output_until(predicate, timeout_seconds, failure_message):
                             output = bytearray()
+                            pending_control = bytearray()
                             deadline = asyncio.get_running_loop().time() + timeout_seconds
+                            input_sequence = 0
                             while asyncio.get_running_loop().time() < deadline:
                                 try:
                                     event = await asyncio.wait_for(
@@ -880,9 +882,20 @@ class AdminAuthIntegrationTests(TransactionTestCase):
                                 if isinstance(event, dict) and event.get('type') == 'ping':
                                     await browser.control({'type': 'pong', 'nonce': event['nonce']})
                                 elif isinstance(event, bytes) and event[:1] == b'\x01':
-                                    output.extend(event[9:])
+                                    terminal_output = event[9:]
+                                    output.extend(terminal_output)
                                     if len(output) > 8192:
                                         del output[:-8192]
+                                    pending_control.extend(terminal_output)
+                                    while True:
+                                        query_end = pending_control.find(b'\x1b[6n')
+                                        if query_end < 0:
+                                            if len(pending_control) > 3:
+                                                del pending_control[:-3]
+                                            break
+                                        del pending_control[:query_end + 4]
+                                        input_sequence += 1
+                                        await browser.binary(0, input_sequence, b'\x1b[1;1R')
                                     if predicate(output):
                                         return bytes(output)
                             diagnostic = bytes(output[-512:]).decode('utf-8', errors='replace')
@@ -896,7 +909,8 @@ class AdminAuthIntegrationTests(TransactionTestCase):
                         marker = 'NIGHTOWL_RC493_HANDSHAKE_OK'
                         command = b"Write-Output ('NIGHTOWL_RC493_' + 'HANDSHAKE_OK')\r"
                         self.assertNotIn(marker.encode(), command, 'the marker must not be echoed from the submitted command')
-                        await browser.binary(0, 1, command)
+                        input_sequence += 1
+                        await browser.binary(0, input_sequence, command)
                         await read_conpty_output_until(
                             lambda output: marker.encode() in output,
                             10,
