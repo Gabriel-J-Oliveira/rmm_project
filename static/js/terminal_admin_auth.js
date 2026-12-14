@@ -179,6 +179,7 @@
         }
         terminalOutcomeHandled = true;
         submit.disabled = account.disabled = domain.disabled = password.disabled = authorizationDuration.disabled = false;
+        if (!keepDialog) document.querySelector('[data-terminal-open]')?.focus();
     }
 
     function closeMenu(restoreFocus = false) {
@@ -203,8 +204,10 @@
         const normalized = value.replace(/\r\n?/g, '\n');
         if (new TextEncoder().encode(normalized).length > MAX_PASTE_BYTES) throw new Error('large');
         const multiline = normalized.includes('\n');
-        if (execute) return {text: normalized.replace(/\n+$/g, '').replace(/\n/g, '\r') + '\r', multiline};
-        return {text: normalized.replace(/\n/g, ' '), multiline};
+        const body = normalized.replace(/\n/g, '\r');
+        if (!execute) return {text: body, multiline};
+        const trimmed = body.replace(/\r+$/g, '');
+        return {text: trimmed ? trimmed + '\r' : '', multiline};
     }
     async function pasteFromClipboard(execute = false) {
         if (!ready || !terminal) return;
@@ -214,20 +217,48 @@
             const raw = await navigator.clipboard.readText();
             if (!ready || activeGeneration !== generation || activeTerminal !== terminal) return;
             const result = normalizePaste(raw, execute);
-            if (execute && result.multiline && !window.confirm('O conteúdo contém várias linhas. Confirmar o envio e a execução dessas linhas no terminal?')) {
-                feedback('Execução multilinha cancelada.'); return;
+            if (result.multiline && !window.confirm('O conteúdo contém várias linhas. Quebras de linha podem executar comandos no shell. Confirmar a colagem?')) {
+                feedback('Colagem multilinha cancelada.'); activeTerminal.focus(); return;
             }
             if (!ready || activeGeneration !== generation || activeTerminal !== terminal) return;
             if (!result.text) { feedback('Clipboard vazio.'); return; }
             activeTerminal.paste(result.text);
-            feedback(execute ? 'Conteúdo enviado para execução.' : result.multiline ? 'Colado sem executar; quebras convertidas em espaços.' : 'Colado sem executar.');
+            feedback(execute ? 'Conteúdo enviado para execução.' : result.multiline ?
+                'Quebras de linha preservadas; Enter final não foi adicionado.' : 'Colado sem executar.');
+            activeTerminal.focus();
         } catch (error) {
             if (!ready || activeGeneration !== generation) return;
             feedback(error.message === 'large' ? 'Colagem excede 64 KiB.' : error.message === 'invalid' ?
                 'Clipboard contém caracteres de controle não permitidos.' : 'Clipboard indisponível ou permissão de leitura negada.');
+            activeTerminal.focus();
+        }
+    }
+    function pasteText(raw, execute) {
+        if (!ready || !terminal) return;
+        const activeTerminal = terminal, activeGeneration = generation;
+        try {
+            const result = normalizePaste(raw, execute);
+            if (result.multiline && !window.confirm('O conteúdo contém várias linhas. Quebras de linha podem executar comandos no shell. Confirmar a colagem?')) {
+                feedback('Colagem multilinha cancelada.'); activeTerminal.focus(); return;
+            }
+            if (!ready || activeGeneration !== generation || activeTerminal !== terminal) return;
+            if (!result.text) { feedback('Clipboard vazio.'); activeTerminal.focus(); return; }
+            activeTerminal.paste(result.text);
+            feedback(execute ? 'Conteúdo enviado para execução.' : result.multiline ?
+                'Quebras de linha preservadas; Enter final não foi adicionado.' : 'Colado sem executar.');
+            activeTerminal.focus();
+        } catch (error) {
+            feedback(error.message === 'large' ? 'Colagem excede 64 KiB.' :
+                'Clipboard contém caracteres de controle não permitidos.');
+            activeTerminal.focus();
         }
     }
     function openMenu(event) {
+        if (ready && !terminal?.getSelection()) {
+            event.preventDefault();
+            pasteFromClipboard(false);
+            return;
+        }
         event.preventDefault();
         if (!ready) return;
         const bounds = stage.getBoundingClientRect(), width = menu.offsetWidth || 190, height = menu.offsetHeight || 120;
@@ -236,12 +267,22 @@
         menu.hidden = false; menu.setAttribute('aria-hidden', 'false'); menuIndex = 0; copyButton.focus();
     }
     screen.addEventListener('keydown', event => {
-        if (!ready || !event.ctrlKey || !event.shiftKey) return;
+        if (!ready || !event.ctrlKey) return;
         const key = String(event.key || '').toLowerCase();
-        if (key !== 'c' && key !== 'v') return;
-        event.preventDefault(); event.stopPropagation();
-        if (key === 'c') copySelection(); else pasteFromClipboard(false);
+        if (key === 'v') {
+            event.preventDefault(); event.stopPropagation(); pasteFromClipboard(false); return;
+        }
+        if (key === 'c' && (event.shiftKey || terminal?.getSelection())) {
+            event.preventDefault(); event.stopPropagation(); copySelection();
+        }
     }, true);
+    screen.addEventListener('paste', event => {
+        if (!ready) return;
+        event.preventDefault();
+        const value = event.clipboardData?.getData('text/plain');
+        if (typeof value === 'string') pasteText(value, false);
+        else pasteFromClipboard(false);
+    });
     screen.addEventListener('contextmenu', openMenu);
     menu.addEventListener('keydown', event => {
         const enabled = menuItems.filter(item => !item.disabled);

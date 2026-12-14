@@ -35,16 +35,20 @@ const nodes = {
     '[data-terminal-copy]': new Element(), '[data-terminal-paste]': new Element(),
     '[data-terminal-paste-execute]': new Element(), 'input[name="csrfmiddlewaretoken"]': Object.assign(new Element(), {value: 'csrf-test'}),
     '[data-terminal-authorization-modal]': new Element(), '[data-terminal-authorization-form]': new Element(),
+    '[data-terminal-authorization-options]': new Element(), '[data-terminal-authorization-wait]': new Element(),
+    '[data-terminal-authorization-state]': new Element(), '[data-terminal-authorization-close]': new Element(),
     '[data-terminal-authorization-duration]': Object.assign(new Element(), {value: '30'}),
-    '[data-terminal-authorization-cancel]': new Element(),
+    '[data-terminal-authorization-cancel]': new Element(), '[data-terminal-authorization-dismiss]': new Element(),
 };
 nodes['[data-terminal-authorization-modal]'].hidden = true;
+nodes['[data-terminal-authorization-wait]'].hidden = true;
 nodes['[data-terminal-authorization-form]'].reportValidity = () => true;
 for (const selector of ['[data-terminal-copy]', '[data-terminal-paste]', '[data-terminal-paste-execute]']) nodes[selector].disabled = true;
 panel.querySelector = selector => nodes[selector] || null;
 const documentListeners = {};
 const document = {
     activeElement: null,
+    body: {appendChild(node) { node.parentElement = this; }},
     querySelector: selector => selector === '[data-terminal-panel]' ? panel : null,
     addEventListener: (name, fn) => { (documentListeners[name] ||= []).push(fn); },
 };
@@ -75,7 +79,7 @@ class Terminal {
     dispose() { this.disposed = true; }
     write(_bytes, callback) { callback?.(); }
 }
-let resizeObserver;
+let resizeObserver, consentState = 'awaiting_consent';
 class FitAddon { fit() { this.fitted = true; } }
 let clipboardValue = '';
 let rejectRead = false, rejectWrite = false, delayedRead = null, expiredStatus = false, confirmResult = false, confirmCalls = 0;
@@ -91,7 +95,9 @@ const context = {
     window: {addEventListener() {}, confirm() { confirmCalls++; return confirmResult; }},
     fetch: async (url, options) => {
         requests.push({url, options});
-        if (url.includes('/status/')) return {ok: true, json: async () => expiredStatus ? {status: 'expired'} : ({status: 'authorized', identity: {sid: 'S-1-5-21-1-2-3-1001', windows_session_id: 2, integrity: 8192, elevated: false}})};
+        if (url.includes('/status/')) return {ok: true, json: async () => expiredStatus ? {status: 'expired', reason: 'consent_expired'} :
+            consentState === 'authorized' ? ({status: 'authorized', identity: {sid: 'S-1-5-21-1-2-3-1001', windows_session_id: 2, integrity: 8192, elevated: false}}) :
+            consentState === 'denied' ? ({status: 'cancelled', reason: 'consent_denied'}) : {status: 'awaiting_consent'}};
         if (url.includes('/connect/')) return {ok: true, json: async () => ({mode: 'conpty', execution: true,
             websocket_path: '/ws/terminal/00000000-0000-0000-0000-000000000001/operator/', credential: 'one-use-ticket'})};
         return {ok: true, json: async () => ({session_id: '00000000-0000-0000-0000-000000000001', status: 'awaiting_consent'})};
@@ -125,10 +131,25 @@ function sentInput() {
     assert.match(template, /15 minutos/);
     assert.match(template, /sessão de terminal expira em até \{\{ terminal_session_limit_minutes \}\} minutos, independentemente dessa validade/);
     assert.match(template, /consentimento individual no Tray/);
+    assert.match(fs.readFileSync('static/css/endpoint_terminal.css', 'utf8'), /terminal-authorization-modal\[hidden\]\{display:none!important\}/);
     vm.runInNewContext(fs.readFileSync('static/js/endpoint_terminal.js', 'utf8'), context);
     assert.equal(nodes['[data-terminal-copy]'].disabled, true, 'clipboard actions stay disabled before authorization');
     await nodes['[data-terminal-start]'].click();
     assert.equal(nodes['[data-terminal-authorization-modal]'].hidden, false, 'duration is chosen before grant/session creation');
+    await nodes['[data-terminal-authorization-close]'].click();
+    assert.equal(nodes['[data-terminal-authorization-modal]'].hidden, true, 'close works before session creation');
+    assert.equal(requests.length, 0, 'closing authorization options creates no session');
+    await nodes['[data-terminal-start]'].click();
+    await nodes['[data-terminal-authorization-form]'].emit('submit', {preventDefault(){}});
+    await flush(); await flush();
+    assert.equal(nodes['[data-terminal-authorization-modal]'].hidden, false, 'consent wait stays visible independently of tab visibility');
+    assert.equal(nodes['[data-terminal-authorization-options]'].hidden, true);
+    assert.match(nodes['[data-terminal-authorization-state]'].textContent, /consentimento no Tray/);
+    await nodes['[data-terminal-authorization-cancel]'].click();
+    assert.equal(nodes['[data-terminal-authorization-modal]'].hidden, true, 'cancel dismisses consent wait');
+    assert(requests.some(({url}) => url.includes('/cancel/')), 'cancel closes a pending server session');
+    consentState = 'authorized';
+    await nodes['[data-terminal-start]'].click();
     await nodes['[data-terminal-authorization-form]'].emit('submit', {preventDefault(){}});
     await flush(); await flush();
     assert(socket, 'authorized ConPTY flow should create the existing WebSocket');
@@ -136,6 +157,7 @@ function sentInput() {
     socket.onopen();
     socket.onmessage({data: JSON.stringify({type: 'ready', mode: 'conpty', execution: true,
         identity: {sid: 'S-1-5-21-1-2-3-1001', windows_session_id: 2, integrity: 8192, elevated: false}})});
+    assert.equal(nodes['[data-terminal-authorization-modal]'].hidden, true, 'ready after Tray approval dismisses wait modal');
     const terminal = globalThis.terminalInstance;
     assert.equal(terminal.options.scrollback, 2000);
     assert.equal(terminal.parserHandlers[52]('ignored'), true, 'OSC 52 remains blocked');
@@ -154,10 +176,19 @@ function sentInput() {
     rejectWrite = false;
 
     clipboardValue = 'first line\r\nsecond line';
+    confirmResult = true;
     await nodes['[data-terminal-screen]'].emit('keydown', keyEvent('v', true, true));
     await flush();
-    assert.equal(terminal.pastes.at(-1), 'first line second line');
-    assert(!terminal.pastes.at(-1).includes('\r'), 'plain paste cannot submit an Enter');
+    assert.equal(terminal.pastes.at(-1), 'first line\rsecond line', 'Ctrl+V preserves multiline input');
+    assert.equal(confirmCalls, 1, 'multiline common paste asks once before sending');
+    assert(!terminal.pastes.at(-1).endsWith('\r'), 'common paste does not append an Enter');
+
+    clipboardValue = 'single line';
+    const beforeSinglePaste = terminal.pastes.length;
+    await nodes['[data-terminal-screen]'].emit('keydown', keyEvent('v', true, false));
+    await flush();
+    assert.equal(terminal.pastes.at(-1), 'single line', 'single-line Ctrl+V cannot run automatically');
+    assert.equal(terminal.pastes.length, beforeSinglePaste + 1);
 
     rejectRead = true;
     const pasteCount = terminal.pastes.length;
@@ -168,6 +199,7 @@ function sentInput() {
     rejectRead = false;
 
     let contextPrevented = false;
+    terminal.selection = 'selected output';
     await nodes['[data-terminal-screen]'].emit('contextmenu', {clientX: 480, clientY: 370, preventDefault() { contextPrevented = true; }});
     assert(contextPrevented);
     assert.equal(nodes['[data-terminal-context-menu]'].hidden, false);
@@ -183,7 +215,7 @@ function sentInput() {
     const beforeMultiline = terminal.pastes.length;
     await nodes['[data-terminal-paste-execute]'].click(); await flush();
     assert.equal(terminal.pastes.length, beforeMultiline, 'multiline execution must wait for confirmation');
-    assert.equal(confirmCalls, 1);
+    assert.equal(confirmCalls, 2, 'multiline explicit execute also asks exactly once');
     confirmResult = true;
     await nodes['[data-terminal-paste-execute]'].click(); await flush();
     assert.equal(terminal.pastes.at(-1), 'line one\rline two\r');
@@ -194,11 +226,22 @@ function sentInput() {
     assert.equal(terminal.pastes.length, beforeOversize);
     assert.match(nodes['[data-terminal-notice]'].textContent, /limite de 64 KiB/);
 
+    terminal.selection = '';
     const plainCtrlC = keyEvent('c', true, false);
     await nodes['[data-terminal-screen]'].emit('keydown', plainCtrlC);
     assert.equal(plainCtrlC.prevented, false, 'Ctrl+C remains available to xterm as remote interrupt');
     terminal.data('\x03');
     assert.equal(sentInput().at(-1), '\x03');
+
+    clipboardValue = 'right click paste';
+    let rightClickPrevented = false;
+    await nodes['[data-terminal-screen]'].emit('contextmenu', {clientX: 20, clientY: 20, preventDefault() { rightClickPrevented = true; }});
+    await flush();
+    assert(rightClickPrevented);
+    assert.equal(terminal.pastes.at(-1), 'right click paste', 'right click without a selection pastes directly');
+    terminal.selection = 'selected output';
+    await nodes['[data-terminal-screen]'].emit('contextmenu', {clientX: 20, clientY: 20, preventDefault() {}});
+    assert.equal(nodes['[data-terminal-context-menu]'].hidden, false, 'right click on selection offers contextual copy/menu');
 
     resizeObserver.callback();
     await new Promise(resolve => setTimeout(resolve, 180));
@@ -221,8 +264,15 @@ function sentInput() {
     assert.equal(nodes['[data-terminal-copy]'].disabled, true);
     expiredStatus = true;
     await nodes['[data-terminal-start]'].click();
+    await nodes['[data-terminal-authorization-form]'].emit('submit', {preventDefault(){}});
     await flush(); await flush();
-    assert.equal(nodes['[data-terminal-state]'].textContent, 'Encerrado', 'expired session closes without opening a socket');
+    assert.equal(nodes['[data-terminal-state]'].textContent, 'O pedido de consentimento expirou.', 'expiry has a specific message');
     assert.equal(nodes['[data-terminal-start]'].disabled, false);
+    expiredStatus = false; consentState = 'denied';
+    await nodes['[data-terminal-start]'].click();
+    await nodes['[data-terminal-authorization-form]'].emit('submit', {preventDefault(){}});
+    await flush(); await flush();
+    assert.equal(nodes['[data-terminal-state]'].textContent, 'Solicitação recusada no Tray.', 'Tray denial has a specific message');
+    assert.equal(nodes['[data-terminal-authorization-modal]'].hidden, true);
     console.log('terminal clipboard/scrollback contracts: PASS');
 })().catch(error => { console.error(error); process.exitCode = 1; });
