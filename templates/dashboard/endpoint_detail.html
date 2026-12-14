@@ -478,7 +478,7 @@
                     <div class="endpoint-approved-scripts-body" data-approved-scripts-placement></div>
                 </section>
                 <div data-endpoint-actions-critical></div>
-                {% if terminal_available %}<details class="endpoint-terminal-disclosure" data-terminal-conpty-panel><summary>Terminal PowerShell assistido</summary>{% include 'dashboard/endpoint_terminal.html' %}</details>{% endif %}
+                {% if terminal_available %}<details class="endpoint-terminal-disclosure" data-terminal-conpty-panel data-terminal-shell><summary>Terminal PowerShell assistido</summary>{% include 'dashboard/endpoint_terminal.html' %}</details><button type="button" class="terminal-session-dock" data-terminal-dock hidden>Terminal assistido conectado <span aria-hidden="true">↗</span></button>{% endif %}
                 {% if terminal_grant_management_available %}<a class="endpoint-terminal-grant-link" href="{% url 'dashboard:endpoint-terminal-grants' endpoint.pk %}">Gerenciar autorizações de terminal</a>{% endif %}
             </div>
             <aside class="panel endpoint-dense-card endpoint-jobs-panel" aria-labelledby="endpoint-jobs-title">
@@ -578,12 +578,12 @@
 <script src="{% static 'vendor/xterm/addon-fit.js' %}"></script>
 {% endif %}
 {% if terminal_admin_auth_available %}
-<script src="{% static 'js/terminal_admin_auth.js' %}?v=rc49-4-terminal-1"></script>
+<script src="{% static 'js/terminal_admin_auth.js' %}?v=rc49-5-session-continuity-1"></script>
 {% endif %}
 {% if terminal_available %}
-<script src="{% static 'js/endpoint_terminal.js' %}?v=rc49-4-terminal-1"></script>
+<script src="{% static 'js/endpoint_terminal.js' %}?v=rc49-5-session-continuity-1"></script>
 {% endif %}
-{% if terminal_admin_auth_available or terminal_available %}<script src="{% static 'js/endpoint_terminal_mode.js' %}?v=rc49-4-terminal-1"></script>{% endif %}
+{% if terminal_admin_auth_available or terminal_available %}<script src="{% static 'js/endpoint_terminal_mode.js' %}?v=rc49-5-session-continuity-1"></script>{% endif %}
 <script src="{% static 'js/nightowl_operational.js' %}"></script>
 <script src="{% static 'js/endpoint_monitoring.js' %}?v=telemetry-management-3"></script>
 <script src="{% static 'js/job_display.js' %}"></script>

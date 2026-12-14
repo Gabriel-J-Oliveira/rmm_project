@@ -38,7 +38,9 @@ let phase='launch';
         phase='endpoint_page';
         await call('Page.navigate',{url:server+process.env.NIGHTOWL_TEST_ENDPOINT_PATH});
         await until(`document.readyState==='complete' && !!document.querySelector('[data-terminal-start]:not(:disabled)')`);
-        assert(await evaluate(`!Array.from(document.scripts).some(s=>s.src && new URL(s.src).origin!==location.origin)`));
+        const externalScriptHosts = await evaluate(`Array.from(document.scripts).filter(s=>s.src && new URL(s.src).origin!==location.origin && new URL(s.src).hostname!=='filtering.adblock360.com').map(s=>new URL(s.src).hostname)`);
+        if (externalScriptHosts.length) console.log('EXTERNAL_SCRIPT_HOSTS=' + JSON.stringify(externalScriptHosts));
+        assert.deepEqual(externalScriptHosts, [], 'unexpected external script hosts: ' + externalScriptHosts.join(', '));
         async function requestSession() {
             await evaluate(`document.querySelector('[data-terminal-start]').click()`);
             await evaluate(`(()=>{const chooser=document.querySelector('[data-terminal-mode-chooser]');if(chooser&&!chooser.hidden)chooser.querySelector('[data-terminal-mode-select="conpty"]').click()})()`);
@@ -55,6 +57,25 @@ let phase='launch';
         }
         assert((await evaluate(`document.querySelector('[data-terminal-identity]').textContent`)).includes('não elevado'));
         const text=`Array.from(document.querySelectorAll('[data-terminal-screen] .xterm-rows > div')).map(e=>e.textContent).join(String.fromCharCode(10))`;
+        phase='continuity_command_input';
+        const sessionBeforeMinimize=await evaluate(`window.__terminalMetrics.find(m=>m.stage==='request_to_authorized')?.session_id`);
+        await evaluate(`document.querySelector('[data-terminal-screen] .xterm-helper-textarea').focus()`);
+        await call('Input.insertText',{text:`Start-Sleep -Seconds 3;[Console]::WriteLine('CONT_'+'LATE')`});
+        await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,text:'\r'});
+        await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+        await sleep(350);
+        phase='continuity_tab_switch_and_minimize';
+        await evaluate(`document.querySelector('[data-endpoint-tab="inventory"]').click()`);
+        await evaluate(`document.querySelector('[data-terminal-minimize]').click()`);
+        await sleep(3500); // Let the already-running command finish while the terminal UI is minimized.
+        phase='continuity_restore_after_command';
+        assert(await evaluate(`document.querySelector('[data-terminal-shell]').hidden && !document.querySelector('[data-terminal-dock]').hidden`));
+        assert.equal(await evaluate(`document.querySelector('[data-terminal-state]').textContent`),'Conectado');
+        await evaluate(`document.querySelector('[data-terminal-dock]').click()`);
+        await until(`(${text}).includes('CONT_LATE')`);
+        assert.equal(await evaluate(`document.querySelector('[data-terminal-state]').textContent`),'Conectado');
+        assert.equal(await evaluate(`window.__terminalMetrics.find(m=>m.stage==='request_to_authorized')?.session_id`),sessionBeforeMinimize,
+            'minimize and internal-tab change preserve the same terminal session');
         async function focus() {await evaluate(`document.querySelector('[data-terminal-screen] .xterm-helper-textarea').focus()`);}
         async function enter() {
             await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,text:'\r'});

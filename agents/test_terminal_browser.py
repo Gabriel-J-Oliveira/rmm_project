@@ -21,6 +21,7 @@ from . import terminal_transport as transport
 
 
 IDENTITY = {'sid':'S-1-5-21-1-2-3-1001','windows_session_id':1,'integrity':8192,'elevated':False}
+IDENTITY_WITH_DISPLAY = {**IDENTITY, 'account_name':'', 'display_name':''}
 
 
 @override_settings(NIGHTOWL_TERMINAL_ENABLED=True, NIGHTOWL_TERMINAL_SINGLE_PROCESS=True,
@@ -59,7 +60,7 @@ class BrowserConsentControlTests(TestCase):
         self.assertEqual(csrf.post(connect,{'type':'connect','protocol':1},content_type='application/json',secure=True).status_code,403)
         status=self.client.post(connect,{'type':'connect','protocol':1},content_type='application/json',secure=True).json()
         self.assertIn('credential',status)
-        self.assertEqual(status['identity'],IDENTITY)
+        self.assertEqual(status['identity'],IDENTITY_WITH_DISPLAY)
         self.assertNotIn('credential',self.client.get(url,secure=True).json())
         self.assertEqual(self.client.post(connect,{'type':'connect','protocol':1},content_type='application/json',secure=True).status_code,409)
         self.assertEqual(self.consent().status_code,409)
@@ -153,7 +154,7 @@ class TerminalBrowserSmokeTests(TransactionTestCase):
                 try:
                     stdout,stderr=await asyncio.wait_for(browser.communicate(),110)
                     for line in stdout.decode().splitlines():
-                        if line.startswith(('BROWSER_TERMINAL_MEASURED=','TERMINAL_BROWSER_FAILURE=','TERMINAL_BROWSER_STATE=','TERMINAL_BROWSER_EVAL_ERROR=','CHROME_CDP_LAUNCH=','CHROME_CDP_CLEANUP=')):print(line)
+                        if line.startswith(('BROWSER_TERMINAL_MEASURED=','BROWSER_AGENT_FAILURE_CODE=','TERMINAL_BROWSER_FAILURE=','TERMINAL_BROWSER_STATE=','TERMINAL_BROWSER_EVAL_ERROR=','EXTERNAL_SCRIPT_HOSTS=','CHROME_CDP_LAUNCH=','CHROME_CDP_CLEANUP=')):print(line)
                     if browser.returncode:
                         print('TERMINAL_BROWSER_AGENT='+json.dumps({'running': agent.returncode is None,
                             'exit_code': agent.returncode}))

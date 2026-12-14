@@ -48,13 +48,28 @@ def consolidate_inline_admin_auth_grant(session):
         endpoint=endpoint, operator=session.operator).first()
     if grant and not grant.enabled:
         raise PermissionDenied('Autorização administrativa revogada; a restauração exige o fluxo administrativo.')
+    now = timezone.now()
+    if (grant and grant.inline_session_id is None and grant.enabled and
+            grant.expires_at and grant.expires_at > now):
+        session.inline_authorization_state = 'independent_preserved'
+        session.save(update_fields=['inline_authorization_state'])
+        create_audit_event(event_type='terminal.admin_inline_authorization_preserved',
+            title='Autorização administrativa independente preservada',
+            description='independent_grant_preserved', endpoint=endpoint,
+            actor_type=AuditEvent.ACTOR_USER, actor_name=session.operator.get_username(),
+            metadata={'grant_id': str(grant.pk), 'operator_id': str(session.operator_id),
+                'endpoint_uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id,
+                'mode': 'admin_auth', 'session_id': str(session.pk),
+                'authorization_source': 'independent_grant'})
+        return grant
     previous = {'enabled': grant.enabled, 'expires_at': grant.expires_at.isoformat() if grant.expires_at else None} if grant else None
-    expires_at = timezone.now() + timedelta(minutes=session.grant_ttl_minutes)
+    expires_at = now + timedelta(minutes=session.grant_ttl_minutes)
     reference = f'terminal-session:{session.pk}'
     if grant is None:
         grant = AdminTerminalAccessGrant.objects.create(operator=session.operator, endpoint=endpoint,
             machine_id=endpoint.machine_id, enabled=True, expires_at=expires_at,
-            created_by=session.operator, reason='inline_windows_auth_success', approval_ref=reference)
+            created_by=session.operator, reason='inline_windows_auth_success', approval_ref=reference,
+            inline_session_id=session.pk)
         action = 'granted'
     else:
         grant.machine_id = endpoint.machine_id
@@ -63,9 +78,12 @@ def consolidate_inline_admin_auth_grant(session):
         grant.created_by = session.operator
         grant.reason = 'inline_windows_auth_success'
         grant.approval_ref = reference
+        grant.inline_session_id = session.pk
         grant.save(update_fields=['machine_id', 'enabled', 'expires_at', 'created_by',
-                                  'reason', 'approval_ref', 'updated_at'])
+                                  'reason', 'approval_ref', 'inline_session_id', 'updated_at'])
         action = 'renewed'
+    session.inline_authorization_state = 'active'
+    session.save(update_fields=['inline_authorization_state'])
     create_audit_event(event_type=f'terminal.admin_grant_{action}',
         title='Terminal administrativo autorizado após autenticação Windows',
         description='inline_windows_auth_success', endpoint=endpoint,
@@ -137,12 +155,14 @@ def change_admin_terminal_grant(*, actor, endpoint_id, machine_id=None, action, 
         expiry = timezone.now() + timedelta(minutes=ttl_minutes) if pilot_only else None
         if grant:
             grant.enabled, grant.expires_at = True, expiry
+            grant.inline_session_id = None
             grant.created_by, grant.reason, grant.approval_ref = actor, reason, approval_ref
             grant.machine_id = endpoint.machine_id
             grant.save()
         else:
             grant = AdminTerminalAccessGrant.objects.create(operator=operator, endpoint=endpoint,
-                created_by=actor, machine_id=endpoint.machine_id, expires_at=expiry, reason=reason, approval_ref=approval_ref)
+                created_by=actor, machine_id=endpoint.machine_id, expires_at=expiry, reason=reason,
+                approval_ref=approval_ref, inline_session_id=None)
         event = 'terminal.admin_grant_granted'
     else:
         if not grant:
