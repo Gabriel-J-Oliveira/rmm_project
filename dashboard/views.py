@@ -3089,6 +3089,7 @@ def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention
 
     job_objects = list(endpoint.jobs.order_by('-created_at')[:20])
     jobs = [serialize_agent_job(job) for job in job_objects]
+    terminal_sessions = _terminal_session_audit_projection(endpoint, user) if user else []
     last_job = endpoint.jobs.filter(finished_at__isnull=False).order_by('-finished_at', '-updated_at').first()
     active_job = endpoint.jobs.filter(
         status__in=[AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING],
@@ -3176,6 +3177,7 @@ def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention
         'patches': patches_collection or None,
         'events': events,
         'jobs': jobs,
+        'terminal_sessions': terminal_sessions,
         'alerts': alerts,
         'tickets': tickets,
         'health': {
@@ -3195,6 +3197,99 @@ def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention
             'last_job_result_at': _iso_or_none(last_job.finished_at if last_job else None),
         },
     }
+
+
+def _terminal_session_audit_projection(endpoint, user, limit=20):
+    """Project persisted terminal attempts into endpoint history without fake jobs."""
+    if not user.is_authenticated or not user.has_perm('agents.view_auditevent'):
+        return []
+
+    from datetime import timedelta
+    import re
+    from agents.models import AuditEvent, TerminalSession
+
+    sessions = list(TerminalSession.objects.filter(endpoint=endpoint)
+        .select_related('operator').order_by('-created_at')[:limit])
+    session_ids = [str(session.pk) for session in sessions]
+    events = list(AuditEvent.objects.filter(endpoint=endpoint, event_type__startswith='terminal.')
+        .order_by('-created_at')[:400])
+    timeline_by_session = {}
+    rejected = []
+    safe_reason = re.compile(r'^[a-zA-Z0-9_.:-]{1,80}$')
+    for event in events:
+        metadata = event.metadata if isinstance(event.metadata, dict) else {}
+        session_id = str(metadata.get('session_id') or metadata.get('attempt_id') or '')
+        if event.event_type == 'terminal.rejected' and session_id and session_id not in session_ids:
+            rejected.append({
+                'id': session_id, 'sessionId': session_id, 'endpointId': str(endpoint.pk),
+                'machineId': str(endpoint.machine_id or ''), 'operator': event.actor_name or 'Não identificado',
+                'mode': metadata.get('mode') if metadata.get('mode') in ('conpty', 'admin_auth') else 'unknown',
+                'modeLabel': {'conpty': 'Assistido', 'admin_auth': 'Administrativo'}.get(metadata.get('mode'), 'Não identificado'),
+                'status': 'rejected', 'reason': event.description if safe_reason.fullmatch(event.description or '') else 'authorization_denied',
+                'createdAt': _iso_or_none(event.created_at), 'connectedAt': None, 'closedAt': _iso_or_none(event.created_at),
+                'durationSeconds': 0, 'windowsAccount': 'Não identificado', 'windowsDisplayName': 'Não identificado',
+                'sid': '', 'integrity': None, 'authentication': 'Não concluída',
+                'authorizationState': 'not_issued', 'timeline': [{
+                    'event': 'Solicitação rejeitada', 'timestamp': _iso_or_none(event.created_at),
+                    'actor': event.actor_name or 'NightOwl',
+                    'reason': event.description if safe_reason.fullmatch(event.description or '') else 'authorization_denied'}],
+                'isAttempt': True,
+            })
+        if session_id in session_ids:
+            timeline_by_session.setdefault(session_id, []).append(event)
+
+    def event_label(event_type):
+        labels = {
+            'terminal.requested': 'Solicitada', 'terminal.authorized': 'Autorizada',
+            'terminal.consent_approved': 'Consentimento aprovado', 'terminal.consent_denied': 'Consentimento negado',
+            'terminal.operator_connected': 'Operador conectado', 'terminal.agent_connected': 'Agente conectado',
+            'terminal.ready': 'Terminal pronto', 'terminal.closed': 'Encerrada',
+            'terminal.cancelled': 'Cancelada', 'terminal.expired': 'Expirada',
+            'terminal.connection_rejected': 'Conexão rejeitada',
+            'terminal.admin_authentication_attempted': 'Credenciais enviadas para validação',
+            'terminal.admin_authentication_validated': 'Credenciais Windows aceitas',
+            'terminal.admin_authentication_failed': 'Autenticação Windows rejeitada',
+            'terminal.admin_authentication_succeeded': 'Identidade administrativa confirmada',
+            'terminal.inline_authorization_ended': 'Autorização temporária encerrada',
+        }
+        return labels.get(event_type, 'Evento de terminal')
+
+    rows = []
+    for session in sessions:
+        timeline = []
+        for event in reversed(timeline_by_session.get(str(session.pk), [])):
+            metadata = event.metadata if isinstance(event.metadata, dict) else {}
+            raw_reason = metadata.get('reason') or event.description
+            timeline.append({'event': event_label(event.event_type),
+                'timestamp': _iso_or_none(event.created_at), 'actor': event.actor_name or 'Sistema',
+                'reason': raw_reason if isinstance(raw_reason, str) and safe_reason.fullmatch(raw_reason) else ''})
+        ready_time = next((item['timestamp'] for item in timeline if item['event'] == 'Terminal pronto'), None)
+        connected_at = ready_time
+        duration = 0
+        if ready_time and session.closed_at:
+            try:
+                from django.utils.dateparse import parse_datetime
+                duration = max(0, int((session.closed_at - parse_datetime(ready_time)).total_seconds()))
+            except (TypeError, ValueError):
+                duration = 0
+        rows.append({
+            'id': str(session.pk), 'sessionId': str(session.pk), 'endpointId': str(endpoint.pk),
+            'machineId': session.machine_id, 'operator': session.operator.get_username(),
+            'mode': session.mode, 'modeLabel': 'Administrativo' if session.mode == 'admin_auth' else 'Assistido' if session.mode == 'conpty' else 'Não identificado',
+            'status': session.status, 'reason': session.reason or '', 'createdAt': _iso_or_none(session.created_at),
+            'connectedAt': connected_at, 'closedAt': _iso_or_none(session.closed_at), 'durationSeconds': duration,
+            'windowsAccount': session.windows_account_name or 'Não identificado',
+            'windowsDisplayName': session.windows_display_name or 'Não identificado',
+            'sid': session.identity_sid or '', 'windowsSessionId': session.windows_session_id,
+            'integrity': session.identity_integrity,
+            'authentication': ('Credenciais Windows: ' + (session.admin_auth_attempt_status or 'não informada')
+                if session.mode == 'admin_auth' else 'Consentimento Tray: ' +
+                ('aprovado' if session.consent_at else 'não aprovado')),
+            'authorizationState': session.inline_authorization_state,
+            'authorizationEndedAt': _iso_or_none(session.authorization_ended_at),
+            'timeline': timeline, 'isAttempt': False,
+        })
+    return sorted(rows + rejected, key=lambda row: row.get('createdAt') or '', reverse=True)[:limit]
 
 
 @ensure_csrf_cookie

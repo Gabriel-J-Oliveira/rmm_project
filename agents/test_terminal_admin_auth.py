@@ -415,7 +415,7 @@ class AdminAuthControlTests(TestCase):
                     'integrity': 12288, 'elevated': True, 'account_name': account_name,
                 })
                 self.assertEqual(result['account_name'], account_name)
-                self.assertEqual(result['display_name'], '')
+                self.assertEqual(result['display_name'], account_name)
 
     def test_ready_rejects_agent_supplied_display_name(self):
         machine, _, operator = fixture('admin-auth-untrusted-display-name')
@@ -498,6 +498,109 @@ class InlineTerminalAuthorizationTests(TestCase):
             audit = AuditEvent.objects.filter(endpoint=self.machine,
                 event_type='terminal.conpty_grant_renewed').latest('created_at')
         self.assertEqual(str(audit.metadata['session_id']), str(session.pk))
+
+    def test_inline_assisted_grant_ends_with_session_and_new_session_gets_new_binding(self):
+        url = reverse('terminal-session-request', args=[self.machine.pk])
+        self.client.force_login(self.operator)
+        response = self.client.post(url, {'type':'request','protocol':1,'mode':'conpty',
+            'authorization_minutes':15}, content_type='application/json', secure=True)
+        session_id = response.json()['session_id']
+        grant = TerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
+        self.assertEqual(str(grant.inline_session_id), session_id)
+        sessions.close_session(session_id, 'operator_cancelled', 'cancelled')
+        grant.refresh_from_db()
+        first_expiry = grant.expires_at
+        session = TerminalSession.objects.get(pk=session_id)
+        self.assertLessEqual(first_expiry, session.closed_at)
+        self.assertEqual(session.inline_authorization_state, 'expired')
+        sessions.close_session(session_id, 'late_duplicate_close', 'closed')
+        grant.refresh_from_db()
+        self.assertEqual(grant.expires_at, first_expiry)
+
+        next_response = self.client.post(url, {'type':'request','protocol':1,'mode':'conpty',
+            'authorization_minutes':15}, content_type='application/json', secure=True)
+        self.assertEqual(next_response.status_code, 201, next_response.content)
+        grant.refresh_from_db()
+        self.assertEqual(str(grant.inline_session_id), next_response.json()['session_id'])
+        self.assertGreater(grant.expires_at, timezone.now())
+
+    def test_independent_assisted_grant_is_not_rebound_or_expired_by_inline_session(self):
+        grant = TerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
+        grant.allow_conpty = True
+        grant.expires_at = timezone.now() + timedelta(minutes=50)
+        grant.inline_session_id = None
+        grant.save(update_fields=['allow_conpty', 'expires_at', 'inline_session_id'])
+        original_expiry = grant.expires_at
+        session = sessions.create_session(self.operator, self.machine.pk, 'conpty',
+            consent_required=True, authorization_minutes=15)
+        row = TerminalSession.objects.get(pk=session['session_id'])
+        grant.refresh_from_db()
+        self.assertIsNone(grant.inline_session_id)
+        self.assertEqual(grant.expires_at, original_expiry)
+        self.assertEqual(row.inline_authorization_state, 'independent_preserved')
+        sessions.close_session(row.pk, 'operator_cancelled', 'cancelled')
+        grant.refresh_from_db()
+        self.assertEqual(grant.expires_at, original_expiry)
+
+    def test_consent_security_identity_matches_process_token_with_account_enrichment(self):
+        self.client.force_login(self.operator)
+        info = self.client.post(reverse('terminal-session-request', args=[self.machine.pk]), {
+            'type':'request', 'protocol':1, 'mode':'conpty', 'authorization_minutes':15,
+        }, content_type='application/json', secure=True).json()
+        tray_identity = {'sid':'S-1-5-21-1-2-3-1001', 'windows_session_id':2,
+            'integrity':8192, 'elevated':False}
+        sessions.accept_consent(self.machine, info['session_id'], 'approved', tray_identity)
+
+        process_identity = {**tray_identity, 'account_name':r'PILOT\user'}
+        ready_identity = sessions.mark_ready(info['session_id'], process_identity)
+
+        self.assertEqual(ready_identity['sid'], tray_identity['sid'])
+        self.assertEqual(ready_identity['windows_session_id'], tray_identity['windows_session_id'])
+        self.assertEqual(ready_identity['account_name'], r'PILOT\user')
+        self.assertEqual(ready_identity['display_name'], r'PILOT\user')
+        row = TerminalSession.objects.get(pk=info['session_id'])
+        self.assertEqual(row.windows_account_name, r'PILOT\user')
+
+        with self.assertRaises(PermissionError):
+            sessions.mark_ready(info['session_id'], {**process_identity, 'windows_session_id':3})
+
+    def test_endpoint_jobs_history_projects_real_terminal_and_rejected_attempts_only_for_audit_viewers(self):
+        self.client.force_login(self.operator)
+        request_url = reverse('terminal-session-request', args=[self.machine.pk])
+        response = self.client.post(request_url, {'type':'request','protocol':1,'mode':'conpty',
+            'authorization_minutes':15}, content_type='application/json', secure=True)
+        self.assertEqual(response.status_code, 201, response.content)
+        session_id = response.json()['session_id']
+        identity = {'sid':'S-1-5-21-1-2-3-1001','windows_session_id':2,
+            'integrity':8192,'elevated':False,'account_name':'PILOT\\user'}
+        sessions.accept_consent(self.machine, session_id, 'approved', identity)
+        sessions.mark_ready(session_id, identity)
+        sessions.close_session(session_id, 'operator_closed')
+
+        outsider = get_user_model().objects.create_user('terminal-history-outsider', is_staff=True)
+        self.client.force_login(outsider)
+        rejected = self.client.post(request_url, {'type':'request','protocol':1,'mode':'conpty',
+            'authorization_minutes':15}, content_type='application/json', secure=True)
+        self.assertEqual(rejected.status_code, 403)
+        self.assertEqual(AuditEvent.objects.filter(endpoint=self.machine, event_type='terminal.rejected').count(), 1)
+
+        self.operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents', codename='view_auditevent'))
+        self.client.force_login(self.operator)
+        payload = self.client.get(reverse('api-endpoint-detail', args=[self.machine.pk]), secure=True).json()
+        rows = payload['terminal_sessions']
+        session_row = next(row for row in rows if row['sessionId'] == session_id)
+        rejection_row = next(row for row in rows if row['isAttempt'])
+        self.assertEqual(session_row['windowsAccount'], 'PILOT\\user')
+        self.assertEqual(session_row['authorizationState'], 'expired')
+        self.assertTrue(any(item['event'] == 'Terminal pronto' for item in session_row['timeline']))
+        self.assertEqual(rejection_row['mode'], 'conpty')
+        self.assertEqual(rejection_row['status'], 'rejected')
+        self.assertEqual(payload['jobs'], [])
+        self.assertNotIn('credential', json.dumps(rows).lower())
+
+        self.operator.user_permissions.remove(Permission.objects.get(content_type__app_label='agents', codename='view_auditevent'))
+        hidden_payload = self.client.get(reverse('api-endpoint-detail', args=[self.machine.pk]), secure=True).json()
+        self.assertEqual(hidden_payload['terminal_sessions'], [])
 
     def test_assisted_inline_denial_or_invalid_duration_creates_no_grant(self):
         url = reverse('terminal-session-request', args=[self.machine.pk])
@@ -612,6 +715,8 @@ class InlineTerminalAuthorizationTests(TestCase):
         self.assertEqual(grant.reason, 'inline_windows_auth_success')
         self.assertEqual(grant.approval_ref, f"terminal-session:{info['session_id']}")
         self.assertGreater(grant.expires_at, timezone.now() + timedelta(minutes=29))
+        self.assertEqual(str(grant.inline_session_id), str(info['session_id']))
+        self.assertEqual(session.inline_authorization_state, 'active')
         audit = AuditEvent.objects.filter(endpoint=self.machine,
             event_type='terminal.admin_grant_granted').latest('created_at')
         self.assertEqual(audit.metadata['authentication_result'], 'accepted')
@@ -620,6 +725,36 @@ class InlineTerminalAuthorizationTests(TestCase):
         self.assertFalse(AuditEvent.objects.filter(endpoint=self.machine,
             event_type='terminal.admin_authentication_indeterminate',
             metadata__session_id=str(info['session_id'])).exists())
+
+    def test_inline_admin_grant_expires_on_close_and_late_close_cannot_expire_next_session(self):
+        AdminTerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).delete()
+
+        def authenticate_inline():
+            info = self._create_inline_admin_session(15)
+            sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
+            sessions.begin_admin_auth_attempt(info['session_id'])
+            sessions.accept_admin_auth_attempt(info['session_id'])
+            sessions.mark_ready(info['session_id'], {'sid':'S-1-5-21-1-2-3-1001',
+                'windows_session_id':2, 'integrity':12288, 'elevated':True,
+                'account_name':'PILOT\\admin'})
+            return info['session_id']
+
+        first_id = authenticate_inline()
+        grant = AdminTerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
+        self.assertEqual(str(grant.inline_session_id), first_id)
+        sessions.close_session(first_id, 'operator_closed')
+        grant.refresh_from_db()
+        self.assertLessEqual(grant.expires_at, TerminalSession.objects.get(pk=first_id).closed_at)
+        self.assertEqual(TerminalSession.objects.get(pk=first_id).inline_authorization_state, 'expired')
+
+        second_id = authenticate_inline()
+        grant.refresh_from_db()
+        second_expiry = grant.expires_at
+        self.assertEqual(str(grant.inline_session_id), second_id)
+        sessions.close_session(first_id, 'late_duplicate_close')
+        grant.refresh_from_db()
+        self.assertEqual(str(grant.inline_session_id), second_id)
+        self.assertEqual(grant.expires_at, second_expiry)
 
     def test_revocation_via_grant_interface_blocks_inline_then_explicit_restore_allows_it(self):
         self.operator.user_permissions.add(self.admin_permission)
@@ -759,9 +894,11 @@ class AdminAuthIntegrationTests(TransactionTestCase):
             grant = await sync_to_async(AdminTerminalAccessGrant.objects.get)(
                 endpoint=machine, operator=operator)
             self.assertTrue(grant.enabled)
-            self.assertEqual(grant.approval_ref, f"terminal-session:{info['session_id']}")
-            self.assertEqual(grant.reason, 'inline_windows_auth_success')
-            self.assertGreater(grant.expires_at, timezone.now() + timedelta(minutes=29))
+            self.assertEqual(grant.approval_ref, 'TEST-ADMIN-AUTH')
+            self.assertEqual(grant.reason, 'Synthetic admin-auth test')
+            self.assertIsNone(grant.inline_session_id)
+            session = await sync_to_async(TerminalSession.objects.get)(pk=info['session_id'])
+            self.assertEqual(session.inline_authorization_state, 'independent_preserved')
             await browser.binary(0, 1, b'synthetic-input')
             self.assertEqual((await agent.read())[9:], b'synthetic-input')
             await agent.binary(1, 1, b'synthetic-output')

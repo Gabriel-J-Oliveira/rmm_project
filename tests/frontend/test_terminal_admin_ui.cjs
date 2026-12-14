@@ -11,7 +11,7 @@ class Element {
     addEventListener(name, fn) { this.listeners[name] = fn; }
     click() { this.listeners.click?.({preventDefault(){}}); }
     focus() {}
-    append(...nodes) { this.children.push(...nodes); }
+    append(...nodes) { this.children.push(...nodes); nodes.forEach(node => { node.parentElement = this; }); }
     replaceChildren(...nodes) { this.children = nodes; }
     setAttribute(name, value) { this[name] = value; }
     getBoundingClientRect() { return {left: 0, top: 0, width: 800, height: 450}; }
@@ -23,11 +23,13 @@ const events = [], panel = new Element(), nodes = {};
 for (const key of ['[data-auth-modal]','[data-terminal-modal]','[data-terminal-dialog]','[data-terminal-status]',
     '[data-connection-indicator]','[data-identity]','[data-identity-technical]','[data-auth-principal]','[data-screen]','[data-terminal-stage]','[data-terminal-notice]',
     '[data-terminal-context-menu]','[data-terminal-copy]','[data-terminal-paste]','[data-terminal-paste-execute]',
-    '[data-cancel]','[data-terminal-close]','[data-auth-status]']) nodes[key] = new Element();
+    '[data-cancel]','[data-terminal-close]','[data-terminal-minimize]','[data-admin-terminal-restore]','[data-auth-status]']) nodes[key] = new Element();
 nodes['[data-auth-modal]'].hidden = true;
 nodes['[data-terminal-modal]'].hidden = true;
 nodes['[data-screen]'].hidden = true;
 nodes['[data-terminal-context-menu]'].hidden = true;
+nodes['[data-terminal-minimize]'].hidden = true;
+nodes['[data-admin-terminal-restore]'].hidden = true;
 panel.nodes = nodes; panel.dataset = {url: '/session', endpoint: 'CS-LAB-01', inlineAuthorization: 'true'};
 const form = new Element(), submit = new Element();
 form.elements = {password: new Element(), account: new Element(), csrfmiddlewaretoken: {value: 'csrf'}};
@@ -49,7 +51,9 @@ const localStorage = {
     removeItem(key) { storage.delete(key); }
 };
 const documentListeners = {};
+const body = new Element();
 const document = {
+    body,
     activeElement: null,
     querySelector: selector => selector === '[data-admin-auth]' ? panel : null,
     addEventListener(type, listener) { (documentListeners[type] ||= []).push(listener); },
@@ -78,6 +82,7 @@ class Term {
 const calls = [], clipboard = {written: '', read: 'whoami\r\nhostname', denied: false};
 const context = {
     document, localStorage, location: {protocol: 'https:', hostname: 'lab', origin: 'https://lab'},
+    requestAnimationFrame: callback => callback(),
     fetch: async (url, opts) => {
         calls.push([url, opts]);
         return {ok: true, json: async () => ({session_id: '00000000-0000-0000-0000-000000000001', mode: 'admin_auth', execution: true,
@@ -104,6 +109,7 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
 }
 
 (async () => {
+    assert(body.children.includes(panel), 'administrative session root is detached from dynamic endpoint panels');
     const chooseAdminMode = () => document.dispatchEvent({type: 'nightowl:terminal-mode-selected', detail: {mode: 'admin_auth'}});
     assert.equal(storage.has('nightowl.terminal.accounts.operator-1.endpoint-1'), false, 'legacy terminal account key is removed');
     assert.equal(storage.get('nightowl.preferences.theme'), 'dark', 'unrelated localStorage key is preserved');
@@ -167,6 +173,15 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
     assert.equal(nodes['[data-identity-technical]'].hidden, false);
     assert.equal(terminalInstance.options.scrollback, 2000);
     assert.equal(nodes['[data-terminal-modal]'].hidden, false);
+    const activeSocket = ws, activeTerminal = terminalInstance;
+    nodes['[data-terminal-minimize]'].click();
+    assert.equal(nodes['[data-terminal-modal]'].hidden, true, 'minimizing hides the same terminal window');
+    assert.equal(nodes['[data-admin-terminal-restore]'].hidden, false, 'persistent restore control is shown');
+    assert.equal(ws, activeSocket, 'minimize leaves the authenticated WebSocket alive');
+    assert.equal(terminalInstance, activeTerminal, 'minimize keeps the same xterm process view');
+    nodes['[data-admin-terminal-restore]'].click();
+    assert.equal(nodes['[data-terminal-modal]'].hidden, false, 'restore returns the same terminal window');
+    assert.equal(nodes['[data-admin-terminal-restore]'].hidden, true);
     assert(!JSON.stringify(events.map(event => event.detail)).includes('synthetic-secret'));
     assert(!JSON.stringify(events.map(event => event.detail)).includes('LAB'));
     assert(!JSON.stringify(events.map(event => event.detail)).includes('Admin'));
