@@ -990,7 +990,9 @@ class AdminAuthIntegrationTests(TransactionTestCase):
 
 
 @override_settings(NIGHTOWL_TERMINAL_ENABLED=True, NIGHTOWL_TERMINAL_SINGLE_PROCESS=True,
-    NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=True, NIGHTOWL_TERMINAL_TEST_LOOPBACK=True, ALLOWED_HOSTS=['testserver', '127.0.0.1', 'localhost'])
+    NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=True, NIGHTOWL_TERMINAL_CONPTY_ENABLED=True,
+    NIGHTOWL_TERMINAL_BROWSER_ENABLED=True, NIGHTOWL_TERMINAL_TEST_LOOPBACK=True,
+    ALLOWED_HOSTS=['testserver', '127.0.0.1', 'localhost'])
 class AdminAuthVisualBrowserTests(LiveServerTestCase):
     def test_admin_terminal_responsive_visual(self):
         if os.environ.get('NIGHTOWL_TEST_BROWSER_E2E') != '1':
@@ -999,6 +1001,20 @@ class AdminAuthVisualBrowserTests(LiveServerTestCase):
         enable_admin(machine, operator)
         machine.status = AgentMachine.STATUS_ONLINE
         machine.save(update_fields=['status'])
+        operator.user_permissions.add(*Permission.objects.filter(content_type__app_label='agents',
+            content_type__model='terminalsession', codename__in=(
+                'open_terminalsession', 'self_manage_conpty_terminal_grant')))
+        snapshot = InventorySnapshot.objects.get(machine=machine)
+        snapshot.raw_payload['agent']['capabilities'].append('remote_terminal_conpty:1')
+        snapshot.save(update_fields=['raw_payload'])
+        pilot_context = patch.multiple('agents.terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
+            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME=operator.username)
+        assisted_context = patch.multiple('agents.assisted_terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
+            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME=operator.username)
+        pilot_context.start()
+        assisted_context.start()
+        self.addCleanup(pilot_context.stop)
+        self.addCleanup(assisted_context.stop)
         self.client.force_login(operator)
         endpoint_page = self.client.get(reverse('endpoint-detail', args=[machine.pk]))
         self.assertContains(endpoint_page, 'data-terminal-open')
@@ -1008,14 +1024,6 @@ class AdminAuthVisualBrowserTests(LiveServerTestCase):
             content_type__model='terminalsession', codename='manage_conpty_terminal_grant'))
         grant_client = Client()
         grant_client.force_login(grant_manager)
-        pilot_context = patch.multiple('agents.terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
-            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME=operator.username)
-        assisted_context = patch.multiple('agents.assisted_terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
-            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME=operator.username)
-        pilot_context.start()
-        assisted_context.start()
-        self.addCleanup(pilot_context.stop)
-        self.addCleanup(assisted_context.stop)
         with override_settings(NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY=True):
             grant_url = reverse('dashboard:endpoint-terminal-grants', args=[machine.pk])
             grant_page = grant_client.get(grant_url)

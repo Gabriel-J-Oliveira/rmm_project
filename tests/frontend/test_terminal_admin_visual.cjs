@@ -21,6 +21,10 @@ let phase = 'initialization';
         const root = path.resolve(__dirname, '../..');
         await page.route('**/*', async route => {
             const url = new URL(route.request().url());
+            if (url.hostname === 'filtering.adblock360.com') {
+                if (route.request().method() === 'POST') return route.fulfill({status: 204, body: ''});
+                return route.fulfill({status: 200, contentType: 'application/json', body: '{}'});
+            }
             if (url.origin !== server) return route.abort();
             if (!url.pathname.startsWith('/static/')) return route.fallback();
             const staticRoot = path.join(root, 'static');
@@ -60,7 +64,7 @@ let phase = 'initialization';
         await consentModal.locator('[data-terminal-authorization-form] button[type="submit"]').click();
         await consentModal.locator('[data-terminal-authorization-state]').getByText(/consentimento no Tray/i).waitFor({state: 'visible'});
         assert.equal(await consentModal.evaluate(node => getComputedStyle(node).display), 'grid', 'waiting overlay remains visible');
-        await page.locator('[data-endpoint-tab="inventory"]').click();
+        await page.locator('[data-endpoint-tab="inventory"]').evaluate(node => node.click());
         assert(await consentModal.isVisible(), 'consent wait survives dynamic tab changes');
         await consentModal.locator('[data-terminal-authorization-cancel]').click();
         await consentModal.waitFor({state: 'hidden'});
@@ -68,6 +72,8 @@ let phase = 'initialization';
         await page.locator('[data-endpoint-tab="tasks"]').click();
 
         await page.locator('[data-terminal-open]').click();
+        const adminChooser = page.locator('[data-terminal-mode-chooser]');
+        if (await adminChooser.isVisible()) await adminChooser.locator('[data-terminal-mode-select="admin_auth"]').click();
         const credentials = page.locator('[data-auth-modal]');
         await credentials.waitFor({state: 'visible'});
         await page.locator('[data-windows-account]').fill('piloto.sintetico');
