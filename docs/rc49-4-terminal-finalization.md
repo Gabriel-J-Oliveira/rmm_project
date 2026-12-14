@@ -2,9 +2,9 @@
 
 ## Escopo e estado
 
-Esta entrega corrige o fluxo visual do terminal assistido, melhora copiar/colar nos modos assistido e administrativo e acrescenta um teste Windows real de alternância entre shells. A PR #108 permanece intacta. A PR #116 também permanece intacta; este documento fica separado para que seu handoff possa ser conciliado depois sem conflito.
+Esta entrega corrige o fluxo visual do terminal assistido, melhora copiar/colar nos modos assistido e administrativo e acrescenta um teste Windows real de alternância entre shells. A PR #108 permanece intacta. A PR #116 é a PR documental que está sendo atualizada para incorporar a auditoria final abaixo ao handoff principal.
 
-Nenhum código de execução do agente Windows foi alterado. Portanto, esta entrega não requer nova release do agente. Não foi criada sessão no piloto durante o trabalho. A homologação assistida só será considerada concluída depois do teste humano real.
+Nenhum código de execução do agente Windows foi alterado. Portanto, esta entrega não requer nova release do agente. Não foi criada sessão no piloto durante a implementação original; os testes humanos posteriores e a auditoria read-only final estão registrados na seção de encerramento abaixo.
 
 ## Diagnóstico da sessão real
 
@@ -50,6 +50,30 @@ O teste visual utilizou servidor Django e sessões sintéticas isoladas; não us
 - A release `0.1.1.0-rc49.3` permanece `paused`, rollout `0%` e `mandatory=False`. Não houve publicação/atualização de agente, criação de job ou sessão de terminal. O diretório local não rastreado `certs/` foi preservado.
 - `PR #108` e `PR #116` permaneceram intactas.
 
-## Homologação humana pendente
+## Auditoria final pós-homologação — 14/12/2026
 
-Na homologação humana final, confirmar no endpoint piloto, após identificar UUID e Machine ID: assistido com aprovação, recusa, cancelamento e expiração; colagem simples/multilinha, cópia e contexto; e encerramento. Testar separadamente a ausência de regressão administrativa RC49.3. Não considerar o modo assistido homologado até o operador confirmar o teste real.
+O operador confirmou a execução de comandos, alternância CMD/PowerShell, colagem multilinha com confirmação, clipboard, interrupção por Ctrl+C e encerramento. A correlação read-only no backend confirmou sessões reais bem-sucedidas nos dois modos:
+
+| Modo | Sessão e sequência confirmada | Identidade observada | Encerramento |
+| --- | --- | --- | --- |
+| Assistido ConPTY | `4f2bffd0-216c-4f1e-9cff-60ab4b0ba60d`; solicitada/autorizada 09:44:18, grant temporário renovado para 30 min; consentimento aprovado pelo Tray 09:45:37; agente conectado e `ready` 09:45:38 (905 ms após consentimento). | SID `S-1-5-21-3096499256-2063954667-3172821386-1001`, sessão Windows 2, integridade Medium (8192). | `terminal.closed` às 09:45:45; estado `closed`, motivo `disconnected`. |
+| Administrativo | `4ac17910-2a07-45fb-92bd-8d2e3b96eea1`; solicitação e conexões 15:05:54; autenticação Windows aceita, grant consolidado e `ready` 15:05:55. | Mesmo SID autorizado, sessão de processo 0, integridade High (12288). | `terminal.closed` às 15:07:03; estado `closed`, motivo `disconnected`. |
+
+Todos os horários acima são BRT. A identidade de ambas as sessões corresponde ao SID autorizado do piloto. O modo assistido teve consentimento explícito do Tray; o modo administrativo não dependeu do Tray. A validação dos comandos, clipboard, colagem e Ctrl+C vem da confirmação humana; o sistema não persiste o conteúdo do terminal e, portanto, a auditoria não tenta reconstruir os comandos executados.
+
+### Estado e limpeza observados
+
+- Endpoint `CS-CVEL-0281`: UUID `c97045f2-35ff-48f1-afa5-095173fbb3dd`; Machine ID `1eca4af2-4950-4a2d-9b9f-fa7010a62464`; correspondência confirmada. Ativo/online, agente e updater `0.1.1.0-rc49.3`; heartbeat às 15:12:02 BRT com UUID/Machine ID e versão correspondentes e capabilities `remote_terminal_transport:1`, `remote_terminal_admin_auth:1` e `remote_terminal_conpty:1`.
+- No momento da consulta: zero sessões em estados ativos no banco e zero conexões TCP estabelecidas ao listener do relay. O listener `127.0.0.1:8765` existia; `nightowl.service`, `nightowl-terminal.service`, Nginx e PostgreSQL estavam ativos; os dois serviços NightOwl estavam habilitados e com `NRestarts=0`. Não havia linhas de erro no journal do relay nas duas horas anteriores. HTTPS da aplicação respondeu `302` para autenticação, comportamento esperado; `manage.py check` não identificou problemas.
+- O grant assistido estava habilitado, mas expirado às 10:14:18 BRT; não é autorização atualmente válida. O grant administrativo do piloto permanecia válido por desenho até 15:20:55 BRT, associado à autenticação bem-sucedida de 15:05:55 e à duração escolhida de 15 minutos. Não havia sessão ativa correspondente; a autorização expiraria naturalmente. Esta tarefa não revogou nem estendeu grants.
+- A consulta de auditoria não encontrou sessões órfãs no estado do backend. O journal do relay não indicou erro recente. Não há interface de telemetria que prove remotamente a ausência de um processo ConPTY residual dentro do Windows; essa verificação de processo local não foi afirmada como concluída. Não foi aberta sessão adicional para verificá-la.
+- A tabela `TerminalSession` não contém campos para senha, comandos, entrada ou saída. Nas 53 entradas de auditoria correlacionadas às seis sessões mais recentes, as chaves de metadata eram de sessão, modo, autorização, resultado e identidade; nenhuma chave de credencial ou conteúdo de terminal foi encontrada. A revisão do caminho de logging não encontrou persistência do conteúdo interativo. Nenhuma senha ou ticket foi consultado ou exposto.
+- Nenhuma configuração foi alterada nesta auditoria. A identidade e as capabilities efetivas do piloto permaneceram correspondentes; isso confirma o estado reportado pelo agente, não uma leitura integral do arquivo local de configuração.
+- Flags efetivas de terminal assistido, ConPTY, browser e admin auth permaneceram habilitadas. A release `0.1.1.0-rc49.3` continuava pausada, rollout 0% e não obrigatória.
+- `manage.py check` passou sem avisos. `manage.py check --deploy` reportou apenas os avisos preexistentes `security.W005` (HSTS includeSubDomains) e `security.W021` (HSTS preload); nenhuma configuração foi alterada. O relay não teve reinícios reportados.
+
+### Conclusão e próxima homologação
+
+Homologação funcional humana concluída para Terminal Assistido/ConPTY e Terminal Administrativo, incluindo autenticação/identidade, consentimento no modo assistido, prontidão, uso interativo confirmado pelo operador e encerramento. A limpeza de sessão e conexão foi confirmada do lado do NightOwl. A única evidência residual não disponível remotamente é uma inspeção de processos dentro do Windows após o fechamento; se esse nível de prova for obrigatório, o operador poderá confirmar no console da VM, sem abrir outra sessão NightOwl.
+
+A frente de terminal remoto fica encerrada. Próxima frente: homologação do Gerenciador de Serviços Windows, começando por validar disponibilidade/read-only da consulta e o escopo/autorização do serviço de teste antes de qualquer ação mutável. Nenhuma ação de serviço foi executada nesta etapa.
