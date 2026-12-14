@@ -35,12 +35,21 @@ Os eventos correlacionados e o journal do relay mostram que esta tentativa ultra
 - Django: 47 testes direcionados passaram; dois testes de browser isolado foram pulados por dependerem de runner explícito.
 - `manage.py check`: passou. `makemigrations --check --dry-run`: nenhuma alteração de modelo. Não há migration nesta entrega.
 - Testes JS de clipboard/scrollback, UI administrativa e seletor de modalidade: passaram.
+- Teste visual autenticado em ambiente sintético: passou em desktop e mobile, incluindo espera de consentimento, troca de aba, cancelamento, seletor de modo, abertura do modal administrativo e painel secundário de grants. Nenhuma sessão foi criada.
+- CI da PR #117: todos os 23 checks aplicáveis passaram, incluindo teste ConPTY/browser em runner Windows limpo, suítes Django SQLite/PostgreSQL, identidade, builds Windows e contratos visuais.
 - `git diff --check`: passou.
 
-O smoke browser real do projeto e o teste visual Playwright autenticado exigem um servidor isolado, cookie de teste e Chrome CDP/Playwright configurados. Esses pré-requisitos não estavam presentes neste ambiente (`chrome_not_configured`); não se usaram credenciais ou sessões reais para contornar o gate. A sessão real de produção observada é a evidência de diagnóstico acima, não uma homologação visual desta correção.
+O teste visual utilizou servidor Django e sessões sintéticas isoladas; não usou credenciais reais nem abriu sessão no piloto. A sessão real de produção observada acima é evidência de diagnóstico, não a homologação manual final.
 
-## Publicação e homologação pendentes
+## Integração e publicação
 
-Este documento não afirma merge, deploy ou CI remoto. Após a integração autorizada, publicar somente backend/frontend e estáticos. Não publicar agente: nenhum arquivo funcional do agente foi alterado. Manter release pausada, rollout 0% e não obrigatória, sem criar sessão automaticamente.
+- PR #117 integrada por fast-forward em 14/12/2026. SHA publicado: `c3fbfc70a18d9a1ce17193e93f05162caaa5b77d`; não houve merge commit.
+- Atualizados somente backend/frontend e estáticos. `collectstatic --noinput` copiou 3 arquivos, deixou 236 inalterados e pós-processou 228; nenhum arquivo antigo foi removido. Não houve migration nem dump do banco.
+- `manage.py check` passou antes e depois do restart. `nightowl.service` e `nightowl-terminal.service` permaneceram ativos; ambos estavam habilitados antes e depois. Não houve regressão nas flags do terminal.
+- Nginx respondeu `302` na raiz para autenticação e `200` para o JS publicado. Os SHA-256 servidos coincidem com os arquivos coletados: JS `7f57198be3f9f751c33d2519ddf868e5dcb766046a19b148cf552b3515c9df6a`; CSS `fecfba5ffc365aa2524357f5d024436bbf5bd75f74495377b28122a46633904f`.
+- A release `0.1.1.0-rc49.3` permanece `paused`, rollout `0%` e `mandatory=False`. Não houve publicação/atualização de agente, criação de job ou sessão de terminal. O diretório local não rastreado `certs/` foi preservado.
+- `PR #108` e `PR #116` permaneceram intactas.
+
+## Homologação humana pendente
 
 Na homologação humana final, confirmar no endpoint piloto, após identificar UUID e Machine ID: assistido com aprovação, recusa, cancelamento e expiração; colagem simples/multilinha, cópia e contexto; e encerramento. Testar separadamente a ausência de regressão administrativa RC49.3. Não considerar o modo assistido homologado até o operador confirmar o teste real.
