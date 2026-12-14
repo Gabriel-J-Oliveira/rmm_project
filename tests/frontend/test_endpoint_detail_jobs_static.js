@@ -11,7 +11,9 @@ function assert(condition, message) {
   }
 }
 
-assert(source.includes("function renderJobs(jobs, limit)"), "renderJobs must exist");
+assert(source.includes("function renderJobs(jobs, limit, terminalSessions)"), "renderJobs must accept the optional terminal session projection");
+assert(source.includes("function renderTerminalSessionItem(item)"), "real terminal sessions must render in the endpoint history");
+assert(source.includes("renderJobs(detail.jobs, 80, detail.terminal_sessions)"), "terminal session projection must be passed to the jobs drawer");
 assert(source.includes("function renderJobItem(job, isActive)"), "renderJobItem must be explicit");
 assert(source.includes("endpoint-active-job"), "active job highlight must be rendered");
 assert(template.includes("&Uacute;ltimos jobs"), "jobs header must be rendered in the fixed panel");
