@@ -12,7 +12,7 @@
 {% if winrm_observability_available %}<link rel="stylesheet" href="{% static 'css/endpoint_winrm.css' %}">{% endif %}
 {% if terminal_available or terminal_admin_auth_available %}
 <link rel="stylesheet" href="{% static 'vendor/xterm/xterm.css' %}">
-<link rel="stylesheet" href="{% static 'css/endpoint_terminal.css' %}?v=rc49-terminal-mode-2">
+<link rel="stylesheet" href="{% static 'css/endpoint_terminal.css' %}?v=rc49-4-terminal-1">
 {% endif %}
 <link rel="stylesheet" href="{% static 'css/endpoint_detail_refinement.css' %}?v=rc47-05-04b-2">
 <link rel="stylesheet" href="{% static 'css/endpoint_printer_inventory.css' %}?v=rc49-08a-1">
@@ -578,12 +578,12 @@
 <script src="{% static 'vendor/xterm/addon-fit.js' %}"></script>
 {% endif %}
 {% if terminal_admin_auth_available %}
-<script src="{% static 'js/terminal_admin_auth.js' %}?v=rc49-terminal-mode-2"></script>
+<script src="{% static 'js/terminal_admin_auth.js' %}?v=rc49-4-terminal-1"></script>
 {% endif %}
 {% if terminal_available %}
-<script src="{% static 'js/endpoint_terminal.js' %}?v=rc49-terminal-mode-2"></script>
+<script src="{% static 'js/endpoint_terminal.js' %}?v=rc49-4-terminal-1"></script>
 {% endif %}
-{% if terminal_admin_auth_available or terminal_available %}<script src="{% static 'js/endpoint_terminal_mode.js' %}?v=rc49-terminal-mode-2"></script>{% endif %}
+{% if terminal_admin_auth_available or terminal_available %}<script src="{% static 'js/endpoint_terminal_mode.js' %}?v=rc49-4-terminal-1"></script>{% endif %}
 <script src="{% static 'js/nightowl_operational.js' %}"></script>
 <script src="{% static 'js/endpoint_monitoring.js' %}?v=telemetry-management-3"></script>
 <script src="{% static 'js/job_display.js' %}"></script>

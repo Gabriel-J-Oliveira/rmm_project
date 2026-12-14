@@ -170,6 +170,86 @@ internal static class ConPtyTests
                 Check(terminal.Output.Count <= 16, "Output queue exceeded bound");
                 Check(terminal.Observe().OutputBytes < ConPtyTerminal.MaxOutputBytes, "Pressure did not close before lifetime/total output limit");
             }
+            var shellAuthorization = Authorization(config);
+            receipts.Add(TerminalIdentity.ApproveCurrentUser(config, shellAuthorization, true));
+            await using (var terminal = await ConPtyTerminal.StartAsync(config, shellAuthorization, 80, 24, CancellationToken.None))
+            using (var capture = new Capture(terminal))
+            {
+                string cmdParts = Guid.NewGuid().ToString("N");
+                string cmdMarker = $"CMD_{cmdParts[..16]}{cmdParts[16..]}";
+                Task<double> marker = capture.Marker(cmdMarker);
+                var cmdBanner = capture.Marker("Microsoft Windows");
+                await terminal.WriteAsync("cmd /d /q\r"u8.ToArray(), CancellationToken.None);
+                await cmdBanner.WaitAsync(TimeSpan.FromSeconds(10));
+                await Task.Delay(150);
+                await terminal.WriteAsync(Encoding.UTF8.GetBytes($"set NW_MARKER_A=CMD_{cmdParts[..16]}\r"), CancellationToken.None);
+                await Task.Delay(100);
+                await terminal.WriteAsync(Encoding.UTF8.GetBytes($"set NW_MARKER_B={cmdParts[16..]}\r"), CancellationToken.None);
+                await Task.Delay(100);
+                string cmdEcho = "echo %NW_MARKER_A%%NW_MARKER_B%";
+                Check(!cmdEcho.Contains(cmdMarker, StringComparison.Ordinal), "CMD marker must not be sent verbatim");
+                await terminal.WriteAsync(Encoding.UTF8.GetBytes(cmdEcho + "\r"), CancellationToken.None);
+                try { await marker.WaitAsync(TimeSpan.FromSeconds(15)); }
+                catch (TimeoutException)
+                {
+                    string diagnostic = Regex.Replace(capture.Text, @"(?i)C:\\Users\\[^\\\r\n]+", @"C:\Users\<redacted>");
+                    throw new TimeoutException("CMD shell marker missing; output tail: " + diagnostic[^Math.Min(1000, diagnostic.Length)..]);
+                }
+
+                string nestedPowerShellMarker = "NESTED_PS_" + Guid.NewGuid().ToString("N");
+                marker = capture.Marker(nestedPowerShellMarker);
+                string nestedCommand = Expression(nestedPowerShellMarker);
+                Check(!nestedCommand.Contains(nestedPowerShellMarker, StringComparison.Ordinal), "PowerShell marker must be assembled from pieces");
+                await terminal.WriteAsync("powershell.exe -NoLogo -NoProfile\r"u8.ToArray(), CancellationToken.None);
+                await Task.Delay(350);
+                await terminal.WriteAsync(Encoding.UTF8.GetBytes(nestedCommand + "\r"), CancellationToken.None);
+                await marker.WaitAsync(TimeSpan.FromSeconds(15));
+                await terminal.WriteAsync("exit\r"u8.ToArray(), CancellationToken.None);
+                await Task.Delay(350);
+
+                string returnedParts = Guid.NewGuid().ToString("N");
+                string returnedCmdMarker = $"RETURN_CMD_{returnedParts[..16]}{returnedParts[16..]}";
+                marker = capture.Marker(returnedCmdMarker);
+                await terminal.WriteAsync(Encoding.UTF8.GetBytes($"set NW_RETURN_A=RETURN_CMD_{returnedParts[..16]}\r"), CancellationToken.None);
+                await Task.Delay(100);
+                await terminal.WriteAsync(Encoding.UTF8.GetBytes($"set NW_RETURN_B={returnedParts[16..]}\r"), CancellationToken.None);
+                await Task.Delay(100);
+                string returnCmd = "echo %NW_RETURN_A%%NW_RETURN_B%";
+                Check(!returnCmd.Contains(returnedCmdMarker, StringComparison.Ordinal), "Return marker must not be sent verbatim");
+                await terminal.WriteAsync(Encoding.UTF8.GetBytes(returnCmd + "\r"), CancellationToken.None);
+                await marker.WaitAsync(TimeSpan.FromSeconds(15));
+                await terminal.WriteAsync("exit\r"u8.ToArray(), CancellationToken.None);
+                await Task.Delay(350);
+
+                string returnedPowerShellMarker = "RETURN_PS_" + Guid.NewGuid().ToString("N");
+                marker = capture.Marker(returnedPowerShellMarker);
+                await terminal.WriteAsync(Command(returnedPowerShellMarker), CancellationToken.None);
+                await marker.WaitAsync(TimeSpan.FromSeconds(15));
+
+                string startMarker = "SLEEP_STARTED_" + Guid.NewGuid().ToString("N");
+                string interruptedMarker = "INTERRUPTED_" + Guid.NewGuid().ToString("N");
+                marker = capture.Marker(startMarker);
+                await terminal.WriteAsync(Encoding.UTF8.GetBytes(Expression(startMarker) + ";Start-Sleep -Seconds 30\r"), CancellationToken.None);
+                await marker.WaitAsync(TimeSpan.FromSeconds(10));
+                await terminal.WriteAsync("\x03"u8.ToArray(), CancellationToken.None);
+                await Task.Delay(350);
+                marker = capture.Marker(interruptedMarker);
+                await terminal.WriteAsync(Command(interruptedMarker), CancellationToken.None);
+                try { await marker.WaitAsync(TimeSpan.FromSeconds(10)); }
+                catch (TimeoutException)
+                {
+                    string diagnostic = Regex.Replace(capture.Text, @"(?i)C:\\Users\\[^\\\r\n]+", @"C:\Users\<redacted>");
+                    throw new TimeoutException("Ctrl+C did not return to the primary shell; output tail: " + diagnostic[^Math.Min(1000, diagnostic.Length)..]);
+                }
+
+                await terminal.WriteAsync("exit\r"u8.ToArray(), CancellationToken.None);
+                await terminal.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+                await capture.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+                Check(capture.Text.Contains(cmdMarker) && capture.Text.Contains(nestedPowerShellMarker) &&
+                    capture.Text.Contains(returnedCmdMarker) && capture.Text.Contains(returnedPowerShellMarker) &&
+                    capture.Text.Contains(startMarker) && capture.Text.Contains(interruptedMarker),
+                    "Nested CMD/PowerShell switching, return, Ctrl+C, or primary shell exit failed");
+            }
             var sorted = commandLatencies.Order().ToArray();
             var echoes = echoLatencies.Order().ToArray();
             Console.WriteLine("CONPTY_LOCAL_MEASURED=" + JsonSerializer.Serialize(new { commands = sorted.Length,

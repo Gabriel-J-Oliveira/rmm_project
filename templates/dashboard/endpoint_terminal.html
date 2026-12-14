@@ -4,20 +4,27 @@
         <div class="terminal-actions"><button type="button" data-terminal-start disabled>Solicitar sessão</button><button type="button" data-terminal-stop disabled>Encerrar</button></div>
     </header>
     <form hidden>{% csrf_token %}</form>
-    <div class="install-credential-overlay" data-terminal-authorization-modal hidden>
+    <div class="install-credential-overlay terminal-authorization-modal" data-terminal-authorization-modal hidden>
         <section class="install-credential-modal" role="dialog" aria-modal="true" aria-labelledby="terminal-authorization-title">
-            <h2 id="terminal-authorization-title">Autorizar terminal assistido</h2>
-            <p class="install-muted">A autorização dura o período selecionado. Cada sessão de terminal expira em até {{ terminal_session_limit_minutes }} minutos, independentemente dessa validade, e ainda exige consentimento individual no Tray.</p>
-            <form data-terminal-authorization-form>
-                <label>Duração da autorização
-                    <select data-terminal-authorization-duration required>
-                        <option value="15">15 minutos</option>
-                        <option value="30" selected>30 minutos</option>
-                        <option value="60">60 minutos</option>
-                    </select>
-                </label>
-                <footer><button type="button" data-terminal-authorization-cancel>Cancelar</button><button class="install-button install-primary" type="submit">Continuar</button></footer>
-            </form>
+            <header class="terminal-authorization-header"><h2 id="terminal-authorization-title">Autorizar terminal assistido</h2><button type="button" data-terminal-authorization-dismiss aria-label="Fechar autorização">×</button></header>
+            <div data-terminal-authorization-options>
+                <p class="install-muted">A autorização dura o período selecionado. Cada sessão de terminal expira em até {{ terminal_session_limit_minutes }} minutos, independentemente dessa validade, e ainda exige consentimento individual no Tray.</p>
+                <form data-terminal-authorization-form>
+                    <label>Duração da autorização
+                        <select data-terminal-authorization-duration required>
+                            <option value="15">15 minutos</option>
+                            <option value="30" selected>30 minutos</option>
+                            <option value="60">60 minutos</option>
+                        </select>
+                    </label>
+                    <footer><button type="button" data-terminal-authorization-close>Cancelar</button><button class="install-button install-primary" type="submit">Continuar</button></footer>
+                </form>
+            </div>
+            <div data-terminal-authorization-wait hidden role="status" aria-live="polite">
+                <p class="install-muted" data-terminal-authorization-state>Solicitando autorização...</p>
+                <p class="install-muted">Aprove o pedido no Tray da sessão Windows correta. Esta janela pode ser cancelada a qualquer momento.</p>
+                <footer><button type="button" data-terminal-authorization-cancel>Cancelar sessão</button></footer>
+            </div>
         </section>
     </div>
     <div class="terminal-status" role="status" aria-live="polite"><strong data-terminal-state>Aguardando autorização</strong><span data-terminal-identity>Identidade ainda não confirmada</span></div>

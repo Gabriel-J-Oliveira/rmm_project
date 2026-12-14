@@ -21,6 +21,10 @@ let phase = 'initialization';
         const root = path.resolve(__dirname, '../..');
         await page.route('**/*', async route => {
             const url = new URL(route.request().url());
+            if (url.hostname === 'filtering.adblock360.com') {
+                if (route.request().method() === 'POST') return route.fulfill({status: 204, body: ''});
+                return route.fulfill({status: 200, contentType: 'application/json', body: '{}'});
+            }
             if (url.origin !== server) return route.abort();
             if (!url.pathname.startsWith('/static/')) return route.fallback();
             const staticRoot = path.join(root, 'static');
@@ -36,7 +40,40 @@ let phase = 'initialization';
         const terminal = page.locator('[data-admin-auth]');
         assert.equal(await terminal.getAttribute('data-endpoint-uuid'), endpointId);
         await page.locator('[data-endpoint-tab="tasks"]').click();
+
+        phase = 'assisted_consent_wait_cancel';
+        const assistedPanel = page.locator('[data-terminal-panel]');
+        assert.equal(await assistedPanel.count(), 1, 'assisted terminal is rendered when its gate is available');
+        const sessionId = '00000000-0000-4000-8000-000000000001';
+        const requestUrl = await assistedPanel.getAttribute('data-request-url');
+        let cancelIntercepted = false;
+        await page.route('**' + requestUrl, route => route.fulfill({status: 201, contentType: 'application/json', body: JSON.stringify({
+            session_id: sessionId, status: 'awaiting_consent', mode: 'conpty', execution: true
+        })}));
+        await page.route(`**/api/agent/terminal/status/${sessionId}/`, route => route.fulfill({status: 200,
+            contentType: 'application/json', body: JSON.stringify({session_id: sessionId, status: 'awaiting_consent', mode: 'conpty'})}));
+        await page.route(`**/api/agent/terminal/cancel/${sessionId}/`, route => {
+            cancelIntercepted = true;
+            return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({session_id: sessionId, status: 'cancelled'})});
+        });
         await page.locator('[data-terminal-open]').click();
+        const chooser = page.locator('[data-terminal-mode-chooser]');
+        if (await chooser.isVisible()) await chooser.locator('[data-terminal-mode-select="conpty"]').click();
+        const consentModal = page.locator('[data-terminal-authorization-modal]');
+        await consentModal.waitFor({state: 'visible'});
+        await consentModal.locator('[data-terminal-authorization-form] button[type="submit"]').click();
+        await consentModal.locator('[data-terminal-authorization-state]').getByText(/consentimento no Tray/i).waitFor({state: 'visible'});
+        assert.equal(await consentModal.evaluate(node => getComputedStyle(node).display), 'grid', 'waiting overlay remains visible');
+        await page.locator('[data-endpoint-tab="inventory"]').evaluate(node => node.click());
+        assert(await consentModal.isVisible(), 'consent wait survives dynamic tab changes');
+        await consentModal.locator('[data-terminal-authorization-cancel]').click();
+        await consentModal.waitFor({state: 'hidden'});
+        assert(cancelIntercepted, 'cancel button called the session cancellation API');
+        await page.locator('[data-endpoint-tab="tasks"]').click();
+
+        await page.locator('[data-terminal-open]').click();
+        const adminChooser = page.locator('[data-terminal-mode-chooser]');
+        if (await adminChooser.isVisible()) await adminChooser.locator('[data-terminal-mode-select="admin_auth"]').click();
         const credentials = page.locator('[data-auth-modal]');
         await credentials.waitFor({state: 'visible'});
         await page.locator('[data-windows-account]').fill('piloto.sintetico');

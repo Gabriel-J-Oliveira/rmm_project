@@ -363,6 +363,7 @@ def operator_state(session):
     return {'session_id': str(session.pk), 'status': session.status, 'mode': session.mode,
         'execution': session.mode in ('conpty', 'admin_auth'), 'machine_id': session.machine_id, 'operator_id': str(session.operator_id),
         'expires_at': session.expires_at.isoformat(), 'consent_deadline': session.consent_deadline.isoformat() if session.consent_deadline else None,
+        'reason': session.reason if session.status in ('cancelled', 'expired', 'closed') else '',
         'identity': {'sid': session.identity_sid, 'windows_session_id': session.windows_session_id,
             'integrity': session.identity_integrity, 'elevated': session.mode == 'admin_auth'} if session.identity_sid else None}
 

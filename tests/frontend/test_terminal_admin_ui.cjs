@@ -72,7 +72,7 @@ class Term {
     focus() {}
     dispose() { this.disposed = true; }
     write() {}
-    getSelection() { return 'diagnostic output'; }
+    getSelection() { return this.selection ?? 'diagnostic output'; }
     paste(value) { this.lastPaste = value; }
 }
 const calls = [], clipboard = {written: '', read: 'whoami\r\nhostname', denied: false};
@@ -182,21 +182,34 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
     await new Promise(resolve => setImmediate(resolve));
     assert.match(nodes['[data-terminal-notice]'].textContent, /Clipboard indisponível/);
     clipboard.denied = false;
+    let plainPastePrevented = false;
+    nodes['[data-screen]'].listeners.keydown({ctrlKey: true, shiftKey: false, key: 'v', preventDefault(){plainPastePrevented = true;}, stopPropagation(){}});
+    await new Promise(resolve => setImmediate(resolve));
+    assert(plainPastePrevented, 'Ctrl+V is handled by the terminal UI');
+    assert.equal(terminalInstance.lastPaste, 'whoami\rhostname', 'Ctrl+V preserves multiline structure');
     nodes['[data-screen]'].listeners.contextmenu({preventDefault(){}, clientX: 80, clientY: 80});
     nodes['[data-terminal-paste]'].click();
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(terminalInstance.lastPaste, 'whoami hostname', 'paste does not submit multiline Enter');
+    assert.equal(terminalInstance.lastPaste, 'whoami\rhostname', 'paste preserves multiline structure without appending Enter');
     context.window.confirm = () => false;
     nodes['[data-terminal-paste-execute]'].click();
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(terminalInstance.lastPaste, 'whoami hostname', 'multiline execution cancellation sends nothing');
+    assert.equal(terminalInstance.lastPaste, 'whoami\rhostname', 'multiline execution cancellation sends nothing');
     context.window.confirm = () => true;
     nodes['[data-terminal-paste-execute]'].click();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(terminalInstance.lastPaste, 'whoami\rhostname\r', 'execute requires explicit action');
     let ctrlCPrevented = false;
     nodes['[data-screen]'].listeners.keydown({ctrlKey: true, shiftKey: false, key: 'c', preventDefault(){ctrlCPrevented = true;}, stopPropagation(){}});
+    await new Promise(resolve => setImmediate(resolve));
+    assert(ctrlCPrevented, 'Ctrl+C copies when terminal text is selected');
+    terminalInstance.selection = '';
+    ctrlCPrevented = false;
+    nodes['[data-screen]'].listeners.keydown({ctrlKey: true, shiftKey: false, key: 'c', preventDefault(){ctrlCPrevented = true;}, stopPropagation(){}});
     assert.equal(ctrlCPrevented, false, 'Ctrl+C remains available to xterm as process interrupt');
+    nodes['[data-screen]'].listeners.contextmenu({preventDefault(){}, clientX: 80, clientY: 80});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(terminalInstance.lastPaste, 'whoami\rhostname', 'right click without a selection pastes directly');
 
     nodes['[data-terminal-close]'].click();
     assert.equal(ws.closed, true);

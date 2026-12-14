@@ -77,10 +77,13 @@ class BrowserConsentControlTests(TestCase):
         self.create(); self.assertEqual(self.consent('denied',None).status_code,200)
         session=TerminalSession.objects.get(pk=self.info['session_id'])
         self.assertEqual(session.status,'cancelled'); self.assertFalse(session.agent_ticket_hash)
+        status=reverse('terminal-session-status',args=[self.info['session_id']])
+        self.assertEqual(self.client.get(status,secure=True).json()['reason'],'consent_denied')
         self.create()
         TerminalSession.objects.filter(pk=self.info['session_id']).update(consent_deadline=timezone.now()-timedelta(seconds=1))
         self.assertEqual(self.consent().json()['status'],'expired')
         self.assertFalse(TerminalSession.objects.get(pk=self.info['session_id']).operator_ticket_hash)
+        self.assertEqual(self.client.get(reverse('terminal-session-status',args=[self.info['session_id']]),secure=True).json()['reason'],'consent_expired')
 
     def test_operator_and_other_endpoint_cannot_approve(self):
         self.create()

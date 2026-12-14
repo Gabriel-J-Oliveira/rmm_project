@@ -15,12 +15,24 @@
     const csrf = csrfInput.value;
     const authorizationModal = panel.querySelector('[data-terminal-authorization-modal]');
     const authorizationForm = panel.querySelector('[data-terminal-authorization-form]');
+    const authorizationOptions = panel.querySelector('[data-terminal-authorization-options]');
+    const authorizationWait = panel.querySelector('[data-terminal-authorization-wait]');
+    const authorizationState = panel.querySelector('[data-terminal-authorization-state]');
     const authorizationDuration = panel.querySelector('[data-terminal-authorization-duration]');
+    const authorizationCancel = panel.querySelector('[data-terminal-authorization-cancel]');
+    const authorizationClose = panel.querySelector('[data-terminal-authorization-close]');
+    const authorizationDismiss = panel.querySelector('[data-terminal-authorization-dismiss]');
+    if (authorizationModal.parentElement !== document.body) document.body.appendChild(authorizationModal);
     let session = null, socket = null, terminal = null, fit = null, timer = null, observer = null;
     let generation = 0, sent = 0n, received = 0n, pendingBytes = 0, totalInput = 0, ready = false, noticeTimer = null, focusedMenuIndex = 0;
     let inputAt = null, enterAt = null, resizeTimer = null, lastResize = '';
     const MAX_DATA = 16384, MAX_BUFFER = 262144, MAX_PASTE_BYTES = 65536, MAX_COPY_BYTES = 262144;
     const defaultNotice = notice.textContent;
+    function restoreFocus() {
+        const tasks = document.querySelector('[data-endpoint-tab-panel="tasks"]');
+        if (!tasks?.hidden) start.focus();
+        else document.querySelector('.endpoint-tabs [data-endpoint-tab].is-active')?.focus();
+    }
     const metric = (stage, elapsed) => {
         if (!Number.isFinite(elapsed) || elapsed < 0) return;
         panel.dispatchEvent(new CustomEvent('nightowl:terminal-metric', {bubbles:true,detail:{stage,duration_ms:elapsed,session_id:session?.session_id || null}}));
@@ -53,11 +65,11 @@
         }
         const normalized = value.replace(/\r\n?/g, '\n');
         if (new TextEncoder().encode(normalized).length > MAX_PASTE_BYTES) throw new Error('clipboard_content_too_large');
-        if (execute) {
-            const trimmed = normalized.replace(/\n+$/g, '');
-            return {text: trimmed.replace(/\n/g, '\r') + '\r', multiline: normalized.includes('\n')};
-        }
-        return {text: normalized.replace(/\n/g, ' '), multiline: normalized.includes('\n')};
+        const multiline = normalized.includes('\n');
+        const body = normalized.replace(/\n/g, '\r');
+        if (!execute) return {text: body, multiline};
+        const trimmed = body.replace(/\r+$/g, '');
+        return {text: trimmed ? trimmed + '\r' : '', multiline};
     }
     async function pasteFromClipboard(execute=false) {
         if (!ready || !terminal) return;
@@ -67,21 +79,49 @@
             const raw = await navigator.clipboard.readText();
             if (!ready || activeGeneration !== generation || activeTerminal !== terminal) return;
             const result = normalizeClipboardText(raw, execute);
-            if (execute && result.multiline && !window.confirm('O conteúdo contém várias linhas. Confirmar o envio e a execução dessas linhas no terminal?')) {
-                feedback('Execução multilinha cancelada.'); return;
+            if (result.multiline && !window.confirm('O conteúdo contém várias linhas. Quebras de linha podem executar comandos no shell. Confirmar a colagem?')) {
+                feedback('Colagem multilinha cancelada.'); activeTerminal.focus(); return;
             }
             if (!ready || activeGeneration !== generation || activeTerminal !== terminal) return;
             if (!result.text) { feedback('Clipboard vazio.'); return; }
             activeTerminal.paste(result.text);
-            feedback(execute ? 'Conteúdo enviado para execução.' : result.multiline ? 'Colado sem executar; quebras de linha convertidas em espaços.' : 'Colado sem executar.');
+            feedback(execute ? 'Conteúdo enviado para execução.' : result.multiline ?
+                'Quebras de linha preservadas; Enter final não foi adicionado.' : 'Colado sem executar.');
+            activeTerminal.focus();
         } catch (error) {
             if (!ready || activeGeneration !== generation) return;
             feedback(error?.message === 'clipboard_content_too_large' ? 'Colagem excede o limite de 64 KiB.' :
                 error?.message === 'clipboard_content_invalid' ? 'Clipboard contém caracteres de controle não permitidos.' :
                 'Clipboard indisponível ou permissão de leitura negada.');
+            activeTerminal.focus();
+        }
+    }
+    function pasteText(raw, execute) {
+        if (!ready || !terminal) return;
+        const activeTerminal = terminal, activeGeneration = generation;
+        try {
+            const result = normalizeClipboardText(raw, execute);
+            if (result.multiline && !window.confirm('O conteúdo contém várias linhas. Quebras de linha podem executar comandos no shell. Confirmar a colagem?')) {
+                feedback('Colagem multilinha cancelada.'); activeTerminal.focus(); return;
+            }
+            if (!ready || activeGeneration !== generation || activeTerminal !== terminal) return;
+            if (!result.text) { feedback('Clipboard vazio.'); activeTerminal.focus(); return; }
+            activeTerminal.paste(result.text);
+            feedback(execute ? 'Conteúdo enviado para execução.' : result.multiline ?
+                'Quebras de linha preservadas; Enter final não foi adicionado.' : 'Colado sem executar.');
+            activeTerminal.focus();
+        } catch (error) {
+            feedback(error?.message === 'clipboard_content_too_large' ? 'Colagem excede o limite de 64 KiB.' :
+                'Clipboard contém caracteres de controle não permitidos.');
+            activeTerminal.focus();
         }
     }
     function openMenu(event) {
+        if (ready && !terminal?.getSelection()) {
+            event.preventDefault();
+            pasteFromClipboard(false);
+            return;
+        }
         event.preventDefault();
         if (!ready) return;
         const bounds = stage.getBoundingClientRect();
@@ -94,12 +134,22 @@
         copyButton.focus();
     }
     screen.addEventListener('keydown', event => {
-        if (!ready || !event.ctrlKey || !event.shiftKey) return;
+        if (!ready || !event.ctrlKey) return;
         const key = String(event.key || '').toLowerCase();
-        if (key !== 'c' && key !== 'v') return;
-        event.preventDefault(); event.stopPropagation();
-        if (key === 'c') copySelection(); else pasteFromClipboard(false);
+        if (key === 'v') {
+            event.preventDefault(); event.stopPropagation(); pasteFromClipboard(false); return;
+        }
+        if (key === 'c' && (event.shiftKey || terminal?.getSelection())) {
+            event.preventDefault(); event.stopPropagation(); copySelection();
+        }
     }, true);
+    screen.addEventListener('paste', event => {
+        if (!ready) return;
+        event.preventDefault();
+        const value = event.clipboardData?.getData('text/plain');
+        if (typeof value === 'string') pasteText(value, false);
+        else pasteFromClipboard(false);
+    });
     screen.addEventListener('contextmenu', openMenu);
     menu.addEventListener('keydown', event => {
         const enabled = menuItems.filter(item => !item.disabled);
@@ -117,6 +167,12 @@
     executeButton.addEventListener('click', () => { pasteFromClipboard(true); closeMenu(true); });
     document.addEventListener('pointerdown', event => { if (!menu.hidden && !menu.contains(event.target)) closeMenu(); });
     document.addEventListener('keydown', event => { if (!menu.hidden && event.key === 'Escape') { event.preventDefault(); closeMenu(true); } });
+    document.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || authorizationModal.hidden) return;
+        event.preventDefault();
+        if (!authorizationWait.hidden) end('Cancelado');
+        else closeAuthorizationDialog();
+    });
     function identify(value) {
         if (!value || value.elevated !== false || value.integrity > 8192 || /^(S-1-5-(18|19|20))$/.test(value.sid)) throw new Error('identity');
         identity.textContent = `${value.sid} · sessão Windows ${value.windows_session_id} · não elevado`;
@@ -136,6 +192,9 @@
     function end(label, notify=true, beacon=false) {
         generation++; ready = false; clearTimeout(timer); clearTimeout(resizeTimer);
         clearTimeout(noticeTimer); closeMenu();
+        authorizationModal.hidden = true;
+        authorizationOptions.hidden = false;
+        authorizationWait.hidden = true;
         observer?.disconnect(); observer = null;
         const id = session?.session_id;
         if (socket) { socket.onopen = socket.onclose = socket.onerror = socket.onmessage = null; socket.close(1000,'operator_closed'); socket = null; }
@@ -145,6 +204,7 @@
         session = null; pendingBytes = totalInput = 0; inputAt = enterAt = null;
         start.disabled = false; stop.disabled = true; show(label);
         identity.textContent = 'Identidade não ativa';
+        restoreFocus();
     }
     function control(value) {
         if (!socket || socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > MAX_BUFFER) throw new Error('pressure');
@@ -188,8 +248,8 @@
             if (gen !== generation) { credential=null; return; }
             control({type:'authenticate',credential}); credential = null;
         };
-        socket.onerror = () => end('Erro de conexão');
-        socket.onclose = () => end('Desconectado');
+        socket.onerror = () => end('Falha de conexão com o relay');
+        socket.onclose = () => end('A conexão foi encerrada antes de o terminal ficar pronto.');
         socket.onmessage = event => {
             if (gen !== generation) return;
             try {
@@ -205,11 +265,26 @@
                             linkHandler:{activate:() => {}},theme:{background:'#0b1020',foreground:'#e2e8f0'}});
                         fit = new FitAddon.FitAddon(); terminal.loadAddon(fit);
                         terminal.parser.registerOscHandler(52,() => true); // Never read/write clipboard through terminal escapes.
+                        closeAuthorizationWait();
                         screen.hidden=false; terminal.open(screen); terminal.onData(send); ready=true;
                         copyButton.disabled = pasteButton.disabled = executeButton.disabled = false;
                         observer = new ResizeObserver(resize); observer.observe(screen); resize(); terminal.focus();
                         show('Conectado'); notice.textContent='Acesso com consentimento local. Encerrar descarta a tela e finaliza o processo.';
-                    } else if (message.type === 'closed' || message.type === 'error') end(message.type === 'error' ? 'Erro na sessão' : 'Encerrado');
+                    } else if (message.type === 'closed' || message.type === 'error') {
+                        const messages = {
+                            consent_denied: 'Solicitação recusada no Tray.',
+                            consent_expired: 'O pedido de consentimento expirou.',
+                            consent_required: 'A sessão foi encerrada porque o consentimento não foi confirmado.',
+                            session_expired_or_revoked: 'A autorização da sessão expirou ou foi revogada.',
+                            join_timeout: 'A sessão expirou antes de o agente concluir a conexão.',
+                            keepalive_timeout: 'A conexão com o agente foi perdida.',
+                            control_timeout: 'O servidor não respondeu a tempo.',
+                            conpty_start_failed: 'O Windows não conseguiu iniciar o terminal interativo.',
+                            terminal_process_exited: 'O processo principal do terminal foi encerrado.',
+                            operator_closed: 'Sessão encerrada.'
+                        };
+                        end(messages[message.code] || (message.type === 'error' ? 'Falha ao estabelecer o terminal. Consulte a auditoria.' : 'Sessão encerrada.'));
+                    }
                     return;
                 }
                 const frame = new Uint8Array(event.data);
@@ -237,35 +312,63 @@
             const status = await request(`/api/agent/terminal/status/${session.session_id}/`);
             if (gen !== generation) return;
             if (['authorized','connecting'].includes(status.status)) {
+                authorizationState.textContent = status.status === 'authorized' ?
+                    'Consentimento recebido. Conectando ao agente...' : 'Conectando ao terminal...';
                 identify(status.identity);
                 const info = await request(`/api/agent/terminal/connect/${session.session_id}/`,{type:'connect',protocol:1});
                 if (gen !== generation) return;
                 connect(info,gen); return;
             }
-            if (status.status !== 'awaiting_consent') { end('Encerrado',false); return; }
+            if (status.status !== 'awaiting_consent') {
+                const label = status.reason === 'consent_denied' ? 'Solicitação recusada no Tray.' :
+                    status.status === 'expired' || status.reason === 'consent_expired' ? 'O pedido de consentimento expirou.' :
+                    status.status === 'cancelled' ? 'Sessão cancelada.' : 'A sessão assistida foi encerrada.';
+                end(label, false, false); return;
+            }
+            authorizationState.textContent = 'Aguardando o consentimento no Tray...';
             timer = setTimeout(() => poll(gen),1000); // Consent/control only; interactive bytes use WS exclusively.
-        } catch (_) { if (gen===generation) end('Erro de autorização'); }
+        } catch (_) { if (gen===generation) end('Falha ao consultar o estado do consentimento.'); }
     }
     function openAuthorizationDialog() {
         if (panel.dataset.inlineAuthorization !== 'true') {
             submitAuthorization(null);
             return;
         }
+        authorizationOptions.hidden = false;
+        authorizationWait.hidden = true;
         authorizationModal.hidden = false;
         authorizationDuration.focus();
     }
     function closeAuthorizationDialog() {
         authorizationModal.hidden = true;
+        restoreFocus();
     }
-    panel.querySelector('[data-terminal-authorization-cancel]').addEventListener('click', closeAuthorizationDialog);
+    function showAuthorizationWait(text) {
+        authorizationOptions.hidden = true;
+        authorizationWait.hidden = false;
+        authorizationState.textContent = text;
+        authorizationModal.hidden = false;
+        authorizationCancel.focus();
+    }
+    function closeAuthorizationWait() {
+        authorizationModal.hidden = true;
+        authorizationWait.hidden = true;
+        authorizationOptions.hidden = false;
+    }
+    authorizationClose.addEventListener('click', closeAuthorizationDialog);
+    authorizationCancel.addEventListener('click', () => end('Cancelado'));
+    authorizationDismiss.addEventListener('click', () => {
+        if (!authorizationWait.hidden) end('Cancelado');
+        else closeAuthorizationDialog();
+    });
     async function submitAuthorization(minutes) {
         if (minutes !== null && ![15,30,60].includes(minutes)) return;
-        closeAuthorizationDialog();
+        showAuthorizationWait('Solicitando autorização...');
         const taskPanel = document.querySelector('[data-endpoint-tab-panel="tasks"]');
         if (taskPanel?.hidden) document.querySelector('[data-endpoint-tab="tasks"]')?.click();
         const disclosure = document.querySelector('[data-terminal-conpty-panel]');
         if (disclosure) disclosure.open = true;
-        start.disabled=true; stop.disabled=false; show('Aguardando autorização');
+        start.disabled=true; stop.disabled=false; show('Aguardando consentimento');
         const gen=++generation, at=performance.now();
         try {
             const payload = {type:'request',protocol:1,mode:'conpty'};
@@ -273,8 +376,9 @@
             const value = await request(panel.dataset.requestUrl,payload);
             if (gen !== generation) { cancel(value.session_id); return; }
             session=value; metric('request_to_authorized',performance.now()-at);
-            show('Aguardando consentimento'); poll(gen);
-        } catch (_) { if(gen===generation) end('Erro de autorização'); }
+            authorizationState.textContent = 'Pedido enviado. Aprove o consentimento no Tray da sessão Windows correta.';
+            poll(gen);
+        } catch (_) { if(gen===generation) end('Não foi possível solicitar a autorização.'); }
     }
     authorizationForm.addEventListener('submit', event => {
         event.preventDefault();
