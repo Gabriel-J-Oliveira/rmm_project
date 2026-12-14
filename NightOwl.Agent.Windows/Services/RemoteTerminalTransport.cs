@@ -209,7 +209,8 @@ public sealed class RemoteTerminalTransport(AgentApiClient api, JsonlLogger logg
                     }
                     await SendControl(socket, new { type = "process_ready", mode = "conpty", execution = true, non_system = true,
                         identity = new { sid = terminal.Identity.Sid, windows_session_id = terminal.Identity.SessionId,
-                            integrity = terminal.Identity.Integrity, elevated = terminal.Identity.Elevated } }, lifetime.Token, sendGate);
+                            integrity = terminal.Identity.Integrity, elevated = terminal.Identity.Elevated,
+                            account_name = terminal.AccountName } }, lifetime.Token, sendGate);
                     (bool sidMatches, bool sessionMatches) = TerminalConsentDiagnostics.CompareIdentity(
                         config.TerminalAuthorizedUserSid, config.TerminalWindowsSessionId,
                         terminal.Identity.Sid, terminal.Identity.SessionId);

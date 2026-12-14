@@ -6,7 +6,8 @@ class Element {
     constructor() {
         this.hidden = false; this.disabled = false; this.value = ''; this.textContent = '';
         this.children = []; this.listeners = {}; this.dataset = {}; this.style = {};
-        this.attributes = {}; this.offsetWidth = 190; this.offsetHeight = 120;
+        this.attributes = {}; this.offsetWidth = 190; this.offsetHeight = 120; this.parentNode = null;
+        this.classList = {add(){}, remove(){}};
     }
     addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
     async emit(name, event = {}) {
@@ -16,7 +17,10 @@ class Element {
     }
     click() { return this.emit('click', {preventDefault() {}}); }
     focus() { this.focused = true; }
-    append(...nodes) { this.children.push(...nodes); }
+    append(...nodes) { this.children.push(...nodes); nodes.forEach(node => { node.parentNode = this; }); }
+    appendChild(node) { this.append(node); return node; }
+    insertBefore(node) { node.parentNode = this; this.children.push(node); }
+    replaceChild(node, oldNode) { const index = this.children.indexOf(oldNode); if (index >= 0) this.children[index] = node; node.parentNode = this; oldNode.parentNode = null; }
     replaceChildren(...nodes) { this.children = nodes; }
     setAttribute(name, value) { this.attributes[name] = value; }
     getBoundingClientRect() { return {left: 0, top: 0, width: 500, height: 380}; }
@@ -26,10 +30,15 @@ class Element {
 }
 
 const panel = new Element();
+const shell = new Element(), shellHome = new Element(), dock = new Element();
+shell.parentNode = shellHome; shell.open = true; dock.hidden = true;
+shellHome.insertBefore = node => { node.parentNode = shellHome; };
+panel.closest = selector => selector === '[data-terminal-shell]' ? shell : null;
 panel.dataset.requestUrl = '/terminal/request/endpoint/'; panel.dataset.inlineAuthorization = 'true';
 const nodes = {
     '[data-terminal-start]': new Element(), '[data-terminal-stop]': new Element(),
     '[data-terminal-state]': new Element(), '[data-terminal-identity]': new Element(),
+    '[data-terminal-minimize]': new Element(), '[data-terminal-close]': new Element(),
     '[data-terminal-screen]': new Element(), '[data-terminal-notice]': new Element(),
     '[data-terminal-stage]': new Element(), '[data-terminal-context-menu]': new Element(),
     '[data-terminal-copy]': new Element(), '[data-terminal-paste]': new Element(),
@@ -42,14 +51,17 @@ const nodes = {
 };
 nodes['[data-terminal-authorization-modal]'].hidden = true;
 nodes['[data-terminal-authorization-wait]'].hidden = true;
+nodes['[data-terminal-minimize]'].hidden = true;
 nodes['[data-terminal-authorization-form]'].reportValidity = () => true;
 for (const selector of ['[data-terminal-copy]', '[data-terminal-paste]', '[data-terminal-paste-execute]']) nodes[selector].disabled = true;
 panel.querySelector = selector => nodes[selector] || null;
 const documentListeners = {};
+const body = new Element();
 const document = {
     activeElement: null,
-    body: {appendChild(node) { node.parentElement = this; }},
-    querySelector: selector => selector === '[data-terminal-panel]' ? panel : null,
+    body,
+    createComment: () => new Element(),
+    querySelector: selector => selector === '[data-terminal-panel]' ? panel : selector === '[data-terminal-dock]' ? dock : null,
     addEventListener: (name, fn) => { (documentListeners[name] ||= []).push(fn); },
 };
 const storageCalls = [];
@@ -159,6 +171,18 @@ function sentInput() {
         identity: {sid: 'S-1-5-21-1-2-3-1001', windows_session_id: 2, integrity: 8192, elevated: false}})});
     assert.equal(nodes['[data-terminal-authorization-modal]'].hidden, true, 'ready after Tray approval dismisses wait modal');
     const terminal = globalThis.terminalInstance;
+    const activeSocket = socket;
+    assert(body.children.includes(shell), 'connected terminal shell lives outside dynamic endpoint tabs');
+    await nodes['[data-terminal-minimize]'].click();
+    assert.equal(shell.hidden, true, 'minimize hides the terminal shell');
+    assert.equal(dock.hidden, false, 'minimize exposes a persistent restore control');
+    assert.equal(socket, activeSocket, 'minimize preserves the WebSocket');
+    terminal.data('while-minimized');
+    assert(sentInput().includes('while-minimized'), 'input remains connected while minimized');
+    await dock.click();
+    assert.equal(shell.hidden, false, 'restore reopens the same shell');
+    assert.equal(dock.hidden, true);
+    assert.equal(globalThis.terminalInstance, terminal, 'restore preserves the same xterm instance');
     assert.equal(terminal.options.scrollback, 2000);
     assert.equal(terminal.parserHandlers[52]('ignored'), true, 'OSC 52 remains blocked');
     assert.equal(nodes['[data-terminal-copy]'].disabled, false);

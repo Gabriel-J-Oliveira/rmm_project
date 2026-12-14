@@ -2,6 +2,7 @@
     'use strict';
     const panel = document.querySelector('[data-admin-auth]');
     if (!panel) return;
+    document.body.append(panel);
 
     const form = panel.querySelector('form');
     const account = form.querySelector('[data-windows-account]');
@@ -12,6 +13,8 @@
     const submit = form.querySelector('[type=submit]');
     const authModal = panel.querySelector('[data-auth-modal]');
     const terminalModal = panel.querySelector('[data-terminal-modal]');
+    const minimize = panel.querySelector('[data-terminal-minimize]');
+    const restoreButton = panel.querySelector('[data-admin-terminal-restore]');
     const status = panel.querySelector('[data-terminal-status]');
     const indicator = panel.querySelector('[data-connection-indicator]');
     const identity = panel.querySelector('[data-identity]');
@@ -113,6 +116,17 @@
     });
     panel.querySelector('[data-cancel]').addEventListener('click', () => finish('Cancelado'));
     panel.querySelector('[data-terminal-close]').addEventListener('click', () => finish('Desconectado'));
+    minimize.addEventListener('click', () => {
+        if (!ready) return;
+        terminalModal.hidden = true;
+        restoreButton.hidden = false;
+    });
+    restoreButton.addEventListener('click', () => {
+        if (!ready) { restoreButton.hidden = true; return; }
+        terminalModal.hidden = false;
+        restoreButton.hidden = true;
+        requestAnimationFrame(() => { fit?.fit(); terminal?.focus(); });
+    });
     document.addEventListener('keydown', event => {
         if (event.key !== 'Escape') return;
         if (!menu.hidden) { event.preventDefault(); closeMenu(true); return; }
@@ -177,6 +191,8 @@
                 account.focus();
             }
         }
+        minimize.hidden = true;
+        restoreButton.hidden = true;
         terminalOutcomeHandled = true;
         submit.disabled = account.disabled = domain.disabled = password.disabled = authorizationDuration.disabled = false;
         if (!keepDialog) document.querySelector('[data-terminal-open]')?.focus();
@@ -345,6 +361,7 @@
         terminalModal.hidden = false;
         screen.hidden = false; terminal.open(screen); terminal.onData(sendInput);
         ready = true;
+        minimize.hidden = false;
         copyButton.disabled = pasteButton.disabled = executeButton.disabled = false;
         observer = new ResizeObserver(() => resize(gen)); observer.observe(screen); resize(gen);
         terminal.focus();

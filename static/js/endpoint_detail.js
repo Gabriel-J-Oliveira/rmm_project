@@ -757,16 +757,45 @@
         }).join("") + "</div>";
     }
 
-    function renderJobs(jobs, limit) {
+    function renderJobs(jobs, limit, terminalSessions) {
         const sourceRows = (jobs || []);
         const activeJob = endpointDetail && endpointDetail.activeJob ? endpointDetail.activeJob : null;
         const rows = sourceRows.filter(function (job) {
             return !activeJob || String(job.id) !== String(activeJob.id);
         }).slice(0, limit || sourceRows.length);
-        if (!rows.length && !activeJob) return emptyState("Nenhum job registrado neste endpoint", "As execuções reais aparecerão aqui quando forem solicitadas.", "list-checks");
+        const sessionRows = asArray(terminalSessions);
+        if (!rows.length && !activeJob && !sessionRows.length) return emptyState("Nenhum job registrado neste endpoint", "As execuções reais aparecerão aqui quando forem solicitadas.", "list-checks");
         const activeMarkup = activeJob ? '<section class="endpoint-active-job"><h3>Em andamento</h3>' + renderJobItem(activeJob, true) + '</section>' : "";
-        const historyMarkup = rows.length ? '<section class="endpoint-job-history">' + rows.map(function (job) { return renderJobItem(job, false); }).join("") + '</section>' : "";
+        const historyRows = rows.map(function (job) {
+            return {time: Date.parse(job.createdAt || job.created_at || 0) || 0, markup: renderJobItem(job, false)};
+        }).concat(sessionRows.map(function (item) {
+            return {time: Date.parse(item.createdAt || 0) || 0, markup: renderTerminalSessionItem(item)};
+        })).sort(function (left, right) { return right.time - left.time; }).map(function (item) { return item.markup; });
+        const historyMarkup = historyRows.length ? '<section class="endpoint-job-history">' + historyRows.join("") + '</section>' : "";
         return '<div class="endpoint-job-list">' + activeMarkup + historyMarkup + "</div>";
+    }
+
+    function renderTerminalSessionItem(item) {
+        const timeline = asArray(item.timeline).map(function (event) {
+            return '<li><time>' + escapeHtml(formatDate(event.timestamp)) + '</time><strong>' + escapeHtml(event.event || 'Evento') +
+                '</strong><span>' + escapeHtml(event.actor || 'Sistema') + '</span>' +
+                (event.reason ? '<small>' + escapeHtml(event.reason) + '</small>' : '') + '</li>';
+        }).join('');
+        const identity = item.windowsDisplayName && item.windowsDisplayName !== 'Não identificado' ?
+            item.windowsDisplayName + (item.windowsAccount && item.windowsAccount !== item.windowsDisplayName ? ' (' + item.windowsAccount + ')' : '') :
+            item.windowsAccount || 'Não identificado';
+        const technical = [item.sid ? 'SID ' + item.sid : '', item.integrity ? 'Integridade ' + item.integrity : '',
+            item.windowsSessionId != null ? 'Sessão Windows ' + item.windowsSessionId : ''].filter(Boolean).join(' · ');
+        return '<details class="endpoint-terminal-history-item"><summary><span class="endpoint-job-badge">' + escapeHtml(item.status || 'unknown') +
+            '</span><strong>Terminal ' + escapeHtml(item.modeLabel || 'remoto') + '</strong><time>' + escapeHtml(formatDate(item.createdAt)) +
+            '</time><span>' + escapeHtml(item.operator || 'Operador não identificado') + '</span></summary><div class="endpoint-terminal-history-body">' +
+            '<dl><dt>ID da sessão</dt><dd>' + escapeHtml(item.sessionId || item.id) + '</dd><dt>Machine ID</dt><dd>' + escapeHtml(item.machineId || 'Não informado') +
+            '</dd><dt>Identidade Windows</dt><dd>' + escapeHtml(identity) + '</dd>' + (technical ? '<dt>Identidade técnica</dt><dd>' + escapeHtml(technical) + '</dd>' : '') +
+            '<dt>Autenticação/consentimento</dt><dd>' + escapeHtml(item.authentication || 'Não identificado') + '</dd><dt>Conexão</dt><dd>' + escapeHtml(formatDate(item.connectedAt)) +
+            '</dd><dt>Encerramento</dt><dd>' + escapeHtml(formatDate(item.closedAt)) + ' · ' + escapeHtml(formatDuration((Number(item.durationSeconds) || 0) * 1000)) +
+            '</dd><dt>Motivo</dt><dd>' + escapeHtml(item.reason || 'Não informado') + '</dd><dt>Autorização temporária</dt><dd>' + escapeHtml(item.authorizationState || 'Não aplicável') +
+            (item.authorizationEndedAt ? ' · encerrada ' + escapeHtml(formatDate(item.authorizationEndedAt)) : '') + '</dd></dl>' +
+            (timeline ? '<ol class="endpoint-terminal-history-timeline">' + timeline + '</ol>' : '<p>Sem eventos de auditoria vinculados.</p>') + '</div></details>';
     }
 
     function latestOverviewJobs(jobs, activeJob, limit) {
@@ -996,7 +1025,7 @@
 
         setSlot("disks-body", renderDiskList(detail.disks, true));
         const overviewJobLimit = detail.activeJob ? 5 : 6;
-        setSlot("jobs-body", renderJobs(latestOverviewJobs(detail.jobs, detail.activeJob, overviewJobLimit), overviewJobLimit));
+        setSlot("jobs-body", renderJobs(latestOverviewJobs(detail.jobs, detail.activeJob, overviewJobLimit), overviewJobLimit, detail.terminal_sessions));
         setSlot("actions-body", renderQuickActions());
         setSlot("alerts-body", renderAlerts(detail.alerts, 4));
         setSlot("events-body", renderEvents(detail.events, 6, false));
@@ -1462,7 +1491,7 @@
         const content = target.querySelector("[data-endpoint-jobs-content]");
         if (content) {
             const scrollTop = scroll ? scroll.scrollTop : 0;
-            content.innerHTML = renderJobs(detail.jobs, 80);
+            content.innerHTML = renderJobs(detail.jobs, 80, detail.terminal_sessions);
             if (scroll) scroll.scrollTop = scrollTop;
         }
     }

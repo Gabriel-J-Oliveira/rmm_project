@@ -145,6 +145,7 @@ def change_assisted_grant(*, actor, endpoint_id, machine_id, action, reason,
         grant.allow_conpty = True
         grant.allow_admin_auth = False
         grant.expires_at = now + timedelta(minutes=ttl_minutes)
+        grant.inline_session_id = None
         grant.save()
         event_suffix = 'granted' if previous is None else 'renewed'
     else:
@@ -204,17 +205,30 @@ def issue_inline_assisted_grant(*, actor, endpoint_id, machine_id, ttl_minutes, 
         raise PermissionDenied('Autorização ConPTY revogada; a restauração exige o fluxo administrativo.')
     if grant and grant.allow_admin_auth:
         raise PermissionDenied('Grant misto requer revisão administrativa; nenhum modo foi alterado.')
+    if (grant and grant.inline_session_id is None and grant.allow_conpty and
+            grant.expires_at and grant.expires_at > timezone.now()):
+        AuditEvent.objects.create(event_type='terminal.conpty_inline_authorization_preserved',
+            title='Autorização ConPTY independente preservada',
+            description='independent_grant_preserved', severity=AuditEvent.SEVERITY_INFO,
+            actor_type=AuditEvent.ACTOR_USER, actor_name=actor.get_username(), endpoint=endpoint,
+            metadata={'grant_id': str(grant.pk), 'operator_id': str(operator.pk),
+                'endpoint_uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id,
+                'mode': 'conpty', 'session_id': str(session_id),
+                'authorization_source': 'independent_grant'})
+        return grant
     expires_at = timezone.now() + timedelta(minutes=ttl_minutes)
     previous_expiry = grant.expires_at.isoformat() if grant and grant.expires_at else None
     if grant is None:
         grant = TerminalAccessGrant.objects.create(operator=operator, endpoint=endpoint,
-            enabled=True, allow_conpty=True, allow_admin_auth=False, expires_at=expires_at)
+            enabled=True, allow_conpty=True, allow_admin_auth=False, expires_at=expires_at,
+            inline_session_id=session_id)
         action = 'granted'
     else:
         grant.enabled = True
         grant.allow_conpty = True
         grant.expires_at = expires_at
-        grant.save(update_fields=['enabled', 'allow_conpty', 'expires_at'])
+        grant.inline_session_id = session_id
+        grant.save(update_fields=['enabled', 'allow_conpty', 'expires_at', 'inline_session_id'])
         action = 'renewed'
     AuditEvent.objects.create(event_type=f'terminal.conpty_grant_{action}',
         title='Terminal assistido autorizado pela abertura da sessão',

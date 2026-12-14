@@ -19,6 +19,7 @@ class TerminalAccessGrant(models.Model):
     allow_conpty = models.BooleanField(default=False)
     allow_admin_auth = models.BooleanField(default=False)
     expires_at = models.DateTimeField()
+    inline_session_id = models.UUIDField(null=True, blank=True, db_index=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['operator', 'endpoint'], name='terminal_grant_operator_endpoint')]
@@ -34,6 +35,7 @@ class AdminTerminalAccessGrant(models.Model):
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='admin_terminal_grants_created')
     reason = models.CharField(max_length=500)
     approval_ref = models.CharField(max_length=200)
+    inline_session_id = models.UUIDField(null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -43,6 +45,10 @@ class AdminTerminalAccessGrant(models.Model):
 
 class TerminalSession(models.Model):
     ACTIVE = ('awaiting_consent', 'authorized', 'connecting', 'ready')
+    AUTHORIZATION_STATES = (
+        ('not_applicable', 'Not applicable'), ('pending', 'Pending'), ('active', 'Active'),
+        ('expired', 'Expired'), ('not_issued', 'Not issued'), ('independent_preserved', 'Independent grant preserved'),
+    )
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     operator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     endpoint = models.ForeignKey('AgentMachine', on_delete=models.CASCADE)
@@ -61,6 +67,10 @@ class TerminalSession(models.Model):
     identity_sid = models.CharField(max_length=184, blank=True)
     windows_session_id = models.PositiveIntegerField(null=True)
     identity_integrity = models.PositiveIntegerField(null=True)
+    windows_account_name = models.CharField(max_length=512, blank=True)
+    windows_display_name = models.CharField(max_length=256, blank=True)
+    inline_authorization_state = models.CharField(max_length=24, choices=AUTHORIZATION_STATES, default='not_applicable')
+    authorization_ended_at = models.DateTimeField(null=True, blank=True)
     transport_owner = models.CharField(max_length=36, blank=True)
     operator_ticket_hash = models.CharField(max_length=64, blank=True)
     agent_ticket_hash = models.CharField(max_length=64, blank=True)

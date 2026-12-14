@@ -3,6 +3,10 @@
     'use strict';
     const panel = document.querySelector('[data-terminal-panel]');
     if (!panel) return;
+    const shell = panel.closest('[data-terminal-shell]');
+    const dock = document.querySelector('[data-terminal-dock]');
+    const minimize = panel.querySelector('[data-terminal-minimize]');
+    const closeButton = panel.querySelector('[data-terminal-close]');
     const start = panel.querySelector('[data-terminal-start]'), stop = panel.querySelector('[data-terminal-stop]');
     const state = panel.querySelector('[data-terminal-state]'), identity = panel.querySelector('[data-terminal-identity]');
     const screen = panel.querySelector('[data-terminal-screen]'), notice = panel.querySelector('[data-terminal-notice]');
@@ -24,10 +28,43 @@
     const authorizationDismiss = panel.querySelector('[data-terminal-authorization-dismiss]');
     if (authorizationModal.parentElement !== document.body) document.body.appendChild(authorizationModal);
     let session = null, socket = null, terminal = null, fit = null, timer = null, observer = null;
+    let shellHomeMarker = null, shellPersisted = false;
     let generation = 0, sent = 0n, received = 0n, pendingBytes = 0, totalInput = 0, ready = false, noticeTimer = null, focusedMenuIndex = 0;
     let inputAt = null, enterAt = null, resizeTimer = null, lastResize = '';
     const MAX_DATA = 16384, MAX_BUFFER = 262144, MAX_PASTE_BYTES = 65536, MAX_COPY_BYTES = 262144;
     const defaultNotice = notice.textContent;
+    function persistShell() {
+        if (!shell || shellPersisted) return;
+        if (shell.parentNode !== document.body) {
+            shellHomeMarker = document.createComment('terminal-shell-home');
+            shell.parentNode?.insertBefore(shellHomeMarker, shell);
+        }
+        document.body.append(shell);
+        if (dock) document.body.append(dock);
+        shell.hidden = false;
+        shell.classList.add('is-terminal-persistent');
+        shellPersisted = true;
+    }
+    function restoreShell() {
+        if (!shellPersisted || !shell) return;
+        shell.classList.remove('is-terminal-persistent');
+        shell.hidden = false;
+        if (dock) dock.hidden = true;
+        if (shellHomeMarker?.parentNode) {
+            shellHomeMarker.parentNode.replaceChild(shell, shellHomeMarker);
+        } else {
+            shell.hidden = true;
+        }
+        shellHomeMarker = null;
+        shellPersisted = false;
+    }
+    function restoreMinimizedShell() {
+        if (!shell) return;
+        shell.hidden = false;
+        shell.open = true;
+        if (dock) dock.hidden = true;
+        requestAnimationFrame(() => { fit?.fit(); if (session) resize(generation); terminal?.focus(); });
+    }
     function restoreFocus() {
         const tasks = document.querySelector('[data-endpoint-tab-panel="tasks"]');
         if (!tasks?.hidden) start.focus();
@@ -175,7 +212,9 @@
     });
     function identify(value) {
         if (!value || value.elevated !== false || value.integrity > 8192 || /^(S-1-5-(18|19|20))$/.test(value.sid)) throw new Error('identity');
-        identity.textContent = `${value.sid} · sessão Windows ${value.windows_session_id} · não elevado`;
+        const name = typeof value.display_name === 'string' && value.display_name.trim() ? value.display_name.trim() :
+            typeof value.account_name === 'string' && value.account_name.trim() ? value.account_name.trim() : 'nome não identificado';
+        identity.textContent = `${name} · ${value.sid} · sessão Windows ${value.windows_session_id} · não elevado`;
     }
     async function request(url, value) {
         const result = await fetch(url, {method:value ? 'POST':'GET', credentials:'same-origin', cache:'no-store',
@@ -189,7 +228,7 @@
         if (beacon) navigator.sendBeacon(url, new URLSearchParams({type:'cancel',csrfmiddlewaretoken:csrf}));
         else request(url,{type:'cancel'}).catch(() => {});
     }
-    function end(label, notify=true, beacon=false) {
+    function endTerminal(label, notify=true, beacon=false) {
         generation++; ready = false; clearTimeout(timer); clearTimeout(resizeTimer);
         clearTimeout(noticeTimer); closeMenu();
         authorizationModal.hidden = true;
@@ -269,7 +308,7 @@
                         screen.hidden=false; terminal.open(screen); terminal.onData(send); ready=true;
                         copyButton.disabled = pasteButton.disabled = executeButton.disabled = false;
                         observer = new ResizeObserver(resize); observer.observe(screen); resize(); terminal.focus();
-                        show('Conectado'); notice.textContent='Acesso com consentimento local. Encerrar descarta a tela e finaliza o processo.';
+                        show('Conectado'); minimize.hidden = false; notice.textContent='Acesso com consentimento local. Encerrar descarta a tela e finaliza o processo.';
                     } else if (message.type === 'closed' || message.type === 'error') {
                         const messages = {
                             consent_denied: 'Solicitação recusada no Tray.',
@@ -363,6 +402,8 @@
     });
     async function submitAuthorization(minutes) {
         if (minutes !== null && ![15,30,60].includes(minutes)) return;
+        persistShell();
+        shell?.classList.add('is-terminal-active');
         showAuthorizationWait('Solicitando autorização...');
         const taskPanel = document.querySelector('[data-endpoint-tab-panel="tasks"]');
         if (taskPanel?.hidden) document.querySelector('[data-endpoint-tab="tasks"]')?.click();
@@ -387,10 +428,24 @@
     });
     start.addEventListener('click', openAuthorizationDialog);
     stop.addEventListener('click',() => end('Encerrado'));
+    closeButton?.addEventListener('click', () => end('Encerrado'));
+    minimize?.addEventListener('click', () => {
+        if (!session || !shell) return;
+        shell.hidden = true;
+        if (dock) dock.hidden = false;
+    });
+    dock?.addEventListener('click', restoreMinimizedShell);
+    function end(label, notify=true, beacon=false) {
+        endTerminal(label, notify, beacon);
+        if (shellPersisted) restoreShell();
+        minimize.hidden = true;
+    }
     window.addEventListener('pagehide',() => end('Encerrado',true,true));
     start.disabled=false;
     document.addEventListener('nightowl:terminal-mode-selected', event => {
         if (event.detail?.mode !== 'conpty') return;
+        persistShell();
+        shell.hidden = false;
         const disclosure = document.querySelector('[data-terminal-conpty-panel]');
         if (disclosure) disclosure.open = true;
         if (!start.disabled) start.click();
