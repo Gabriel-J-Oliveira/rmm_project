@@ -1,5 +1,11 @@
 # RC49.4 — Finalização da homologação do terminal remoto
 
+## Complemento final: Jobs e PiP administrativo (15/12/2026)
+
+A PR #120 foi integrada e implantada no SHA `0ce501e71a53b9cae2b39b951cc191deb84dc169` após 23 checks aprovados. A ausência de histórico era causada pela omissão de `terminal_sessions` na normalização do frontend. A projeção de sessões e tentativas passa a usar os cartões de Jobs e o drawer existente, sem criar jobs artificiais. No piloto, a consulta retornou 20 IDs únicos e a interface autenticada exibiu os dois modos e os detalhes.
+
+O PiP administrativo mantém o mesmo terminal e WebSocket montados na janela flutuante. O teste isolado em Chrome verificou saída enquanto minimizado, restauração e encerramento. O fluxo assistido não foi alterado. Não houve sessão real nova, alteração do agente, migration ou backup integral. O operador ainda deve confirmar o PiP administrativo no piloto.
+
 ## Escopo e estado
 
 Esta entrega corrige o fluxo visual do terminal assistido, melhora copiar/colar nos modos assistido e administrativo e acrescenta um teste Windows real de alternância entre shells. A PR #108 permanece intacta. A PR #116 é a PR documental que está sendo atualizada para incorporar a auditoria final abaixo ao handoff principal.

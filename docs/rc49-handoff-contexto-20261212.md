@@ -1,5 +1,14 @@
 # NightOwl — Handoff RC49.2 (12/12/2026)
 
+### Fechamento do terminal: histórico e PiP (15/12/2026)
+
+- PR #120 integrada na main e implantada no SHA `0ce501e71a53b9cae2b39b951cc191deb84dc169`; HEAD `0b311637924425158403b5d68aff17b02782e142`, 23/23 checks aprovados.
+- A normalização do frontend descartava `terminal_sessions` recebidas da API. O histórico de Jobs agora apresenta sessões e tentativas reais, sem AgentJobs artificiais, com detalhes e linha do tempo. O acesso à projeção continua protegido por `agents.view_auditevent`.
+- Consulta somente leitura no piloto retornou 20 registros únicos: 9 assistidos e 11 administrativos. A interface autenticada mostrou ambos em Últimos jobs e abriu o drawer de uma sessão administrativa com os metadados.
+- O administrativo agora minimiza para janela flutuante sem desmontar o terminal ou fechar o WebSocket; restaurar reutiliza a sessão. O X encerra. O teste Chrome isolado verificou saída durante a minimização, restauração e fechamento, sem sessão real adicional.
+- `manage.py check` passou, `migrate --plan` não apontou operações, collectstatic publicou 3 arquivos. Backend, relay, Nginx e PostgreSQL ativos; assets conferidos e JS servido com HTTP 200. Sem nova versão de agente, migration, backup ou alteração de grants. PR #108 preservada.
+- A homologação humana curta do PiP administrativo no piloto permanece a cargo do operador; não foi aberta sessão de produção nesta validação.
+
 > **RC49.5: GO para homologação humana (15/12/2026).** O piloto foi atualizado e a release repausada com escopo exclusivo. O NO-GO de isolamento abaixo é histórico e foi resolvido pelo grupo `RC49-PILOT`.
 
 ### RC49.5: atualização individual concluída
