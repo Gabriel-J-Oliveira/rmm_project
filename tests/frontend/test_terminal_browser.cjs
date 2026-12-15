@@ -8,7 +8,9 @@ let phase='launch';
     const browser=await launchChrome();
     const cdp=browser.cdp;
     try {
+        phase='chrome_target_create';
         const {targetId}=await cdp.call('Target.createTarget',{url:'about:blank'});
+        phase='chrome_target_attach';
         const {sessionId}=await cdp.call('Target.attachToTarget',{targetId,flatten:true});
         const call=(method,params)=>cdp.call(method,params,sessionId);
         async function evaluate(expression) {
@@ -24,6 +26,7 @@ let phase='launch';
             while(Date.now()<deadline) {if(await evaluate(expression)) return;await sleep(10);}
             throw new Error('browser_condition_timeout');
         }
+        phase='chrome_session_enable';
         await call('Page.enable');await call('Network.enable');await call('Runtime.enable');
         await cdp.call('Target.activateTarget',{targetId});await call('Page.bringToFront');
         await call('Network.setCacheDisabled',{cacheDisabled:true});
@@ -60,19 +63,23 @@ let phase='launch';
         phase='continuity_command_input';
         const sessionBeforeMinimize=await evaluate(`window.__terminalMetrics.find(m=>m.stage==='request_to_authorized')?.session_id`);
         await evaluate(`document.querySelector('[data-terminal-screen] .xterm-helper-textarea').focus()`);
-        await call('Input.insertText',{text:`Start-Sleep -Seconds 3;[Console]::WriteLine('CONT_'+'LATE')`});
+        await call('Input.insertText',{text:`[Console]::WriteLine('CONT_'+'START');Start-Sleep -Seconds 3;[Console]::WriteLine('CONT_'+'LATE')`});
         await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,text:'\r'});
         await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
-        await sleep(350);
+        phase='continuity_wait_for_command_start';
+        await until(`(${text}).includes('CONT_START')`,15000);
+        assert(!(await evaluate(`(${text}).includes('CONT_LATE')`)), 'delayed output must not precede the minimize step');
         phase='continuity_tab_switch_and_minimize';
         await evaluate(`document.querySelector('[data-endpoint-tab="inventory"]').click()`);
         await evaluate(`document.querySelector('[data-terminal-minimize]').click()`);
-        await sleep(3500); // Let the already-running command finish while the terminal UI is minimized.
+        phase='continuity_wait_while_minimized';
+        await until(`document.querySelector('[data-terminal-shell]').hidden && document.querySelector('[data-terminal-state]').textContent==='Conectado'`);
+        await sleep(3500); // Allow the command to finish while the xterm DOM is hidden.
         phase='continuity_restore_after_command';
         assert(await evaluate(`document.querySelector('[data-terminal-shell]').hidden && !document.querySelector('[data-terminal-dock]').hidden`));
         assert.equal(await evaluate(`document.querySelector('[data-terminal-state]').textContent`),'Conectado');
         await evaluate(`document.querySelector('[data-terminal-dock]').click()`);
-        await until(`(${text}).includes('CONT_LATE')`);
+        await until(`!document.querySelector('[data-terminal-shell]').hidden && document.querySelector('[data-terminal-dock]').hidden && (${text}).includes('CONT_LATE')`);
         assert.equal(await evaluate(`document.querySelector('[data-terminal-state]').textContent`),'Conectado');
         assert.equal(await evaluate(`window.__terminalMetrics.find(m=>m.stage==='request_to_authorized')?.session_id`),sessionBeforeMinimize,
             'minimize and internal-tab change preserve the same terminal session');
@@ -157,4 +164,5 @@ let phase='launch';
         await browser.cleanup();
     }
 })().catch(error=>{console.log('TERMINAL_BROWSER_FAILURE='+JSON.stringify({phase,error_type:error.name,
-    code:['browser_evaluation_failed','cdp_command_failed','browser_condition_timeout','cdp_timeout'].includes(error.message)?error.message:'assertion'}));process.exitCode=1;});
+    code:['browser_evaluation_failed','cdp_command_failed','browser_condition_timeout','cdp_timeout'].includes(error.message)?error.message:'assertion',
+    method:typeof error.method==='string'?error.method:''}));process.exitCode=1;});
