@@ -1,5 +1,14 @@
 # NightOwl — Handoff RC49.2 (12/12/2026)
 
+> **RC49.5: GO para homologação humana (15/12/2026).** O piloto foi atualizado e a release repausada com escopo exclusivo. O NO-GO de isolamento abaixo é histórico e foi resolvido pelo grupo `RC49-PILOT`.
+
+### RC49.5: atualização individual concluída
+
+- Grupo `RC49-PILOT` (`rc49-pilot`) criado e associado somente ao UUID `c97045f2-35ff-48f1-afa5-095173fbb3dd`, Machine ID `1eca4af2-4950-4a2d-9b9f-fa7010a62464`. Os demais grupos e a política do endpoint foram preservados. A alteração de política e a restrição da release constam na auditoria.
+- Antes da despausa, o avaliador oficial confirmou 1 elegível manual (piloto) e 0 automáticos. A release foi despausada com rollout 0% e não obrigatória; o job `22592a75-0a54-4482-960b-6807fe2b62c4` concluiu com exit code 0 às 13:20:27Z. A repausa foi auditada às 13:20:34Z.
+- Heartbeat de 13:23:56Z confirmou agente e updater `0.1.1.0-rc49.5`, mesma identidade, online e capabilities `remote_terminal_transport:1`, `remote_terminal_admin_auth:1` e `remote_terminal_conpty:1`. Há um único agente e um único updater nessa versão; o único job da release foi o do piloto.
+- Estado final: `paused`, rollout 0%, `mandatory=False`, `allowed_groups` somente `rc49-pilot`. Nenhuma sessão de terminal foi aberta. Homologação funcional humana pendente.
+
 > **RC49.5, 15/12/2026: NO-GO para despausa.** A consulta de isolamento encontrou dois endpoints elegíveis para atualização manual, incluindo o piloto. A release não possui grupos de destino restritivos.
 
 ### RC49.5: verificacao de isolamento (15/12/2026)
