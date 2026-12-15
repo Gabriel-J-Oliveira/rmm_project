@@ -459,6 +459,7 @@
                 raw: patches
             } : null,
             events: asArray(payload.events).filter(function (item) { return item && typeof item === "object"; }),
+            terminal_sessions: asArray(payload.terminal_sessions).filter(function (item) { return item && typeof item === "object"; }),
             jobs: asArray(payload.jobs).filter(function (item) { return item && typeof item === "object"; }).map(function (event) {
                 if (event.type || event.status || event.createdAt) {
                     event.progress = jobProgress(event);
@@ -770,12 +771,29 @@
             return {time: Date.parse(job.createdAt || job.created_at || 0) || 0, markup: renderJobItem(job, false)};
         }).concat(sessionRows.map(function (item) {
             return {time: Date.parse(item.createdAt || 0) || 0, markup: renderTerminalSessionItem(item)};
-        })).sort(function (left, right) { return right.time - left.time; }).map(function (item) { return item.markup; });
+        })).sort(function (left, right) { return right.time - left.time; })
+            .slice(0, limit || undefined).map(function (item) { return item.markup; });
         const historyMarkup = historyRows.length ? '<section class="endpoint-job-history">' + historyRows.join("") + '</section>' : "";
         return '<div class="endpoint-job-list">' + activeMarkup + historyMarkup + "</div>";
     }
 
     function renderTerminalSessionItem(item) {
+        return '<article class="endpoint-job-item endpoint-job-item-' + escapeHtml(item.badgeStatus || 'failed') + '">' +
+            '<div class="endpoint-job-card-content"><div class="endpoint-job-card-heading">' +
+            jobBadge(item.badgeStatus || 'failed', item.statusLabel || item.status) +
+            '<span class="job-type-chip">' + icon("terminal") + 'Terminal ' + escapeHtml(item.modeLabel || 'remoto') + '</span></div>' +
+            '<div class="endpoint-job-card-meta"><time>' + escapeHtml(formatDate(item.createdAt)) + '</time><span>' +
+            escapeHtml(item.operator || 'Operador não identificado') + '</span><span>' +
+            escapeHtml(formatDuration((Number(item.durationSeconds) || 0) * 1000)) + '</span></div></div>' +
+            '<div class="endpoint-job-actions"><button class="endpoint-job-action-button" type="button" data-open-terminal-session="' +
+            escapeHtml(item.sessionId || item.id) + '">Detalhes</button></div></article>';
+    }
+
+    function openTerminalSessionDrawer(id) {
+        const item = asArray(endpointDetail && endpointDetail.terminal_sessions).find(function (row) {
+            return String(row.sessionId || row.id) === String(id);
+        });
+        if (!item) return;
         const timeline = asArray(item.timeline).map(function (event) {
             return '<li><time>' + escapeHtml(formatDate(event.timestamp)) + '</time><strong>' + escapeHtml(event.event || 'Evento') +
                 '</strong><span>' + escapeHtml(event.actor || 'Sistema') + '</span>' +
@@ -786,16 +804,16 @@
             item.windowsAccount || 'Não identificado';
         const technical = [item.sid ? 'SID ' + item.sid : '', item.integrity ? 'Integridade ' + item.integrity : '',
             item.windowsSessionId != null ? 'Sessão Windows ' + item.windowsSessionId : ''].filter(Boolean).join(' · ');
-        return '<details class="endpoint-terminal-history-item"><summary><span class="endpoint-job-badge">' + escapeHtml(item.status || 'unknown') +
-            '</span><strong>Terminal ' + escapeHtml(item.modeLabel || 'remoto') + '</strong><time>' + escapeHtml(formatDate(item.createdAt)) +
-            '</time><span>' + escapeHtml(item.operator || 'Operador não identificado') + '</span></summary><div class="endpoint-terminal-history-body">' +
-            '<dl><dt>ID da sessão</dt><dd>' + escapeHtml(item.sessionId || item.id) + '</dd><dt>Machine ID</dt><dd>' + escapeHtml(item.machineId || 'Não informado') +
+        const body = '<section class="endpoint-terminal-history-body">' +
+            '<dl><dt>Operador NightOwl</dt><dd>' + escapeHtml(item.operator || 'Não identificado') + '</dd><dt>Solicitação</dt><dd>' + escapeHtml(formatDate(item.createdAt)) +
+            '</dd><dt>ID da sessão</dt><dd>' + escapeHtml(item.sessionId || item.id) + '</dd><dt>Machine ID</dt><dd>' + escapeHtml(item.machineId || 'Não informado') +
             '</dd><dt>Identidade Windows</dt><dd>' + escapeHtml(identity) + '</dd>' + (technical ? '<dt>Identidade técnica</dt><dd>' + escapeHtml(technical) + '</dd>' : '') +
             '<dt>Autenticação/consentimento</dt><dd>' + escapeHtml(item.authentication || 'Não identificado') + '</dd><dt>Conexão</dt><dd>' + escapeHtml(formatDate(item.connectedAt)) +
             '</dd><dt>Encerramento</dt><dd>' + escapeHtml(formatDate(item.closedAt)) + ' · ' + escapeHtml(formatDuration((Number(item.durationSeconds) || 0) * 1000)) +
             '</dd><dt>Motivo</dt><dd>' + escapeHtml(item.reason || 'Não informado') + '</dd><dt>Autorização temporária</dt><dd>' + escapeHtml(item.authorizationState || 'Não aplicável') +
             (item.authorizationEndedAt ? ' · encerrada ' + escapeHtml(formatDate(item.authorizationEndedAt)) : '') + '</dd></dl>' +
-            (timeline ? '<ol class="endpoint-terminal-history-timeline">' + timeline + '</ol>' : '<p>Sem eventos de auditoria vinculados.</p>') + '</div></details>';
+            '<h3>Linha do tempo</h3>' + (timeline ? '<ol class="endpoint-terminal-history-timeline">' + timeline + '</ol>' : '<p>Sem eventos de auditoria vinculados.</p>') + '</section>';
+        openDrawer("Terminal", "Terminal " + (item.modeLabel || 'remoto'), item.statusLabel || item.status, body);
     }
 
     function latestOverviewJobs(jobs, activeJob, limit) {
@@ -3143,6 +3161,12 @@
             return;
         }
 
+        const terminalOpen = event.target.closest("[data-open-terminal-session]");
+        if (terminalOpen) {
+            openTerminalSessionDrawer(terminalOpen.dataset.openTerminalSession);
+            return;
+        }
+
         const jobOpen = event.target.closest("[data-open-job]");
         if (jobOpen) {
             openJobDrawer(jobOpen.dataset.openJob);
@@ -3186,7 +3210,7 @@
         if (!event.target.closest(".endpoint-remote-menu")) {
             root.querySelectorAll(".endpoint-remote-popover").forEach(function (item) { item.hidden = true; });
         }
-        if (drawer && drawer.classList.contains("is-open") && !event.target.closest("[data-endpoint-drawer]") && !event.target.closest("[data-open-event]") && !event.target.closest("[data-open-job]")) {
+        if (drawer && drawer.classList.contains("is-open") && !event.target.closest("[data-endpoint-drawer]") && !event.target.closest("[data-open-event]") && !event.target.closest("[data-open-job]") && !event.target.closest("[data-open-terminal-session]")) {
             closeDrawer();
         }
     });
