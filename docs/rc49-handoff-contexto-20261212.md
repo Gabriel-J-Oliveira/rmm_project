@@ -1,5 +1,13 @@
 # NightOwl — Handoff RC49.2 (12/12/2026)
 
+> **RC49.5, 15/12/2026: NO-GO para despausa.** A consulta de isolamento encontrou dois endpoints elegíveis para atualização manual, incluindo o piloto. A release não possui grupos de destino restritivos.
+
+### RC49.5: verificacao de isolamento (15/12/2026)
+
+- Consulta somente leitura: release `0.1.1.0-rc49.5` em `development`, `paused`, rollout 0%, nao obrigatoria, sem grupos de destino (`allowed_groups` vazio). Nenhuma campanha da release e nenhum job `update_agent` ativo.
+- O piloto UUID `c97045f2-35ff-48f1-afa5-095173fbb3dd`, Machine ID `1eca4af2-4950-4a2d-9b9f-fa7010a62464`, ainda reportava RC49.3. O avaliador oficial, com a release publicada apenas em memoria, retornou `eligible` para dois endpoints ativos no canal development, incluindo o piloto.
+- Rollout 0% nao restringe a selecao manual explicita. Como o outro endpoint tambem seria elegivel, a despausa global nao garante isolamento. A release nao foi despausada e nenhum job foi criado. A homologacao humana da RC49.5 permanece NO-GO ate existir um escopo exclusivo verificavel pelo mecanismo autorizado.
+
 > Ponto de entrada atual para novos chats e Codex. Substitui como fotografia de andamento os handoffs de 27/11, que permanecem históricos. Não é autorização automática para alterações operacionais.
 > GitHub verificado em 12/12/2026: main funcional `b7f28df39d3eb8cf309abbfba2f1af3ef9763326`, merge da #114. Commits documentais posteriores não significam deploy. Estado operacional abaixo provém dos retornos do Codex e dos testes humanos; não foi inspecionado diretamente nesta atualização.
 
