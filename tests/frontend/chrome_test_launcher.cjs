@@ -3,7 +3,7 @@ const {spawn,execFileSync}=require('node:child_process');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 class CDP {
     constructor(ws) { this.ws=ws;this.id=0;this.pending=new Map();ws.addEventListener('message',event=>{const m=JSON.parse(event.data);if(m.id && this.pending.has(m.id)){const p=this.pending.get(m.id);this.pending.delete(m.id);clearTimeout(p.timer);m.error?p.reject(new Error('cdp_command_failed')):p.resolve(m.result);}}); }
-    call(method,params={},sessionId) {const id=++this.id;return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.pending.delete(id);reject(new Error('cdp_timeout'));},10000);this.pending.set(id,{resolve,reject,timer});this.ws.send(JSON.stringify({id,method,params,...(sessionId?{sessionId}:{})}));});}
+    call(method,params={},sessionId) {const id=++this.id;return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.pending.delete(id);const error=new Error('cdp_timeout');error.method=method;reject(error);},20000);this.pending.set(id,{resolve,reject,timer});this.ws.send(JSON.stringify({id,method,params,...(sessionId?{sessionId}:{})}));});}
 }
 function countProfileProcesses(profile) {
     const script="@(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" -ErrorAction Stop | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:NIGHTOWL_DIAG_PROFILE) }).Count | ConvertTo-Json -Compress";
@@ -49,6 +49,7 @@ async function launchChrome({missing=false}={}) {
     } catch(error) {
         const allowed=['chrome_not_configured','chrome_not_found','spawn_failed','port_unavailable','cdp_endpoint_invalid','cdp_connect_failed','cdp_process_mismatch','cdp_version_invalid','cdp_timeout','cdp_command_failed'];
         result.error=allowed.includes(error.message)?error.message:'launch_failed';
+        if(error.method) result.method=error.method;
         console.log('CHROME_CDP_LAUNCH='+JSON.stringify(result));
         await cleanup();throw new Error(result.error);
     }
