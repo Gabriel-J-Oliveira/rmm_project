@@ -564,6 +564,38 @@ class InlineTerminalAuthorizationTests(TestCase):
         with self.assertRaises(PermissionError):
             sessions.mark_ready(info['session_id'], {**process_identity, 'windows_session_id':3})
 
+    def test_terminal_history_distinguishes_outcomes_and_deduplicates_attempts(self):
+        from dashboard.views import _terminal_session_audit_projection
+        import uuid
+
+        self.operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents', codename='view_auditevent'))
+        cases = [
+            ('admin_auth', 'closed', 'operator_closed', 'succeeded', 'Encerrado'),
+            ('conpty', 'closed', 'operator_closed', '', 'Encerrado'),
+            ('conpty', 'cancelled', 'operator_cancelled', '', 'Cancelado'),
+            ('conpty', 'cancelled', 'consent_denied', '', 'Recusado'),
+            ('conpty', 'expired', 'consent_expired', '', 'Expirado'),
+            ('admin_auth', 'cancelled', 'credentials_rejected', 'rejected', 'Falha de autenticação'),
+            ('admin_auth', 'closed', 'unsupported_control', 'succeeded', 'Falha'),
+        ]
+        for mode, status, reason, auth, expected in cases:
+            session = TerminalSession.objects.create(endpoint=self.machine, operator=self.operator,
+                machine_id=self.machine.machine_id, agent_identity='test', mode=mode, status=status,
+                reason=reason, admin_auth_attempt_status=auth, expires_at=timezone.now() + timedelta(minutes=15),
+                closed_at=timezone.now())
+            if expected == 'Encerrado':
+                AuditEvent.objects.create(endpoint=self.machine, event_type='terminal.ready', title='Ready',
+                    metadata={'session_id': str(session.pk)})
+        attempt = str(uuid.uuid4())
+        for _ in range(2):
+            AuditEvent.objects.create(endpoint=self.machine, event_type='terminal.rejected', title='Rejected',
+                description='authorization_denied', metadata={'attempt_id': attempt, 'mode': 'conpty'})
+        rows = _terminal_session_audit_projection(self.machine, self.operator)
+        self.assertCountEqual([row['statusLabel'] for row in rows], [case[-1] for case in cases] + ['Recusado'])
+        self.assertEqual(sum(row['sessionId'] == attempt for row in rows), 1)
+        self.assertEqual(len({row['sessionId'] for row in rows}), len(rows))
+        self.assertNotIn('password', json.dumps(rows).lower())
+
     def test_endpoint_jobs_history_projects_real_terminal_and_rejected_attempts_only_for_audit_viewers(self):
         self.client.force_login(self.operator)
         request_url = reverse('terminal-session-request', args=[self.machine.pk])

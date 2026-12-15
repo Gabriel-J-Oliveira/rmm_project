@@ -12,7 +12,7 @@
 {% if winrm_observability_available %}<link rel="stylesheet" href="{% static 'css/endpoint_winrm.css' %}">{% endif %}
 {% if terminal_available or terminal_admin_auth_available %}
 <link rel="stylesheet" href="{% static 'vendor/xterm/xterm.css' %}">
-<link rel="stylesheet" href="{% static 'css/endpoint_terminal.css' %}?v=rc49-4-terminal-1">
+<link rel="stylesheet" href="{% static 'css/endpoint_terminal.css' %}?v=rc49-terminal-history-pip-1">
 {% endif %}
 <link rel="stylesheet" href="{% static 'css/endpoint_detail_refinement.css' %}?v=rc47-05-04b-2">
 <link rel="stylesheet" href="{% static 'css/endpoint_printer_inventory.css' %}?v=rc49-08a-1">
@@ -578,7 +578,7 @@
 <script src="{% static 'vendor/xterm/addon-fit.js' %}"></script>
 {% endif %}
 {% if terminal_admin_auth_available %}
-<script src="{% static 'js/terminal_admin_auth.js' %}?v=rc49-5-session-continuity-1"></script>
+<script src="{% static 'js/terminal_admin_auth.js' %}?v=rc49-terminal-history-pip-1"></script>
 {% endif %}
 {% if terminal_available %}
 <script src="{% static 'js/endpoint_terminal.js' %}?v=rc49-5-session-continuity-1"></script>
@@ -590,7 +590,7 @@
 <script src="{% static 'js/native_action_form.js' %}"></script>
 <script src="{% static 'js/approved_script_forms.js' %}?v=rc49-04g-1"></script>
 <script src="{% static 'js/install_batch_client.js' %}?v=rc49-01b-removal-2"></script>
-<script src="{% static 'js/endpoint_detail.js' %}?v=rc47-04b-endpoint-policies-2-service-controls-1-rc49-downgrade-1-rc49-removal-2"></script>
+<script src="{% static 'js/endpoint_detail.js' %}?v=rc49-terminal-history-pip-1"></script>
 <script src="{% static 'js/endpoint_services.js' %}?v=services-v3-r48-1"></script>
 <script src="{% static 'js/endpoint_windows_update.js' %}?v=rc49-04c-1"></script>
 <script src="{% static 'js/endpoint_disk_cleanup.js' %}?v=rc49-04d-1"></script>
