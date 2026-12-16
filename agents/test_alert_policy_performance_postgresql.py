@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import random
+from statistics import median
 import time
 import tracemalloc
 from datetime import timedelta
@@ -120,48 +121,62 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                         decisions[endpoint.pk] = _decisions(endpoint, [rule], now)
                 return totals['rows'], totals['logical_bytes'], decisions
 
-            gc.collect()
-            tracemalloc.start()
-            started = time.perf_counter()
-            baseline_query_counter = QueryCounter()
-            with connection.execute_wrapper(baseline_query_counter):
-                baseline_rows, baseline_bytes, baseline_decisions = baseline_sweep()
-            baseline_seconds = time.perf_counter() - started
-            baseline_queries = baseline_query_counter.count
-            _, baseline_peak = tracemalloc.get_traced_memory()
-            tracemalloc.stop()
+            def measure(sweep):
+                gc.collect()
+                tracemalloc.start()
+                query_counter = QueryCounter()
+                started = time.perf_counter()
+                try:
+                    with connection.execute_wrapper(query_counter):
+                        rows_read, logical_bytes, decisions = sweep()
+                    seconds = time.perf_counter() - started
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                return {
+                    'seconds': seconds, 'queries': query_counter.count,
+                    'rows': rows_read, 'logical_payload_bytes': logical_bytes,
+                    'peak_python_bytes': peak, 'decisions': decisions,
+                }
 
-            gc.collect()
-            tracemalloc.start()
-            started = time.perf_counter()
-            optimized_query_counter = QueryCounter()
-            with connection.execute_wrapper(optimized_query_counter):
-                optimized_rows, optimized_bytes, optimized_decisions = optimized_sweep()
-            optimized_seconds = time.perf_counter() - started
-            optimized_queries = optimized_query_counter.count
-            _, optimized_peak = tracemalloc.get_traced_memory()
-            tracemalloc.stop()
+            baseline_samples, optimized_samples = [], []
+            for iteration in range(3):
+                measured = [measure(baseline_sweep), measure(optimized_sweep)]
+                if iteration % 2:
+                    measured.reverse()
+                baseline, optimized = measured if iteration % 2 == 0 else (measured[1], measured[0])
+                baseline_samples.append(baseline)
+                optimized_samples.append(optimized)
+                self.assertEqual(baseline['decisions'], optimized['decisions'])
+            self.assertTrue(all(
+                firing for firing, _current in baseline_samples[0]['decisions'].values()
+            ))
+            self.assertLess(optimized_samples[0]['rows'], baseline_samples[0]['rows'])
+            self.assertLess(
+                optimized_samples[0]['logical_payload_bytes'],
+                baseline_samples[0]['logical_payload_bytes'],
+            )
 
-            self.assertEqual(baseline_decisions, optimized_decisions)
-            self.assertTrue(all(firing for firing, _current in baseline_decisions.values()))
-            self.assertLess(optimized_rows, baseline_rows)
-            self.assertLess(optimized_bytes, baseline_bytes)
+            def benchmark_summary(samples):
+                result = {}
+                for key in ('seconds', 'queries', 'rows', 'logical_payload_bytes', 'peak_python_bytes'):
+                    result[key] = round(median(sample[key] for sample in samples), 3) if key == 'seconds' else int(
+                        median(sample[key] for sample in samples)
+                    )
+                return result
+
+            baseline_summary = benchmark_summary(baseline_samples)
+            optimized_summary = benchmark_summary(optimized_samples)
             print('ALERT_POLICY_BENCHMARK=' + json.dumps({
                 'database': connection.vendor,
                 'endpoints': endpoint_count,
                 'snapshots_per_endpoint': 48,
                 'duration_minutes': rule.duration_minutes,
                 'max_age_minutes': rule.max_age_minutes,
-                'baseline': {
-                    'seconds': round(baseline_seconds, 3), 'queries': baseline_queries,
-                    'rows': baseline_rows, 'logical_payload_bytes': baseline_bytes,
-                    'peak_python_bytes': baseline_peak,
-                },
-                'optimized': {
-                    'seconds': round(optimized_seconds, 3), 'queries': optimized_queries,
-                    'rows': optimized_rows, 'logical_payload_bytes': optimized_bytes,
-                    'peak_python_bytes': optimized_peak,
-                },
+                'repetitions': 3,
+                'reported_statistic': 'median',
+                'baseline': baseline_summary,
+                'optimized': optimized_summary,
                 'decision_equivalence': True,
             }, sort_keys=True))
 
