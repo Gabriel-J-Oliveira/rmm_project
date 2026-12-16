@@ -3211,21 +3211,32 @@ def _terminal_session_audit_projection(endpoint, user, limit=20):
     sessions = list(TerminalSession.objects.filter(endpoint=endpoint)
         .select_related('operator').order_by('-created_at')[:limit])
     session_ids = [str(session.pk) for session in sessions]
-    events = list(AuditEvent.objects.filter(endpoint=endpoint, event_type__startswith='terminal.')
-        .order_by('-created_at')[:400])
+    terminal_events = AuditEvent.objects.filter(endpoint=endpoint, event_type__startswith='terminal.')
+    events = list(terminal_events.filter(
+        Q(metadata__session_id__in=session_ids) | Q(metadata__attempt_id__in=session_ids)
+    ).order_by('-created_at'))
+    events.extend(terminal_events.filter(event_type='terminal.rejected')
+        .order_by('-created_at')[:limit])
     timeline_by_session = {}
     rejected = []
+    seen_events = set()
+    seen_attempts = set(session_ids)
     safe_reason = re.compile(r'^[a-zA-Z0-9_.:-]{1,80}$')
     for event in events:
+        if event.pk in seen_events:
+            continue
+        seen_events.add(event.pk)
         metadata = event.metadata if isinstance(event.metadata, dict) else {}
         session_id = str(metadata.get('session_id') or metadata.get('attempt_id') or '')
-        if event.event_type == 'terminal.rejected' and session_id and session_id not in session_ids:
+        if event.event_type == 'terminal.rejected' and session_id and session_id not in seen_attempts:
+            seen_attempts.add(session_id)
             rejected.append({
                 'id': session_id, 'sessionId': session_id, 'endpointId': str(endpoint.pk),
                 'machineId': str(endpoint.machine_id or ''), 'operator': event.actor_name or 'Não identificado',
                 'mode': metadata.get('mode') if metadata.get('mode') in ('conpty', 'admin_auth') else 'unknown',
                 'modeLabel': {'conpty': 'Assistido', 'admin_auth': 'Administrativo'}.get(metadata.get('mode'), 'Não identificado'),
                 'status': 'rejected', 'reason': event.description if safe_reason.fullmatch(event.description or '') else 'authorization_denied',
+                'statusLabel': 'Recusado', 'badgeStatus': 'failed',
                 'createdAt': _iso_or_none(event.created_at), 'connectedAt': None, 'closedAt': _iso_or_none(event.created_at),
                 'durationSeconds': 0, 'windowsAccount': 'Não identificado', 'windowsDisplayName': 'Não identificado',
                 'sid': '', 'integrity': None, 'authentication': 'Não concluída',
@@ -3272,11 +3283,26 @@ def _terminal_session_audit_projection(endpoint, user, limit=20):
                 duration = max(0, int((session.closed_at - parse_datetime(ready_time)).total_seconds()))
             except (TypeError, ValueError):
                 duration = 0
+        reason = session.reason or ''
+        if session.mode == 'admin_auth' and session.admin_auth_attempt_status == 'rejected':
+            status_label, badge_status = 'Falha de autenticação', 'failed'
+        elif reason in ('consent_denied', 'authorization_denied'):
+            status_label, badge_status = 'Recusado', 'failed'
+        elif session.status == 'expired':
+            status_label, badge_status = 'Expirado', 'failed'
+        elif session.status == 'cancelled':
+            status_label, badge_status = 'Cancelado', 'cancelled'
+        elif session.status == 'closed':
+            normal = reason in ('', 'operator_closed', 'disconnected') and bool(ready_time)
+            status_label, badge_status = ('Encerrado', 'completed') if normal else ('Falha', 'failed')
+        else:
+            status_label, badge_status = 'Em andamento', 'running'
         rows.append({
             'id': str(session.pk), 'sessionId': str(session.pk), 'endpointId': str(endpoint.pk),
             'machineId': session.machine_id, 'operator': session.operator.get_username(),
             'mode': session.mode, 'modeLabel': 'Administrativo' if session.mode == 'admin_auth' else 'Assistido' if session.mode == 'conpty' else 'Não identificado',
             'status': session.status, 'reason': session.reason or '', 'createdAt': _iso_or_none(session.created_at),
+            'statusLabel': status_label, 'badgeStatus': badge_status,
             'connectedAt': connected_at, 'closedAt': _iso_or_none(session.closed_at), 'durationSeconds': duration,
             'windowsAccount': session.windows_account_name or 'Não identificado',
             'windowsDisplayName': session.windows_display_name or 'Não identificado',

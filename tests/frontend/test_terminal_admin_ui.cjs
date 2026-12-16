@@ -6,7 +6,9 @@ class Element {
     constructor() {
         this.hidden = false; this.value = ''; this.textContent = ''; this.children = []; this.listeners = {};
         this.dataset = {}; this.style = {}; this.disabled = false; this.offsetWidth = 190; this.offsetHeight = 120;
-        this.classList = {toggle(){}};
+        const classes = new Set();
+        this.classList = {toggle(name) { if (classes.has(name)) { classes.delete(name); return false; } classes.add(name); return true; },
+            remove(name) { classes.delete(name); }, contains(name) { return classes.has(name); }};
     }
     addEventListener(name, fn) { this.listeners[name] = fn; }
     click() { this.listeners.click?.({preventDefault(){}}); }
@@ -75,7 +77,7 @@ class Term {
     resize() {}
     focus() {}
     dispose() { this.disposed = true; }
-    write() {}
+    write(data, callback) { this.lastWrite = data; callback?.(); }
     getSelection() { return this.selection ?? 'diagnostic output'; }
     paste(value) { this.lastPaste = value; }
 }
@@ -175,13 +177,18 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
     assert.equal(nodes['[data-terminal-modal]'].hidden, false);
     const activeSocket = ws, activeTerminal = terminalInstance;
     nodes['[data-terminal-minimize]'].click();
-    assert.equal(nodes['[data-terminal-modal]'].hidden, true, 'minimizing hides the same terminal window');
-    assert.equal(nodes['[data-admin-terminal-restore]'].hidden, false, 'persistent restore control is shown');
+    assert.equal(nodes['[data-terminal-modal]'].hidden, false, 'floating terminal remains mounted');
+    assert(nodes['[data-terminal-modal]'].classList.contains('is-terminal-minimized'));
+    assert.equal(nodes['[data-terminal-dialog]']['aria-modal'], 'false');
     assert.equal(ws, activeSocket, 'minimize leaves the authenticated WebSocket alive');
     assert.equal(terminalInstance, activeTerminal, 'minimize keeps the same xterm process view');
-    nodes['[data-admin-terminal-restore]'].click();
+    const frame = new Uint8Array(10); frame[0] = 1; frame[8] = 1; frame[9] = 65;
+    ws.onmessage({data: frame.buffer});
+    assert.equal(activeTerminal.lastWrite[0], 65, 'output continues while minimized');
+    nodes['[data-terminal-minimize]'].click();
     assert.equal(nodes['[data-terminal-modal]'].hidden, false, 'restore returns the same terminal window');
-    assert.equal(nodes['[data-admin-terminal-restore]'].hidden, true);
+    assert.equal(nodes['[data-terminal-modal]'].classList.contains('is-terminal-minimized'), false);
+    assert.equal(nodes['[data-terminal-dialog]']['aria-modal'], 'true');
     assert(!JSON.stringify(events.map(event => event.detail)).includes('synthetic-secret'));
     assert(!JSON.stringify(events.map(event => event.detail)).includes('LAB'));
     assert(!JSON.stringify(events.map(event => event.detail)).includes('Admin'));
