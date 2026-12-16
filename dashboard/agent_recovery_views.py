@@ -10,7 +10,10 @@ from django.views.decorators.http import require_POST, require_GET
 from django.utils import timezone
 
 from agents.models import AgentMachine, AgentJob
-from dashboard.agent_recovery import diagnose_agent, recover_offline_agent
+from dashboard.agent_recovery import (
+    diagnose_agent, recover_offline_agent, recovery_heartbeat_confirmed,
+    recovery_requires_reconciliation,
+)
 from dashboard.remote_install import InstallFailure
 from dashboard.remote_install_preflight import ProbeFailure
 from dashboard.remote_install_batch_views import _body
@@ -138,23 +141,26 @@ def recovery_status(request, pk):
     latest_diagnostic = RemoteInstallJob.objects.filter(
         endpoint=machine, diagnostics__operation='agent_diagnostic'
     ).order_by('-created_at').first()
+    reconciliation_required = recovery_requires_reconciliation(machine)
     can_recover = bool(request.is_secure() and machine.is_active and not machine.has_terminal_lifecycle and
         machine.status == AgentMachine.STATUS_OFFLINE and machine.machine_id and machine.agent_token_hash and
         machine.agent_version and machine.fqdn and machine.last_seen_at and
         machine.last_seen_at < timezone.now() - timedelta(minutes=5) and
         re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,254}', machine.machine_id) and
         AgentMachine.objects.filter(machine_id__iexact=machine.machine_id).count() == 1 and
-        not RemoteInstallJob.objects.filter(active_slot='global').exists())
+        not RemoteInstallJob.objects.filter(active_slot='global').exists() and not reconciliation_required)
     operation = None
     if latest:
         latest_diagnostics = latest.diagnostics if isinstance(latest.diagnostics, dict) else {}
+        heartbeat_confirmed = (latest_diagnostics.get('heartbeat_confirmed') is True or
+                               recovery_heartbeat_confirmed(machine, latest))
         code = latest.error_code if re.fullmatch(r'[A-Z0-9_]{0,64}', latest.error_code or '') else 'RECOVERY_FAILED'
         operation = {'id': str(latest.pk), 'status': latest.status, 'stage': latest.stage,
             'error_code': code, 'started_at': latest.started_at.isoformat() if latest.started_at else None,
             'finished_at': latest.finished_at.isoformat() if latest.finished_at else None,
             'command_executed': latest_diagnostics.get('command_executed') if latest_diagnostics.get('command_executed') in (True, False, 'UNKNOWN') else None,
             'service_state': latest_diagnostics.get('service_state') if latest_diagnostics.get('service_state') in ('RUNNING','STOPPED','START_PENDING','UNKNOWN') else None,
-            'heartbeat_confirmed': latest_diagnostics.get('heartbeat_confirmed') if type(latest_diagnostics.get('heartbeat_confirmed')) is bool else None,
+            'heartbeat_confirmed': heartbeat_confirmed if (type(latest_diagnostics.get('heartbeat_confirmed')) is bool or heartbeat_confirmed) else None,
             'created_at': latest.created_at.isoformat()}
     can_diagnose = bool(request.is_secure() and machine.is_active and not machine.has_terminal_lifecycle and
         machine.machine_id and machine.agent_token_hash and machine.fqdn and
@@ -175,6 +181,7 @@ def recovery_status(request, pk):
         }
     response = JsonResponse({'status':'REPAIR_REQUIRED' if needs_repair else 'NO_REPAIR_REPORTED',
         'recommendation':recommendation, 'latest_recovery': operation, 'history': history, 'can_recover': can_recover,
+        'recovery_requires_reconciliation': reconciliation_required,
         'latest_diagnostic': diagnostic_operation, 'can_diagnose': can_diagnose,
         'agent_status': machine.status})
     response['Cache-Control'] = 'no-store'

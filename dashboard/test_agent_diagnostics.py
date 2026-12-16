@@ -54,7 +54,7 @@ class AgentDiagnosticTests(TestCase):
                 'sha256':'b'*64,'signature_status':'Valid'}},
             'configuration':{'present':True,'valid':True,'machine_id_matches':True,'token_present':True,
                 'backend_host_matches':True,'identity_present':True,'identity_valid':True,
-                'identity_machine_id_matches':True},
+                'identity_machine_id_matches':True,'config_location':'legacy_install_dir'},
             'backend':{'host':'nightowl.example','dns':'RESOLVED','https':'REACHABLE','tls':'VALID','http_status':200},
             'scm_events':[{'log':'System','provider':'Service Control Manager','id':7031,
                 'time':'2026-12-16T12:00:00Z','message':'Service stopped; "password":"top secret phrase"'}],
@@ -72,6 +72,9 @@ class AgentDiagnosticTests(TestCase):
         self.assertIn("updater_service_model='on_demand_process'", script)
         self.assertIn('ConvertFrom-Json', script)
         self.assertIn('cfg.agentToken', script)
+        self.assertIn("NightOwl\\Config\\agent.config.json", script)
+        self.assertIn("$legacyConfigPath = Join-Path $agentRoot 'agent.config.json'", script)
+        self.assertIn("agent.version.json", script)
         self.assertNotIn('token_value=', script)
         self.assertNotIn('Start-Service', script)
         self.assertNotIn('Restart-Service', script)
@@ -87,10 +90,26 @@ class AgentDiagnosticTests(TestCase):
         self.assertEqual(result['updater_service_model'], 'on_demand_process')
         self.assertEqual(result['tray_task'][0]['state'], 'Ready')
         self.assertEqual(result['configuration']['token_present'], True)
+        self.assertEqual(result['configuration']['config_location'], 'legacy_install_dir')
         self.assertNotIn('agentToken', serialized)
         self.assertIn('agent_service_stopped', result['facts'])
         self.assertIn('review_service_exit_codes_and_recent_events', result['recommendations'])
         self.assertEqual(result['scm_events'][0]['time'], '2026-12-16T12:00:00Z')
+
+    def test_free_text_sanitizer_covers_common_credential_encodings(self):
+        payload = self.payload()
+        payload['scm_events'][0]['message'] = (
+            'Bearer bearer-secret Basic basic-secret "password":"phrase secret" '
+            'NIGHTOWL_AGENT_TOKEN=env-secret --password cli-secret '
+            'pwd=short-secret; api_key=api-secret '
+            'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature-secret '
+            'https://user:url-secret@host/path'
+        )
+        serialized = str(sanitize_diagnostics(payload, expected_machine_id=self.machine.machine_id))
+        for secret in ('bearer-secret', 'basic-secret', 'phrase secret', 'env-secret', 'cli-secret',
+                       'short-secret', 'api-secret',
+                       'eyJhbGciOiJIUzI1NiJ9', 'signature-secret', 'url-secret'):
+            self.assertNotIn(secret, serialized)
 
     def test_missing_configuration_and_identity_are_not_misreported_as_corrupt(self):
         payload = self.payload()

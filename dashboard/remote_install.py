@@ -67,7 +67,8 @@ def _initial_diagnostics():
             'service_validation_status': 'NOT_CHECKED', 'safe_to_retry': 'YES'}
 
 
-def _update(job_id, stage, *, status='RUNNING', error_code='', endpoint=None, diagnostic=None):
+def _update(job_id, stage, *, status='RUNNING', error_code='', endpoint=None, diagnostic=None,
+            release_slot=False):
     if stage not in STAGES:
         raise ValueError('Invalid install stage')
     if error_code and not re.fullmatch(r'[A-Z_]{1,64}', error_code):
@@ -77,7 +78,7 @@ def _update(job_id, stage, *, status='RUNNING', error_code='', endpoint=None, di
     if endpoint is not None:
         fields['endpoint'] = endpoint
     if status in TERMINAL:
-        if status != 'OUTCOME_UNKNOWN':
+        if status != 'OUTCOME_UNKNOWN' or release_slot:
             fields['active_slot'] = None
         fields['finished_at'] = timezone.now()
     with transaction.atomic():
@@ -108,7 +109,8 @@ def reconcile_stale_jobs(*, preserve_unknown_slots=False):
             if job.status in ('QUEUED', 'RUNNING') and last_activity < cutoff:
                 attempted = not job_is_retry_safe(job)
                 _update(pk, job.stage, status='OUTCOME_UNKNOWN' if attempted else 'INTERRUPTED',
-                        error_code='RUNNER_INTERRUPTED', diagnostic={'safe_to_retry': 'NO' if attempted else 'YES'})
+                        error_code='RUNNER_INTERRUPTED', diagnostic={'safe_to_retry': 'NO' if attempted else 'YES'},
+                        release_slot=(job.diagnostics.get('operation') == 'offline_recovery'))
     # Preserve the legacy reconciliation contract for jobs without new diagnostics.
     stale = stale.filter(diagnostics={})
     if not preserve_unknown_slots:
@@ -157,6 +159,10 @@ def _absence_proof(computer, username, password):
 
 
 def job_is_retry_safe(job):
+    if job.diagnostics.get('operation') == 'offline_recovery':
+        return (job.diagnostics.get('safe_to_retry') == 'YES'
+                and not job.diagnostics.get('dispatch_started_at')
+                and job.diagnostics.get('command_executed') not in (True, 'UNKNOWN'))
     return (job.diagnostics.get('safe_to_retry') == 'YES'
             and not job.diagnostics.get('installer_started_at')
             and not job.diagnostics.get('invocation_attempted')

@@ -16,7 +16,7 @@
     const form = root.querySelector('[data-winrm-recovery]');
     const modal = root.querySelector('[data-recovery-modal]');
     const key = `nightowl.terminal.accounts.${context.dataset.user}.${context.dataset.endpoint}`;
-    let remote = {}, latest = null, latestDiagnostic = null, trackedId = null, trackedKind = 'recovery', allowed = false, diagnosticAllowed = false, mode = 'recovery';
+    let remote = {}, latest = null, latestDiagnostic = null, trackedId = null, trackedKind = 'recovery', allowed = false, diagnosticAllowed = false, recoveryNeedsReconciliation = false, mode = 'recovery';
     let statusReceived = false, pending = false, checkingWinrm = false, timer = null, deadline = 0;
     try { remote = JSON.parse(document.getElementById('winrm-last-check').textContent); } catch (_) {}
 
@@ -105,6 +105,7 @@
 
     function resultLabel(job) {
         if (!job) return 'Nenhuma tentativa registrada';
+        if (job.heartbeat_confirmed === true && job.status !== 'COMPLETED') return 'Heartbeat posterior confirmado; resultado reconciliado';
         if (job.status === 'COMPLETED') return 'Recuperação concluída; heartbeat novo confirmado';
         if (job.status === 'OUTCOME_UNKNOWN' || job.error_code === 'HEARTBEAT_TIMEOUT') return 'Comando executado; serviço/heartbeat sem confirmação completa';
         if (job.status === 'FAILED' || job.status === 'INTERRUPTED') return 'Falhou';
@@ -120,6 +121,7 @@
             WINRM_UNAVAILABLE: 'WinRM não está disponível no endpoint.',
             TLS_VALIDATION_FAILED: 'A validação TLS do WinRM falhou.',
             RECOVERY_RESTART_CONFIRMATION_REQUIRED: 'O serviço já está em execução. Marque a confirmação explícita para reiniciá-lo.',
+            RECOVERY_RECONCILIATION_REQUIRED: 'A tentativa anterior não teve resultado confirmado. Uma nova recuperação está bloqueada até um heartbeat válido; use Diagnosticar agente para coletar evidências sem repetir o comando.',
             INSTALL_ALREADY_RUNNING: 'Outra operação remota está em andamento.',
             AGENT_DIAGNOSTIC_FAILED: 'A coleta remota não foi concluída.',
             AGENT_DIAGNOSTIC_UNAVAILABLE: 'O serviço de diagnóstico está temporariamente indisponível.'
@@ -135,6 +137,7 @@
             return `TCP ${tcp}; WS-Man ${wsman}; autenticação ${auth}${item.error_code ? `; código ${item.error_code}` : ''}`;
         }
         if (item.operation === 'agent_diagnostic') return item.status === 'COMPLETED' ? 'Diagnóstico concluído' : item.status === 'RUNNING' ? 'Diagnóstico em andamento' : `Diagnóstico falhou${item.error_code ? `: ${item.error_code}` : ''}`;
+        if (item.heartbeat_confirmed === true && item.status !== 'COMPLETED') return 'Heartbeat posterior confirmado; resultado reconciliado';
         if (item.status === 'COMPLETED') return 'Recuperado; heartbeat novo confirmado';
         if (item.status === 'OUTCOME_UNKNOWN' || item.error_code === 'HEARTBEAT_TIMEOUT') return 'Sem confirmação';
         if (item.status === 'FAILED' || item.status === 'INTERRUPTED') return `Falhou${item.error_code ? `: ${item.error_code}` : ''}`;
@@ -172,6 +175,7 @@
     function disabledReason() {
         if (pending) return 'Solicitação de recuperação em andamento.';
         if (!statusReceived) return 'Aguardando validação de elegibilidade pelo backend.';
+        if (recoveryNeedsReconciliation) return 'A recuperação anterior permanece inconclusiva. Uma nova tentativa está bloqueada; diagnóstico somente leitura continua disponível.';
         if (allowed) return '';
         if (String(context.dataset.agentStatus || '').toLowerCase() === 'online') return 'O agente está online; recuperação via WinRM só é permitida para endpoint offline elegível.';
         return 'Não elegível: identidade única, credencial válida, heartbeat antigo e ausência de operação conflitante são obrigatórios.';
@@ -273,6 +277,7 @@
         const data = await response.json();
         latest = data.latest_recovery;
         latestDiagnostic = data.latest_diagnostic;
+        recoveryNeedsReconciliation = data.recovery_requires_reconciliation === true;
         renderHistory(Array.isArray(data.history) ? data.history : null);
         allowed = data.can_recover === true;
         diagnosticAllowed = data.can_diagnose === true;

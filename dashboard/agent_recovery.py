@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from django.db import IntegrityError
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from django.views.decorators.debug import sensitive_variables
 
 from agents.models import AgentMachine, InventorySnapshot
@@ -15,6 +16,42 @@ from dashboard.remote_install_admission import install_admission
 from dashboard.remote_install_preflight import (
     _ad_target, _transport_selection, run_remote_install_preflight,
 )
+
+
+def recovery_heartbeat_confirmed(machine, job):
+    diagnostics = job.diagnostics if isinstance(job.diagnostics, dict) else {}
+    value = diagnostics.get('heartbeat_checkpoint_at') or diagnostics.get('dispatch_started_at')
+    if not isinstance(value, str):
+        return False
+    checkpoint = parse_datetime(value)
+    if checkpoint is None:
+        return False
+    if timezone.is_naive(checkpoint):
+        checkpoint = timezone.make_aware(checkpoint, timezone.get_current_timezone())
+    return InventorySnapshot.objects.filter(
+        machine=machine, received_at__gt=checkpoint,
+        raw_payload__snapshot_source='heartbeat',
+        raw_payload__machine_id=machine.machine_id,
+    ).exists()
+
+
+def recovery_requires_reconciliation(machine):
+    """Keep an ambiguous recovery from being dispatched again until a matching heartbeat arrives."""
+    job = RemoteInstallJob.objects.filter(
+        endpoint=machine, diagnostics__operation='offline_recovery'
+    ).order_by('-created_at', '-pk').first()
+    if not job:
+        return False
+    diagnostics = job.diagnostics if isinstance(job.diagnostics, dict) else {}
+    command = diagnostics.get('command_executed')
+    action_unresolved = (diagnostics.get('service_state') != 'STOPPED' and
+                         diagnostics.get('heartbeat_confirmed') is not True)
+    uncertain = (job.status == 'OUTCOME_UNKNOWN' or command == 'UNKNOWN' or
+                 ((command is True or (diagnostics.get('dispatch_started_at') and command is not False))
+                  and action_unresolved))
+    if not uncertain:
+        return False
+    return not recovery_heartbeat_confirmed(machine, job)
 
 
 def _assert_identity(machine, *, require_offline):
@@ -40,6 +77,8 @@ def _create_operation(machine, actor, operation, *, require_offline=True, extra=
         with install_admission():
             if RemoteInstallJob.objects.filter(active_slot='global').exists():
                 raise InstallFailure('INSTALL_ALREADY_RUNNING')
+            if operation == 'offline_recovery' and recovery_requires_reconciliation(machine):
+                raise InstallFailure('RECOVERY_RECONCILIATION_REQUIRED')
             return RemoteInstallJob.objects.create(
                 target_hostname=computer['hostname'], target_fqdn=fqdn,
                 target_ad_dn=computer['distinguished_name'], requested_by=actor, endpoint=machine,
@@ -144,7 +183,8 @@ def run_offline_recovery(job_id, username, password):
         except InstallFailure as exc:
             if exc.command_attempted is not False:
                 _update(job_id, 'WAITING_HEARTBEAT', status='OUTCOME_UNKNOWN', error_code='RECOVERY_OUTCOME_UNKNOWN',
-                    diagnostic={'command_executed': 'UNKNOWN', 'heartbeat_confirmed': False, 'safe_to_retry': 'NO'})
+                    diagnostic={'command_executed': 'UNKNOWN', 'heartbeat_confirmed': False, 'safe_to_retry': 'NO'},
+                    release_slot=True)
                 return
             raise
         errors = {10:'RECOVERY_RESTART_CONFIRMATION_REQUIRED', 11:'RECOVERY_SERVICE_MISSING',
@@ -155,7 +195,7 @@ def run_offline_recovery(job_id, username, password):
         if code == 12:
             _update(job_id, 'WAITING_HEARTBEAT', status='OUTCOME_UNKNOWN', error_code='RECOVERY_OUTCOME_UNKNOWN',
                 diagnostic={'command_executed': 'UNKNOWN', 'service_state': 'UNKNOWN',
-                            'heartbeat_confirmed': False, 'safe_to_retry': 'NO'})
+                            'heartbeat_confirmed': False, 'safe_to_retry': 'NO'}, release_slot=True)
             return
         if code == 13:
             _update(job_id, 'INTERRUPTED', status='FAILED', error_code='RECOVERY_SERVICE_FAILED_AGAIN',
@@ -165,8 +205,11 @@ def run_offline_recovery(job_id, username, password):
         if code not in (0, 14):
             raise InstallFailure('RECOVERY_REMOTE_FAILED')
         deadline = time.monotonic() + max(15, min(int(settings.NIGHTOWL_OFFLINE_RECOVERY_TIMEOUT_SECONDS), 600))
+        last_service_state = 'START_PENDING' if code == 14 else 'RUNNING'
+        last_service_observed_at = timezone.now().isoformat()
         _update(job_id, 'WAITING_HEARTBEAT', diagnostic={
-            'command_executed': True, 'service_state': 'START_PENDING' if code == 14 else 'RUNNING', 'heartbeat_confirmed': False,
+            'command_executed': True, 'service_state': last_service_state,
+            'service_state_observed_at': last_service_observed_at, 'heartbeat_confirmed': False,
             'heartbeat_checkpoint_at': checkpoint.isoformat(), 'safe_to_retry': 'NO',
         })
         next_service_check = time.monotonic() + 15
@@ -178,8 +221,7 @@ def run_offline_recovery(job_id, username, password):
             "} catch { exit 12 }")
         while time.monotonic() < deadline:
             if InventorySnapshot.objects.filter(machine=machine, received_at__gt=checkpoint,
-                raw_payload__snapshot_source='heartbeat', raw_payload__machine_id=expected_id,
-                raw_payload__agent_version=machine.agent_version).exists():
+                raw_payload__snapshot_source='heartbeat', raw_payload__machine_id=expected_id).exists():
                 _update(job_id, 'COMPLETED', status='COMPLETED', diagnostic={
                     'heartbeat_confirmed': True, 'heartbeat_confirmed_at': timezone.now().isoformat(),
                     'service_state': 'RUNNING', 'safe_to_retry': 'NO',
@@ -200,15 +242,18 @@ def run_offline_recovery(job_id, username, password):
                         return
                     if state_code == 11 or state_code == 31:
                         raise InstallFailure('RECOVERY_IDENTITY_CONFLICT' if state_code == 31 else 'RECOVERY_SERVICE_MISSING')
-                    _update(job_id, 'WAITING_HEARTBEAT', diagnostic={'service_state': 'RUNNING' if state_code == 0 else 'START_PENDING' if state_code == 14 else 'UNKNOWN'})
+                    last_service_state = 'RUNNING' if state_code == 0 else 'START_PENDING' if state_code == 14 else last_service_state
+                    last_service_observed_at = timezone.now().isoformat()
+                    _update(job_id, 'WAITING_HEARTBEAT', diagnostic={'service_state': last_service_state,
+                        'service_state_observed_at': last_service_observed_at, 'service_recheck': 'CONFIRMED'})
                 except InstallFailure:
-                    _update(job_id, 'WAITING_HEARTBEAT', diagnostic={'service_state': 'UNKNOWN',
-                        'service_recheck': 'UNAVAILABLE'})
+                    _update(job_id, 'WAITING_HEARTBEAT', diagnostic={'service_recheck': 'UNAVAILABLE'})
                 next_service_check = time.monotonic() + 15
             time.sleep(2)
         error_code = 'HEARTBEAT_TIMEOUT'
         _update(job_id, 'WAITING_HEARTBEAT', status='FAILED', error_code=error_code, diagnostic={
-            'command_executed': True, 'service_state': 'RUNNING', 'heartbeat_confirmed': False,
+            'command_executed': True, 'service_state': last_service_state,
+            'service_state_observed_at': last_service_observed_at, 'heartbeat_confirmed': False,
             'safe_to_retry': 'NO',
         })
     except InstallFailure as exc:

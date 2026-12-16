@@ -11,10 +11,15 @@ from dashboard.remote_install_preflight import _remote_identity_failure
 MAX_DIAGNOSTIC_BYTES = 24576
 MAX_ITEMS = 8
 MAX_TEXT = 320
-_BEARER = re.compile(r'(?i)(bearer\s+)[^\s,;" ]+')
+_AUTH_VALUE = re.compile(r'(?i)\b(Bearer|Basic)(\s+)[A-Za-z0-9+/=_\-.]+')
 _SECRET = re.compile(
-    r'''(?i)(\b(?:agenttoken|password|passwd|token|secret|authorization|credential)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^,;]+)'''
+    r'''(?i)(\b(?:[A-Z0-9_]*(?:TOKEN|PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET|CREDENTIAL|API[_-]?KEY|PRIVATE[_-]?KEY|AUTHORIZATION))\b["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^,;\r\n]+)'''
 )
+_SECRET_OPTION = re.compile(
+    r'''(?i)(-{1,2}(?:password|passwd|pwd|token|secret|credential|api[_-]?key|access[_-]?token)(?:\s+|\s*[:=]\s*))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)'''
+)
+_JWT = re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b')
+_URL_USERINFO = re.compile(r'(?i)(https?://)[^/@\s]+:[^/@\s]+@')
 
 
 def _safe_backend_url():
@@ -35,8 +40,11 @@ def build_diagnostic_script(machine_id):
 $ErrorActionPreference = 'Stop'
 function Safe-Text([object]$Value, [int]$Limit = 320) {
     $text = [string]$Value
-    $text = $text -replace '(?i)(Bearer\s+)[^\s,;]+', '$1[redacted]'
-    $text = $text -replace '(?i)((?:password|passwd|token|secret|authorization|credential)\s*[=:]\s*)[^\s,;]+', '$1[redacted]'
+    $text = $text -replace '(?i)\b(Bearer|Basic)(\s+)[A-Za-z0-9+/=_\-.]+', '$1$2[redacted]'
+    $text = $text -replace '(?i)((?:[A-Z0-9_]*(?:TOKEN|PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET|CREDENTIAL|API[_-]?KEY|PRIVATE[_-]?KEY|AUTHORIZATION))\s*[=:]\s*)("[^"\r\n]*"|''[^''\r\n]*''|[^,;\r\n]+)', '$1[redacted]'
+    $text = $text -replace '(?i)(-{1,2}(?:password|passwd|pwd|token|secret|credential|api[_-]?key|access[_-]?token)(?:\s+|\s*[:=]\s*))("[^"\r\n]*"|''[^''\r\n]*''|[^\s,;]+)', '$1[redacted]'
+    $text = $text -replace '\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b', '[redacted]'
+    $text = $text -replace '(?i)(https?://)[^/@\s]+:[^/@\s]+@', '$1[redacted]@'
     $text = $text -replace '(https?://[^\s?]+)\?[^\s]+', '$1?[redacted]'
     $text = $text -replace '[\r\n\t]+', ' '
     if ($text.Length -gt $Limit) { $text = $text.Substring(0, $Limit) }
@@ -76,8 +84,20 @@ $agentRoot = Join-Path $env:ProgramData 'NightOwl\AgentDotNet'
 $agentExe = Join-Path $agentRoot 'NightOwl.Agent.Windows.exe'
 $updaterExe = Join-Path $agentRoot 'NightOwl.Agent.Updater.exe'
 $configPath = Join-Path $env:ProgramData 'NightOwl\Config\agent.config.json'
+$configLocation = 'current_config_dir'
+if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+    $legacyConfigPath = Join-Path $agentRoot 'agent.config.json'
+    if (Test-Path -LiteralPath $legacyConfigPath -PathType Leaf) {
+        $configPath = $legacyConfigPath
+        $configLocation = 'legacy_install_dir'
+    } else { $configLocation = 'missing' }
+}
+$versionPath = Join-Path $agentRoot 'agent.version.json'
+$releaseVersion = ''
+try { $releaseVersion = [string](Get-Content -LiteralPath $versionPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).version } catch { }
 $identityPath = Join-Path $env:ProgramData 'NightOwl\Identity\agent.identity.json'
 $config = @{ present=(Test-Path -LiteralPath $configPath -PathType Leaf); valid=$false; json_valid=$false;
+    config_location=$configLocation;
     machine_id_matches=$false; token_present=$false; backend_host_matches=$false;
     identity_present=(Test-Path -LiteralPath $identityPath -PathType Leaf); identity_valid=$false; identity_machine_id_matches=$false }
 if ($config.present) {
@@ -160,7 +180,7 @@ $identityDomain = [string]$computer.Domain
     powershell_major=[int]$PSVersionTable.PSVersion.Major;
     admin=[bool]$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);
     part_of_domain=[bool]$computer.PartOfDomain; domain=$identityDomain; computer_sid=$computerSid;
-    expected_machine_id=$expectedMachine; agent_version=(Read-Binary $agentExe).product_version;
+    expected_machine_id=$expectedMachine; agent_version=$(if ($releaseVersion -match '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9.-]{1,32}$') {$releaseVersion} else {(Read-Binary $agentExe).product_version});
     services=$services; updater_service_model='on_demand_process'; updater_processes=$processes; tray_task=$trayTask;
     binaries=@{agent=(Read-Binary $agentExe); updater=(Read-Binary $updaterExe)};
     configuration=$config; backend=$backend; scm_events=$events; dotnet_events=$dotnet;
@@ -180,8 +200,11 @@ def sanitize_diagnostics(data, *, expected_machine_id):
     def text(value, limit=MAX_TEXT):
         if not isinstance(value, str):
             return ''
-        value = _BEARER.sub(r'\1[redacted]', value)
+        value = _AUTH_VALUE.sub(lambda match: f'{match.group(1)}{match.group(2)}[redacted]', value)
         value = _SECRET.sub(lambda match: match.group(1) + '[redacted]', value)
+        value = _SECRET_OPTION.sub(lambda match: match.group(1) + '[redacted]', value)
+        value = _JWT.sub('[redacted]', value)
+        value = _URL_USERINFO.sub(r'\1[redacted]@', value)
         value = re.sub(r'https?://[^\s?]+\?[^\s]+', '[url-redacted]', value)
         return value.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ')[:limit]
 
@@ -195,7 +218,7 @@ def sanitize_diagnostics(data, *, expected_machine_id):
             return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
         if key == 'sha256':
             return value.lower() if isinstance(value, str) and re.fullmatch(r'[a-fA-F0-9]{64}', value) else ''
-        if key in ('name', 'state', 'start_mode', 'log', 'signature_status', 'file_version', 'product_version', 'signer', 'read_error', 'dns', 'https', 'tls'):
+        if key in ('name', 'state', 'start_mode', 'log', 'signature_status', 'file_version', 'product_version', 'signer', 'read_error', 'dns', 'https', 'tls', 'config_location'):
             return text(value, 160)
         return None
 
@@ -222,7 +245,7 @@ def sanitize_diagnostics(data, *, expected_machine_id):
         result['binaries'][name] = {key: safe_value(key, binary.get(key))
                                     for key in ('present','file_version','product_version','sha256','signature_status','signer','read_error') if key in binary}
     config = data.get('configuration') if isinstance(data.get('configuration'), dict) else {}
-    result['configuration'] = {key: safe_value(key, config.get(key)) for key in ('present','valid','json_valid','machine_id_matches','token_present','backend_host_matches','identity_present','identity_valid','identity_machine_id_matches') if key in config}
+    result['configuration'] = {key: safe_value(key, config.get(key)) for key in ('present','valid','json_valid','machine_id_matches','token_present','backend_host_matches','identity_present','identity_valid','identity_machine_id_matches','config_location') if key in config}
     if config.get('parse_error'):
         result['configuration']['parse_error'] = 'CONFIG_JSON_INVALID'
     backend = data.get('backend') if isinstance(data.get('backend'), dict) else {}
