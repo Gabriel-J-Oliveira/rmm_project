@@ -333,23 +333,16 @@ def evaluate_endpoint(endpoint, options, *, unknown_keys=None, snapshot=_SNAPSHO
     return alerts
 
 
-def apply_alerts_for_endpoint(endpoint, desired_alerts, dry_run=False, *, unknown_keys=(), active_alerts=None):
+def apply_alerts_for_endpoint(endpoint, desired_alerts, dry_run=False, *, unknown_keys=()):
     result = AlertEvaluationResult()
     now = timezone.now()
     desired_keys = {item['dedupe_key'] for item in desired_alerts}
 
-    if active_alerts is None:
-        active_existing = EndpointAlert.objects.filter(
-            endpoint=endpoint,
-            status__in=[EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED],
-            is_temporary=False,
-        ).exclude(source__in=('continuous_telemetry', 'alert_policy'))
-    else:
-        active_existing = [
-            alert for alert in active_alerts
-            if alert.status in (EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED)
-            and not alert.is_temporary and alert.source not in ('continuous_telemetry', 'alert_policy')
-        ]
+    active_existing = EndpointAlert.objects.filter(
+        endpoint=endpoint,
+        status__in=[EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED],
+        is_temporary=False,
+    ).exclude(source__in=('continuous_telemetry', 'alert_policy'))
 
     existing_by_key = {
         alert.metadata.get('dedupe_key'): alert
@@ -475,17 +468,11 @@ def evaluate_all_alerts(options, dry_run=False):
 
     result = AlertEvaluationResult()
     policies = list(AlertPolicy.objects.prefetch_related('endpoints'))
-    active_statuses = (EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED)
     prefetches = [
         Prefetch(
             'inventory_snapshots',
             queryset=InventorySnapshot.objects.order_by('-received_at')[:1],
             to_attr='_alert_latest_received_snapshot',
-        ),
-        Prefetch(
-            'alerts',
-            queryset=EndpointAlert.objects.filter(status__in=active_statuses, is_temporary=False),
-            to_attr='_alert_active_rows',
         ),
     ]
     if any(rule.scope in (
@@ -503,7 +490,6 @@ def evaluate_all_alerts(options, dry_run=False):
         unknown_keys = set()
         latest_received = getattr(endpoint, '_alert_latest_received_snapshot', [])
         latest_collected = getattr(endpoint, '_alert_latest_collected_snapshot', [])
-        active_alerts = getattr(endpoint, '_alert_active_rows', [])
         desired = evaluate_endpoint(
             endpoint, options, unknown_keys=unknown_keys,
             snapshot=latest_received[0] if latest_received else None,
@@ -511,11 +497,10 @@ def evaluate_all_alerts(options, dry_run=False):
         managed, counts, actions = evaluate_policies(
             endpoint, policies, dry_run=dry_run,
             latest_snapshot=latest_collected[0] if latest_collected else None,
-            active_alerts=active_alerts,
         )
         desired = [item for item in desired if item['dedupe_key'] not in managed]
         endpoint_result = apply_alerts_for_endpoint(
-            endpoint, desired, dry_run=dry_run, unknown_keys=unknown_keys, active_alerts=active_alerts,
+            endpoint, desired, dry_run=dry_run, unknown_keys=unknown_keys,
         )
         result.created += counts['created']
         result.updated += counts['updated']

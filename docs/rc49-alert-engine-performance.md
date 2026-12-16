@@ -10,7 +10,7 @@ The 20 completed maintenance records reviewed on 2026-12-16 had a median runtime
 
 The evaluator's former `_decisions()` path loaded up to 1,441 full `InventorySnapshot` model rows per endpoint whenever there was any valid policy, including policies that did not use inventory history. At 96 endpoints, observed workload estimates were about 124,552 candidate rows per run. `raw_payload` was materialized even though the evaluator only reads a few provenance paths. A production sample of `raw_payload` averaged 23.9 KB, with p95 around 39 KB. This is the main confirmed avoidable work. The estimate is not a measurement of PostgreSQL wire bytes or resident memory.
 
-The legacy evaluator also fetched the latest snapshot and active alerts per endpoint. The active alert rows and both latest-snapshot views are now prefetched in endpoint-sized batches. Resolved alert history is queried only when an endpoint has a desired alert that could be reopened.
+The legacy evaluator also fetched the latest snapshot per endpoint; that read is now prefetched in endpoint-sized batches. Active policy/legacy alert reads remain in the endpoint evaluation path so current state is read near its transactional transition rather than from a stale batch. Resolved alert history is queried only when an endpoint has a desired alert that could be reopened.
 
 ## Implementation
 
@@ -44,7 +44,7 @@ The SQLite workflow runs semantic regressions but is not treated as a substitute
 
 ### PostgreSQL CI result (PostgreSQL 17.12, hosted runner)
 
-The benchmark measures the per-endpoint `_decisions` sweep with 48 synthetic snapshots per endpoint and a five-minute duration; it is not a whole maintenance run. Each query's count is unchanged in this isolated comparison. `evaluate_all_alerts` separately batches the latest-snapshot and active-alert reads, verified with a 21-endpoint query-shape regression.
+The benchmark measures the per-endpoint `_decisions` sweep with 48 synthetic snapshots per endpoint and a five-minute duration; it is not a whole maintenance run. Each query's count is unchanged in this isolated comparison. `evaluate_all_alerts` batches latest-snapshot reads, verified with a 21-endpoint query-shape regression. Alert state reads intentionally remain close to their transactional transitions.
 
 | Endpoints | `_decisions` sweep seconds, before → after | Rows, before → after | Logical payload bytes, before → after | SQL queries, before → after | Python peak bytes, before → after |
 |---:|---:|---:|---:|---:|---:|

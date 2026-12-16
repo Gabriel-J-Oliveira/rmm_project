@@ -396,8 +396,7 @@ def _decisions(endpoint, policies, now, *, latest_snapshot=_SNAPSHOT_UNSET):
 
 
 @transaction.atomic
-def evaluate_policies(endpoint, policies, *, dry_run=False, latest_snapshot=_SNAPSHOT_UNSET,
-                      active_alerts=None):
+def evaluate_policies(endpoint, policies, *, dry_run=False, latest_snapshot=_SNAPSHOT_UNSET):
     from .alerting import audit_alert, create_event
 
     if not dry_run:
@@ -405,14 +404,8 @@ def evaluate_policies(endpoint, policies, *, dry_run=False, latest_snapshot=_SNA
     now = timezone.now()
     policy_index = {rule.pk: rule for rule in policies}
     active_statuses = (EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED)
-    if active_alerts is None:
-        alerts = endpoint.alerts.filter(status__in=active_statuses, alert_type__in=TYPES.values(),
-                                        is_temporary=False, source__in=('', SOURCE)).order_by('first_seen_at', 'pk')
-    else:
-        alerts = sorted((alert for alert in active_alerts
-                         if alert.status in active_statuses and alert.alert_type in TYPES.values()
-                         and not alert.is_temporary and alert.source in ('', SOURCE)),
-                        key=lambda alert: (alert.first_seen_at, alert.pk))
+    alerts = endpoint.alerts.filter(status__in=active_statuses, alert_type__in=TYPES.values(),
+                                    is_temporary=False, source__in=('', SOURCE)).order_by('first_seen_at', 'pk')
     existing = {}
     for alert in alerts:
         existing.setdefault(alert.metadata.get('dedupe_key'), alert)

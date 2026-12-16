@@ -276,7 +276,7 @@ class AlertPolicyEngineTests(TestCase):
             with patch('agents.alert_policy_engine.timezone.now', return_value=self.now):
                 _decisions(self.endpoint, [rule], self.now)
 
-    def test_fleet_evaluation_batches_latest_snapshot_and_active_alert_reads(self):
+    def test_fleet_evaluation_batches_latest_snapshot_reads(self):
         AlertPolicy.objects.update(enabled=False)
         endpoints = [AgentMachine.objects.create(
             hostname=f'batch-{index}', agent_token_hash=f'{index:064x}',
@@ -298,9 +298,7 @@ class AlertPolicyEngineTests(TestCase):
             result = evaluate_all_alerts(options, dry_run=True)
         self.assertEqual(result.endpoints_evaluated, 21)
         snapshot_reads = [query for query in queries if 'FROM "agents_inventorysnapshot"' in query['sql']]
-        alert_reads = [query for query in queries if 'FROM "agents_endpointalert"' in query['sql']]
         self.assertEqual(len(snapshot_reads), 1)
-        self.assertLessEqual(len(alert_reads), 2)
 
 
 class NocFragmentTests(TestCase):
