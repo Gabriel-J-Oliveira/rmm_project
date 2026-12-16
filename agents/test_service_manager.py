@@ -45,6 +45,7 @@ class ServiceManagerApiTests(TestCase):
     def setUp(self):
         self.machine, self.token = AgentMachine.create_with_token(hostname='SYNTHETIC-SERVICES', machine_id=str(uuid.uuid4()),
             agent_version='synthetic-v2', last_seen_at=timezone.now(), status=AgentMachine.STATUS_ONLINE)
+        self._last_heartbeat_received_at = timezone.now() - timedelta(microseconds=1)
         self.allowlist_override = override_settings(
             NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS=[str(self.machine.pk)])
         self.allowlist_override.enable()
@@ -57,8 +58,11 @@ class ServiceManagerApiTests(TestCase):
         self.availability_url = reverse('service-manager-availability', args=[self.machine.pk])
 
     def heartbeat(self, capabilities=None):
+        self._last_heartbeat_received_at = max(
+            timezone.now(), self._last_heartbeat_received_at + timedelta(microseconds=1))
         return InventorySnapshot.objects.create(machine=self.machine, hostname=self.machine.hostname,
-            collected_at=timezone.now(), raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.machine.machine_id,
+            collected_at=timezone.now(), received_at=self._last_heartbeat_received_at,
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.machine.machine_id,
                 'agent_version': self.machine.agent_version,
                 'agent': {'capabilities': capabilities or [self.capability]}})
 
