@@ -244,6 +244,7 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                     baseline_rows = baseline_bytes = 0
                     with patch('agents.alert_policy_engine._projected_inventory_rows', side_effect=baseline_full_history):
                         measured = measure(sweep_name)
+                    measured['history_rows'] = baseline_rows
                     measured['logical_materialized_json_bytes'] = (
                         baseline_bytes + latest_prefetch_bytes
                     )
@@ -251,6 +252,7 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                     optimized_rows = optimized_bytes = 0
                     with patch('agents.alert_policy_engine._projected_inventory_rows', side_effect=optimized_projection):
                         measured = measure(sweep_name)
+                    measured['history_rows'] = optimized_rows
                     measured['logical_materialized_json_bytes'] = (
                         optimized_bytes + latest_prefetch_bytes
                     )
@@ -262,7 +264,7 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                 field: round(median(row[field] for row in rows), 3)
                 if field == 'seconds' else int(median(row[field] for row in rows))
                 for field in (
-                    'seconds', 'queries', 'rss_start_bytes', 'peak_rss_bytes',
+                    'seconds', 'queries', 'history_rows', 'rss_start_bytes', 'peak_rss_bytes',
                     'peak_rss_delta_bytes', 'logical_materialized_json_bytes',
                 )
             }
@@ -288,6 +290,7 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                 'duration_minutes': rule.duration_minutes, 'max_age_minutes': rule.max_age_minutes,
             } for rule in policies],
             'repetitions': 2,
+            'reported_statistic': 'median',
             'execution_orders': execution_orders,
             'serialization_included_in_timing': False,
             'baseline': baseline_summary,
