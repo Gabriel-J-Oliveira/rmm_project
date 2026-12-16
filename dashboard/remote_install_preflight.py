@@ -458,7 +458,8 @@ def _winrm_failure(exc, stage):
 
 
 def _winrm_probe(fqdn, username, password, *, pinned_address=None, expected_computer=None,
-                 deadline=None, transport=None):
+                 deadline=None, transport=None, probe_script=_READ_ONLY_PROBE,
+                 max_output_bytes=MAX_OUTPUT_BYTES):
     try:
         from winrm.exceptions import WinRMOperationTimeoutError
     except ImportError:
@@ -474,7 +475,7 @@ def _winrm_probe(fqdn, username, password, *, pinned_address=None, expected_comp
         deadline = min(deadline, time.monotonic() + WINRM_DEADLINE_SECONDS) if deadline else time.monotonic() + WINRM_DEADLINE_SECONDS
         stage = 'WINRM_SESSION'
         shell_id = protocol.open_shell()
-        encoded = base64.b64encode(_READ_ONLY_PROBE.encode('utf-16-le')).decode('ascii')
+        encoded = base64.b64encode(probe_script.encode('utf-16-le')).decode('ascii')
         stage = 'REMOTE_EXECUTION'
         command_id = protocol.run_command(shell_id, 'powershell.exe',
                                           ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded])
@@ -485,7 +486,7 @@ def _winrm_probe(fqdn, username, password, *, pinned_address=None, expected_comp
                 out, _err, exit_code, done = protocol.get_command_output_raw(shell_id, command_id)
             except WinRMOperationTimeoutError:
                 continue
-            if len(stdout) + len(out) > MAX_OUTPUT_BYTES:
+            if len(stdout) + len(out) > max_output_bytes:
                 raise ProbeFailure('REMOTE_OUTPUT_INVALID')
             stdout.extend(out)
             if done:

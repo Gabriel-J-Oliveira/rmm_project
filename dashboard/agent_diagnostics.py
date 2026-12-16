@@ -1,0 +1,305 @@
+"""Bounded, read-only WinRM collection for diagnosing installed NightOwl agents."""
+
+import json
+import re
+from urllib.parse import urlsplit
+
+from django.conf import settings
+
+from dashboard.remote_install_preflight import _remote_identity_failure
+
+MAX_DIAGNOSTIC_BYTES = 24576
+MAX_ITEMS = 8
+MAX_TEXT = 320
+_BEARER = re.compile(r'(?i)(bearer\s+)[^\s,;" ]+')
+_SECRET = re.compile(
+    r'''(?i)(\b(?:agenttoken|password|passwd|token|secret|authorization|credential)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^,;]+)'''
+)
+
+
+def _safe_backend_url():
+    value = str(settings.NIGHTOWL_AGENT_PUBLIC_SERVER_URL).rstrip('/')
+    parsed = urlsplit(value)
+    if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or any(char in value for char in "'\"`\r\n ")):
+        raise ValueError('backend_url_invalid')
+    return value
+
+
+def build_diagnostic_script(machine_id):
+    if not isinstance(machine_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,254}', machine_id):
+        raise ValueError('machine_id_invalid')
+    backend = _safe_backend_url().replace("'", "''")
+    expected = machine_id.replace("'", "''")
+    return r'''
+$ErrorActionPreference = 'Stop'
+function Safe-Text([object]$Value, [int]$Limit = 320) {
+    $text = [string]$Value
+    $text = $text -replace '(?i)(Bearer\s+)[^\s,;]+', '$1[redacted]'
+    $text = $text -replace '(?i)((?:password|passwd|token|secret|authorization|credential)\s*[=:]\s*)[^\s,;]+', '$1[redacted]'
+    $text = $text -replace '(https?://[^\s?]+)\?[^\s]+', '$1?[redacted]'
+    $text = $text -replace '[\r\n\t]+', ' '
+    if ($text.Length -gt $Limit) { $text = $text.Substring(0, $Limit) }
+    return $text
+}
+function Read-Service([string]$Name) {
+    try {
+        $s = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+        if (-not $s) { return @{ name=$Name; present=$false } }
+        return @{ name=$Name; present=$true; state=[string]$s.State; pid=[int]$s.ProcessId;
+            start_mode=[string]$s.StartMode; exit_code=[int]$s.ExitCode;
+            service_exit_code=[int]$s.ServiceSpecificExitCode; path=Safe-Text $s.PathName 240 }
+    } catch { return @{ name=$Name; present=$null; read_error='SERVICE_QUERY_FAILED' } }
+}
+function Read-Binary([string]$Path) {
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ present=$false } }
+        $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+        $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+        return @{ present=$true; file_version=[string]$item.VersionInfo.FileVersion;
+            product_version=[string]$item.VersionInfo.ProductVersion;
+            sha256=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant();
+            signature_status=[string]$sig.Status; signer=Safe-Text $sig.SignerCertificate.Subject 160 }
+    } catch { return @{ present=$null; read_error='BINARY_READ_FAILED' } }
+}
+$expectedMachine = '__EXPECTED_MACHINE__'
+$backendUrl = '__BACKEND_URL__'
+$computer = Get-CimInstance Win32_ComputerSystem
+$os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$principal = [Security.Principal.WindowsPrincipal]([Security.Principal.WindowsIdentity]::GetCurrent())
+$computerSid = ''
+try {
+    $account = [Security.Principal.NTAccount]::new([string]$computer.Domain, ([string]$env:COMPUTERNAME + '$'))
+    $computerSid = $account.Translate([Security.Principal.SecurityIdentifier]).Value
+} catch { }
+$agentRoot = Join-Path $env:ProgramData 'NightOwl\AgentDotNet'
+$agentExe = Join-Path $agentRoot 'NightOwl.Agent.Windows.exe'
+$updaterExe = Join-Path $agentRoot 'NightOwl.Agent.Updater.exe'
+$configPath = Join-Path $env:ProgramData 'NightOwl\Config\agent.config.json'
+$identityPath = Join-Path $env:ProgramData 'NightOwl\Identity\agent.identity.json'
+$config = @{ present=(Test-Path -LiteralPath $configPath -PathType Leaf); valid=$false; json_valid=$false;
+    machine_id_matches=$false; token_present=$false; backend_host_matches=$false;
+    identity_present=(Test-Path -LiteralPath $identityPath -PathType Leaf); identity_valid=$false; identity_machine_id_matches=$false }
+if ($config.present) {
+    try {
+        $cfg = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $config.json_valid = $true
+        $config.machine_id_matches = ([string]$cfg.machineId -ceq $expectedMachine)
+        $config.token_present = ([string]$cfg.agentToken).Length -gt 0
+        try {
+            $configuredHost = ([uri][string]$cfg.serverBaseUrl).DnsSafeHost
+            $config.backend_host_matches = ($configuredHost -and $configuredHost -ieq ([uri]$backendUrl).DnsSafeHost)
+        } catch { }
+        $config.valid = ($config.machine_id_matches -and $config.token_present -and $config.backend_host_matches)
+    } catch { $config.parse_error='CONFIG_JSON_INVALID' }
+}
+if ($config.identity_present) {
+    try {
+        $identity = Get-Content -LiteralPath $identityPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $config.identity_valid = $true
+        $config.identity_machine_id_matches = ([string]$identity.machine_id -ceq $expectedMachine)
+    } catch { $config.identity_valid=$false }
+}
+$backend = @{ host=([uri]$backendUrl).DnsSafeHost; dns='UNKNOWN'; https='UNKNOWN'; tls='UNKNOWN'; http_status=$null }
+try {
+    [void][System.Net.Dns]::GetHostAddresses($backend.host)
+    $backend.dns='RESOLVED'
+} catch { $backend.dns='FAILED' }
+try {
+    $response = Invoke-WebRequest -Uri $backendUrl -Method Get -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 8 -ErrorAction Stop
+    $backend.https='REACHABLE'; $backend.tls='VALID'; $backend.http_status=[int]$response.StatusCode
+} catch {
+    $status = 0
+    try { $status = [int]$_.Exception.Response.StatusCode } catch { }
+    if ($status -gt 0) { $backend.https='REACHABLE'; $backend.tls='VALID'; $backend.http_status=$status }
+    elseif ($_.Exception.ToString() -match '(?i)certificate|trust|ssl|tls') { $backend.https='FAILED'; $backend.tls='INVALID' }
+    else { $backend.https='FAILED'; $backend.tls='UNKNOWN' }
+}
+$events = @()
+try {
+    $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddDays(-14);
+        Id=@(7000,7001,7009,7011,7023,7024,7031,7034,7036)} -MaxEvents 40 -ErrorAction Stop |
+        Where-Object { $_.Message -match 'NightOwlAgentDotNet|NightOwl\.Agent\.Updater|NightOwl Agent' } |
+        Select-Object -First 6 | ForEach-Object { @{ log='System'; provider=Safe-Text $_.ProviderName 80;
+            id=[int]$_.Id; time=$_.TimeCreated.ToUniversalTime().ToString('o'); message=Safe-Text $_.Message 320 } })
+} catch { $events=@(@{log='System'; read_error='EVENT_QUERY_FAILED'}) }
+$dotnet = @()
+try {
+    $dotnet = @(Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddDays(-14)} -MaxEvents 80 -ErrorAction Stop |
+        Where-Object { $_.ProviderName -match '\.NET Runtime|Application Error' -and $_.Message -match 'NightOwl' } |
+        Select-Object -First 6 | ForEach-Object { @{ log='Application'; provider=Safe-Text $_.ProviderName 80;
+            id=[int]$_.Id; time=$_.TimeCreated.ToUniversalTime().ToString('o'); message=Safe-Text $_.Message 320 } })
+} catch { $dotnet=@(@{log='Application'; read_error='EVENT_QUERY_FAILED'}) }
+function Read-RecentLog([string]$Path) {
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ present=$false; entries=@() } }
+        $rows = @(Get-Content -LiteralPath $Path -Tail 160 -ErrorAction Stop | ForEach-Object {
+            try {
+                $entry = $_ | ConvertFrom-Json -ErrorAction Stop
+                @{ timestamp=Safe-Text $entry.timestamp 40; event=Safe-Text $entry.event 100;
+                    level=Safe-Text $entry.level 30; error_code=Safe-Text $entry.error_code 80;
+                    message=Safe-Text $entry.message 240 }
+            } catch { $null }
+        } | Where-Object { $_ -and ($_.level -match '(?i)error|critical|warning' -or $_.error_code) } | Select-Object -Last 6)
+        return @{ present=$true; entries=$rows }
+    } catch { return @{ present=$null; read_error='LOG_READ_FAILED'; entries=@() } }
+}
+$serviceNames = @('NightOwlAgentDotNet')
+$services = @($serviceNames | ForEach-Object { Read-Service $_ })
+$processes = @(Get-Process -Name 'NightOwl.Agent.Updater' -ErrorAction SilentlyContinue |
+    Select-Object -First 4 | ForEach-Object { @{ name=$_.ProcessName; pid=[int]$_.Id } })
+$trayTask = @{ present=$false; state='NOT_FOUND' }
+try {
+    $t = Get-ScheduledTask -TaskName 'NightOwl Agent Tray' -ErrorAction Stop
+    $trayTask = @{ present=$true; state=[string]$t.State }
+} catch { }
+$identityDomain = [string]$computer.Domain
+@{
+    hostname=[string]$env:COMPUTERNAME; windows_name=[string]$os.ProductName;
+    build=[int]$os.CurrentBuildNumber; architecture=$(if ([Environment]::Is64BitOperatingSystem) {'x64'} else {'x86'});
+    powershell_major=[int]$PSVersionTable.PSVersion.Major;
+    admin=[bool]$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);
+    part_of_domain=[bool]$computer.PartOfDomain; domain=$identityDomain; computer_sid=$computerSid;
+    expected_machine_id=$expectedMachine; agent_version=(Read-Binary $agentExe).product_version;
+    services=$services; updater_service_model='on_demand_process'; updater_processes=$processes; tray_task=$trayTask;
+    binaries=@{agent=(Read-Binary $agentExe); updater=(Read-Binary $updaterExe)};
+    configuration=$config; backend=$backend; scm_events=$events; dotnet_events=$dotnet;
+    logs=@{agent=(Read-RecentLog (Join-Path $env:ProgramData 'NightOwl\Logs\agent-dotnet.jsonl'));
+        updater=(Read-RecentLog (Join-Path $env:ProgramData 'NightOwl\Logs\agent-updater.jsonl'))}
+} | ConvertTo-Json -Compress -Depth 8
+'''.replace('__EXPECTED_MACHINE__', expected).replace('__BACKEND_URL__', backend)
+
+
+def sanitize_diagnostics(data, *, expected_machine_id):
+    """Whitelist remote fields and classify evidence; never persist raw WinRM output."""
+    if not isinstance(data, dict):
+        raise ValueError('diagnostic_payload_invalid')
+    if data.get('expected_machine_id') != expected_machine_id:
+        raise ValueError('diagnostic_identity_mismatch')
+
+    def text(value, limit=MAX_TEXT):
+        if not isinstance(value, str):
+            return ''
+        value = _BEARER.sub(r'\1[redacted]', value)
+        value = _SECRET.sub(lambda match: match.group(1) + '[redacted]', value)
+        value = re.sub(r'https?://[^\s?]+\?[^\s]+', '[url-redacted]', value)
+        return value.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ')[:limit]
+
+    def safe_value(key, value):
+        if key in ('message', 'provider', 'event', 'level', 'error_code', 'timestamp', 'time'):
+            return text(value, 320)
+        if key in ('present', 'valid', 'json_valid', 'machine_id_matches', 'token_present', 'backend_host_matches',
+                   'identity_present', 'identity_valid', 'identity_machine_id_matches'):
+            return value if type(value) is bool else None
+        if key in ('pid', 'exit_code', 'service_exit_code', 'id', 'http_status'):
+            return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
+        if key == 'sha256':
+            return value.lower() if isinstance(value, str) and re.fullmatch(r'[a-fA-F0-9]{64}', value) else ''
+        if key in ('name', 'state', 'start_mode', 'log', 'signature_status', 'file_version', 'product_version', 'signer', 'read_error', 'dns', 'https', 'tls'):
+            return text(value, 160)
+        return None
+
+    def safe_items(value, fields):
+        if not isinstance(value, list):
+            return []
+        return [{key: safe_value(key, item.get(key)) for key in fields if key in item}
+                for item in value[:MAX_ITEMS] if isinstance(item, dict)]
+
+    result = {
+        'identity': {key: text(data.get(key), 160) for key in ('hostname', 'windows_name', 'domain', 'computer_sid')},
+        'agent_version': text(data.get('agent_version'), 80),
+        'services': safe_items(data.get('services'), ('name','present','state','pid','start_mode','exit_code','service_exit_code','read_error')),
+        'updater_service_model': 'on_demand_process' if data.get('updater_service_model') == 'on_demand_process' else 'unknown',
+        'updater_processes': safe_items(data.get('updater_processes'), ('name','pid')),
+        'tray_task': safe_items([data.get('tray_task')], ('present','state')),
+        'binaries': {}, 'configuration': {}, 'backend': {},
+        'scm_events': safe_items(data.get('scm_events'), ('log','provider','id','time','message','read_error')),
+        'dotnet_events': safe_items(data.get('dotnet_events'), ('log','provider','id','time','message','read_error')),
+        'logs': {}, 'facts': [], 'hypotheses': [], 'recommendations': [],
+    }
+    for name in ('agent', 'updater'):
+        binary = data.get('binaries', {}).get(name, {}) if isinstance(data.get('binaries'), dict) else {}
+        result['binaries'][name] = {key: safe_value(key, binary.get(key))
+                                    for key in ('present','file_version','product_version','sha256','signature_status','signer','read_error') if key in binary}
+    config = data.get('configuration') if isinstance(data.get('configuration'), dict) else {}
+    result['configuration'] = {key: safe_value(key, config.get(key)) for key in ('present','valid','json_valid','machine_id_matches','token_present','backend_host_matches','identity_present','identity_valid','identity_machine_id_matches') if key in config}
+    if config.get('parse_error'):
+        result['configuration']['parse_error'] = 'CONFIG_JSON_INVALID'
+    backend = data.get('backend') if isinstance(data.get('backend'), dict) else {}
+    result['backend'] = {key: text(backend.get(key), 160) if key == 'host' else safe_value(key, backend.get(key))
+                         for key in ('host','dns','https','tls','http_status') if key in backend}
+    raw_logs = data.get('logs') if isinstance(data.get('logs'), dict) else {}
+    for name in ('agent','updater'):
+        log = raw_logs.get(name) if isinstance(raw_logs.get(name), dict) else {}
+        result['logs'][name] = {'present': safe_value('present', log.get('present')), 'read_error': text(log.get('read_error'), 80),
+                                'entries': safe_items(log.get('entries'), ('timestamp','event','level','error_code','message'))}
+
+    services = result['services']
+    agent = next((item for item in services if item.get('name') == 'NightOwlAgentDotNet'), {})
+    if agent.get('state') == 'Running':
+        result['facts'].append('agent_service_running')
+    elif agent.get('present') is False:
+        result['facts'].append('agent_service_missing')
+        result['hypotheses'].append('agent_service_removed_or_installation_incomplete')
+        result['recommendations'].append('review_agent_installation_before_repair')
+    elif agent.get('state') == 'Stopped':
+        result['facts'].append('agent_service_stopped')
+        result['hypotheses'].append('service_exit_or_startup_failure')
+        result['recommendations'].append('review_service_exit_codes_and_recent_events')
+    if result['configuration'].get('present') is False:
+        result['facts'].append('agent_configuration_missing')
+        result['recommendations'].append('verify_agent_configuration_presence_without_exposing_credentials')
+    elif result['configuration'].get('valid') is False:
+        result['facts'].append('agent_configuration_invalid')
+        result['recommendations'].append('inspect_configuration_integrity_without_exposing_credentials')
+    if result['configuration'].get('present') is True and result['configuration'].get('machine_id_matches') is False:
+        result['facts'].append('local_machine_identity_mismatch')
+        result['recommendations'].append('stop_recovery_and_resolve_identity_binding')
+    if result['configuration'].get('identity_present') is False:
+        result['facts'].append('local_identity_file_missing')
+        result['recommendations'].append('verify_local_identity_file_before_agent_reenrollment')
+    elif result['configuration'].get('identity_valid') is False or result['configuration'].get('identity_machine_id_matches') is False:
+        result['facts'].append('local_identity_file_invalid_or_mismatched')
+        result['recommendations'].append('resolve_local_identity_file_before_agent_reenrollment')
+    for name, binary in result['binaries'].items():
+        if binary.get('present') is False:
+            result['facts'].append(f'{name}_binary_missing')
+            result['hypotheses'].append(f'{name}_installation_incomplete_or_removed')
+            result['recommendations'].append('verify_signed_installer_and_installed_file_inventory')
+        elif binary.get('signature_status') not in (None, '', 'Valid'):
+            result['facts'].append(f'{name}_signature_not_valid')
+            result['recommendations'].append('verify_binary_provenance_before_recovery')
+    if result['backend'].get('dns') == 'FAILED':
+        result['facts'].append('backend_dns_resolution_failed')
+        result['hypotheses'].append('endpoint_dns_configuration_or_name_resolution')
+        result['recommendations'].append('review_endpoint_dns_configuration_and_resolution')
+    if any(item.get('id') in (7031, 7034) for item in result['scm_events']):
+        result['facts'].append('scm_recorded_unexpected_service_termination')
+        result['hypotheses'].append('agent_process_crash_or_unhandled_failure')
+        result['recommendations'].append('correlate_service_termination_with_dotnet_events_and_agent_log')
+    if any(item.get('exit_code', 0) not in (0, None) or item.get('service_exit_code', 0) not in (0, None)
+           for item in services if item.get('name') == 'NightOwlAgentDotNet'):
+        result['facts'].append('agent_service_reported_nonzero_exit_code')
+        result['hypotheses'].append('windows_service_start_or_runtime_failure')
+        result['recommendations'].append('review_agent_service_exit_codes_and_correlated_event_timestamps')
+    log_codes = {entry.get('error_code') for name in ('agent', 'updater')
+                 for entry in result['logs'].get(name, {}).get('entries', []) if entry.get('error_code')}
+    if 'HEARTBEAT_TIMEOUT' in log_codes:
+        result['facts'].append('agent_log_contains_heartbeat_timeout')
+        result['hypotheses'].append('agent_to_backend_network_or_authentication_path')
+        result['recommendations'].append('compare_backend_dns_tls_and_recent_agent_error_timestamps')
+    if result['backend'].get('tls') == 'INVALID':
+        result['facts'].append('backend_tls_validation_failed')
+        result['recommendations'].append('review_backend_certificate_trust_and_hostname')
+    elif result['backend'].get('https') == 'FAILED':
+        result['facts'].append('backend_https_unreachable')
+        result['hypotheses'].append('network_policy_dns_or_backend_availability')
+        result['recommendations'].append('review_remote_dns_route_firewall_and_backend_health')
+    if not result['facts']:
+        result['facts'].append('no_definitive_failure_observed')
+        result['hypotheses'].append('available_evidence_did_not_confirm_a_root_cause')
+    return result
+
+
+def diagnostic_script_output_limit():
+    return MAX_DIAGNOSTIC_BYTES

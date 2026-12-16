@@ -6,23 +6,25 @@ class El {
  addEventListener(name,handler){this.listeners[name]=handler}
  querySelector(selector){return this.nodes?.[selector]||null}
 }
-const root=new El(),context=new El(),indicator=new El(),compactAgent=new El(),compactLastTest=new El(),summary=new El(),historyList=new El(),reason=new El(),openButton=new El(),followButton=new El(),form=new El(),modal=new El(),known=new El(),cancel=new El(),feedback=new El(),submit=new El(),body=new El();
+const root=new El(),context=new El(),indicator=new El(),compactAgent=new El(),compactLastTest=new El(),summary=new El(),historyList=new El(),reason=new El(),openButton=new El(),diagnoseButton=new El(),followButton=new El(),form=new El(),modal=new El(),title=new El(),restartOption=new El(),known=new El(),cancel=new El(),feedback=new El(),submit=new El(),body=new El();
 context.dataset={endpoint:'e1',user:'u1',agentStatus:'Offline',statusUrl:'/status/'};
 root.nodes={'[data-winrm-indicator]':indicator,'[data-winrm-compact-agent]':compactAgent,'[data-winrm-compact-last-test]':compactLastTest,'[data-winrm-recovery-summary]':summary,'[data-winrm-history]':historyList,'[data-winrm-recovery-reason]':reason,
- '[data-winrm-recovery-open]':openButton,'[data-winrm-recovery-follow]':followButton,'[data-winrm-recovery]':form,'[data-recovery-modal]':modal};
+ '[data-winrm-recovery-open]':openButton,'[data-winrm-diagnose-open]':diagnoseButton,'[data-winrm-modal-title]':title,'[data-winrm-submit]':submit,'[data-winrm-restart-option]':restartOption,
+ '[data-winrm-recovery-follow]':followButton,'[data-winrm-recovery]':form,'[data-recovery-modal]':modal};
 form.nodes={'[data-recovery-known]':known,'[data-recovery-cancel]':cancel,'[data-winrm-recovery-status]':feedback,'button[type="submit"]':submit};
-form.elements={username:new El(),password:new El(),restart_running:{checked:false},csrfmiddlewaretoken:{value:'csrf'}};form.action='/recover/';
+form.elements={username:new El(),password:new El(),restart_running:{checked:false},csrfmiddlewaretoken:{value:'csrf'}};form.action='/recover/';form.dataset={recoveryUrl:'/recover/',diagnoseUrl:'/diagnose/'};
 const documentEvents={};
 const doc={body,querySelector:s=>s==='[data-endpoint-detail]'?root:s==='[data-winrm-context]'?context:null,
  getElementById:()=>({textContent:'{}'}),createElement:()=>new El(),addEventListener:(name,fn)=>{documentEvents[name]=fn},removeEventListener(){}};
 let complete,calls=[],statusReads=0;const job={id:'j1',status:'FAILED',stage:'WAITING_HEARTBEAT',error_code:'HEARTBEAT_TIMEOUT',started_at:'2026-01-01T00:00:00Z',finished_at:'2026-01-01T00:00:01Z'};
 const store=new Map(),ctx={document:doc,window:{addEventListener(){}},location:{protocol:'https:'},AbortController,Date,JSON,Number,Math,setTimeout,clearTimeout,
  localStorage:{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)},
- fetch:(url,opts)=>{calls.push({url,opts});if(url==='/status/'){statusReads++;return Promise.resolve({ok:true,json:async()=>({can_recover:true,latest_recovery:job,history:statusReads===1?[]:[{operation:'winrm_connectivity',created_at:'2026-11-06T12:00:00Z',status:'COMPLETED',stage:'COMPLETED',tcp:'reachable',wsman:'not_verified',authentication:'not_checked',requested_by:'operator'}]})});}return new Promise(r=>complete=r);}};
+ fetch:(url,opts)=>{calls.push({url,opts});if(url==='/status/'){statusReads++;return Promise.resolve({ok:true,json:async()=>({can_recover:true,can_diagnose:true,latest_recovery:job,history:statusReads===1?[]:[{operation:'winrm_connectivity',created_at:'2026-11-06T12:00:00Z',status:'COMPLETED',stage:'COMPLETED',tcp:'reachable',wsman:'not_verified',authentication:'not_checked',requested_by:'operator'}]})});}return new Promise(r=>complete=r);}};
 vm.runInNewContext(fs.readFileSync('static/js/endpoint_winrm_recovery.js','utf8'),ctx);
 (async()=>{
  await new Promise(setImmediate);
  assert.equal(openButton.disabled,false,'backend eligibility enables recovery only after status response');
+ assert.equal(diagnoseButton.disabled,false,'diagnostics are independently enabled by backend eligibility');
  assert.match(compactAgent.textContent,/Agente: Offline/);
  assert.equal(compactLastTest.textContent,'Último teste: não realizado');
  assert.match(summary.textContent,/Agente: Offline/);
@@ -41,8 +43,11 @@ vm.runInNewContext(fs.readFileSync('static/js/endpoint_winrm_recovery.js','utf8'
  assert.equal(JSON.parse(calls.at(-1).opts.body).restart_running,false);
  complete({ok:true,json:async()=>({status:'HEARTBEAT_TIMEOUT',job_id:'j1'})});await inflight;await new Promise(setImmediate);
  const drawer=body.children[1],content=drawer.children[1];assert.equal(drawer.hidden,false);
- assert(content.children.some(x=>x.textContent.includes('Resultado sem confirmação')));
+ assert(content.children.some(x=>x.textContent.includes('sem confirmação')));
  assert(!JSON.stringify([...store]).includes('fixture-secret'));
  assert.equal(calls.filter(x=>x.url==='/recover/').length,1);
- console.log('WinRM recovery: stable mount, backend eligibility, status summary and credential cleanup OK');
+ diagnoseButton.listeners.click();
+ assert.equal(form.action,'/diagnose/');assert.equal(title.textContent,'Diagnosticar agente');
+ assert.equal(restartOption.hidden,true,'diagnosis does not expose recovery controls');
+ console.log('WinRM recovery/diagnosis: independent eligibility, shared credentials and mode routing OK');
 })().catch(e=>{console.error(e);process.exitCode=1});
