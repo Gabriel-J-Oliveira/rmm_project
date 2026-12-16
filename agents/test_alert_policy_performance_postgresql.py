@@ -18,7 +18,7 @@ from agents.alert_policy_engine import (
     HISTORY_LIMIT, TYPES, _breach, _decisions, _evidence, _projected_inventory_rows,
 )
 from agents.alerting import evaluate_all_alerts
-from agents.models import AgentMachine, AlertPolicy, InventorySnapshot
+from agents.models import AgentMachine, AlertPolicy, EndpointAlert, InventorySnapshot
 
 
 class QueryCounter:
@@ -120,7 +120,8 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                 }
                 disks = [
                     {'name': f'{letter}:', 'size_bytes': 1_000_000_000_000,
-                     'free_bytes': 50_000_000_000}
+                     'free_bytes': 500_000_000_000 if endpoint.hostname.endswith('-000')
+                     else 50_000_000_000}
                     for letter in ('C', 'D', 'E')
                 ]
                 if age not in full_bytes_by_age:
@@ -153,6 +154,18 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                     batch.clear()
             if batch:
                 InventorySnapshot.objects.bulk_create(batch, batch_size=200)
+
+        EndpointAlert.objects.create(
+            endpoint=endpoints[0], alert_type='disk_low', severity=EndpointAlert.SEVERITY_WARNING,
+            title='Synthetic active alert', description='Existing alert to exercise recovery transition.',
+            status=EndpointAlert.STATUS_OPEN, first_seen_at=now - timedelta(minutes=10),
+            last_seen_at=now - timedelta(minutes=1), source='alert_policy',
+            metadata={
+                'dedupe_key': 'disk_low:C:', 'policy': 'disk-critical',
+                'reading_at': (now - timedelta(minutes=1)).isoformat(),
+                'quality': 'current', 'notify_visual': True, 'notify_sound': False,
+            },
+        )
 
         self.assertEqual(
             InventorySnapshot.objects.filter(machine__hostname__startswith='alert-full-').count(),
@@ -257,6 +270,9 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
         baseline_summary = summary(samples['baseline'])
         optimized_summary = summary(samples['optimized'])
         self.assertLess(optimized_rows, baseline_rows)
+        self.assertEqual(samples['baseline'][0]['result'].resolved, 1)
+        self.assertEqual(samples['optimized'][0]['result'].resolved, 1)
+        self.assertTrue(samples['baseline'][0]['result'].created)
         self.assertLess(
             optimized_summary['logical_materialized_json_bytes'],
             baseline_summary['logical_materialized_json_bytes'],
