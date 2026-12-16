@@ -48,9 +48,9 @@ The benchmark measures the per-endpoint `_decisions` sweep with 48 synthetic sna
 
 | Endpoints | `_decisions` sweep seconds, before → after | Rows, before → after | Logical payload bytes, before → after | SQL queries, before → after | Python peak bytes, before → after |
 |---:|---:|---:|---:|---:|---:|
-| 100 | 1.861 → 1.427 (-23.3%) | 4,800 → 3,200 (-33.3%) | 11,256,000 → 912,000 (-91.9%) | 100 → 100 | 852,190 → 1,096,550 (+28.7%) |
-| 500 | 9.542 → 7.244 (-24.1%) | 24,000 → 16,000 (-33.3%) | 56,280,000 → 4,560,000 (-91.9%) | 500 → 500 | 1,312,350 → 2,223,175 (+69.4%) |
-| 1,000 | 19.436 → 14.780 (-24.0%) | 48,000 → 32,000 (-33.3%) | 112,560,000 → 9,120,000 (-91.9%) | 1,000 → 1,000 | 1,837,522 → 3,374,525 (+83.7%) |
+| 100 | 1.055 → 0.791 (-25.0%) | 4,800 → 3,200 (-33.3%) | 11,256,000 → 912,000 (-91.9%) | 100 → 100 | 850,174 → 1,098,469 (+29.2%) |
+| 500 | 5.642 → 4.178 (-25.9%) | 24,000 → 16,000 (-33.3%) | 56,280,000 → 4,560,000 (-91.9%) | 500 → 500 | 1,309,189 → 2,222,378 (+69.8%) |
+| 1,000 | 11.222 → 8.345 (-25.6%) | 48,000 → 32,000 (-33.3%) | 112,560,000 → 9,120,000 (-91.9%) | 1,000 → 1,000 | 1,837,249 → 3,374,320 (+83.7%) |
 
 Decision and current-evidence structures were equal at each size. The benchmark's 2 KB synthetic payload is much smaller than the observed production average of 23.9 KB. At this payload size, projected-row Python object overhead made `tracemalloc` peak higher despite substantially less JSON data and fewer rows. This result is retained as a limitation rather than presented as a memory win. The isolated benchmark does not measure whole-process RSS or database server memory; representative isolated data is needed to establish production memory impact.
 
