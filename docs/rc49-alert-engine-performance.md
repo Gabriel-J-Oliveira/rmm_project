@@ -42,6 +42,18 @@ For each fleet size it compares the previous full-model history read against the
 
 The SQLite workflow runs semantic regressions but is not treated as a substitute for the PostgreSQL benchmark. CI output from the PostgreSQL run is the quantitative result of record and must be copied here before a deployment decision. The production target of a complete maintenance run below 60 seconds remains unproven until the optimized code is deployed to a comparable non-production environment or measured during an authorized production observation.
 
+### PostgreSQL CI result (PostgreSQL 17.12, hosted runner)
+
+The benchmark measures the per-endpoint `_decisions` sweep with 48 synthetic snapshots per endpoint and a five-minute duration; it is not a whole maintenance run. Each query's count is unchanged in this isolated comparison. `evaluate_all_alerts` separately batches the latest-snapshot and active-alert reads, verified with a 21-endpoint query-shape regression.
+
+| Endpoints | `_decisions` sweep seconds, before → after | Rows, before → after | Logical payload bytes, before → after | SQL queries, before → after | Python peak bytes, before → after |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 0.948 → 0.733 (-22.7%) | 4,800 → 3,200 (-33.3%) | 11,256,000 → 912,000 (-91.9%) | 100 → 100 | 845,752 → 1,087,182 (+28.6%) |
+| 500 | 4.751 → 3.711 (-21.9%) | 24,000 → 16,000 (-33.3%) | 56,280,000 → 4,560,000 (-91.9%) | 500 → 500 | 1,300,052 → 2,218,199 (+70.6%) |
+| 1,000 | 9.607 → 7.562 (-21.3%) | 48,000 → 32,000 (-33.3%) | 112,560,000 → 9,120,000 (-91.9%) | 1,000 → 1,000 | 1,831,600 → 3,369,605 (+83.9%) |
+
+Decision and current-evidence structures were equal at each size. The benchmark's 2 KB synthetic payload is much smaller than the observed production average of 23.9 KB. At this payload size, projected-row Python object overhead made `tracemalloc` peak higher despite substantially less JSON data and fewer rows. This result is retained as a limitation rather than presented as a memory win. The isolated benchmark does not measure whole-process RSS or database server memory; representative isolated data is needed to establish production memory impact.
+
 ## Remaining measurement limits
 
 - Production `pg_stat_statements` was unavailable, so no per-query execution-time attribution exists.
