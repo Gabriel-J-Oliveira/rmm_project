@@ -48,11 +48,11 @@ This benchmark measures the per-endpoint `_decisions` sweep with 48 synthetic sn
 
 | Endpoints | `_decisions` sweep seconds, before → after | Rows, before → after | Logical payload bytes, before → after | SQL queries, before → after | Sampled process RSS peak, before → after |
 |---:|---:|---:|---:|---:|---:|
-| 100 | 0.268 → 0.301 (+12.3%) | 4,800 → 3,200 (-33.3%) | 11,256,000 → 912,000 (-91.9%) | 100 → 100 | 189,620,224 → 189,620,224 |
-| 500 | 1.324 → 1.448 (+9.4%) | 24,000 → 16,000 (-33.3%) | 56,280,000 → 4,560,000 (-91.9%) | 500 → 500 | 252,907,520 → 252,854,272 |
-| 1,000 | 2.704 → 2.952 (+9.2%) | 48,000 → 32,000 (-33.3%) | 112,560,000 → 9,120,000 (-91.9%) | 1,000 → 1,000 | 370,704,384 → 370,704,384 |
+| 100 | 0.373 → 0.384 (+2.9%) | 4,800 → 3,200 (-33.3%) | 11,256,000 → 912,000 (-91.9%) | 100 → 100 | 189,526,016 → 189,526,016 |
+| 500 | 1.869 → 1.906 (+2.0%) | 24,000 → 16,000 (-33.3%) | 56,280,000 → 4,560,000 (-91.9%) | 500 → 500 | 252,915,712 → 252,862,464 |
+| 1,000 | 3.744 → 3.855 (+3.0%) | 48,000 → 32,000 (-33.3%) | 112,560,000 → 9,120,000 (-91.9%) | 1,000 → 1,000 | 370,692,096 → 370,692,096 |
 
-Decision and current-evidence structures were equal at each size. With only 48 snapshots and small synthetic payloads, projection overhead outweighed the saved work and this microbenchmark was 9–12% slower. The production-shaped benchmark below measures the long-history, large-payload case that motivated this optimization. Sampled RSS values in this table are absolute process peaks in the same worker, not fresh-process memory comparisons.
+Decision and current-evidence structures were equal at each size. With only 48 snapshots and small synthetic payloads, projection overhead slightly outweighed the saved work and this microbenchmark was 2–3% slower. The production-shaped benchmark below measures the long-history, large-payload case that motivated this optimization. Sampled RSS values in this table are absolute process peaks in the same worker, not fresh-process memory comparisons.
 
 ## Final review corrections and production-shaped benchmark
 
@@ -62,24 +62,24 @@ Decision and current-evidence structures were equal at each size. With only 48 s
 - `evaluate_all_alerts` now captures one evaluation timestamp and uses it for prefetched snapshots and later legacy/policy queries. Snapshots arriving after that cutoff cannot be combined with an older preloaded scope snapshot.
 - A separate PostgreSQL benchmark runs the complete `evaluate_all_alerts(..., dry_run=True)` path, including legacy alerting, using 100 synthetic endpoints, 1,441 snapshots per endpoint, approximately 24 KB average JSON payloads, and larger samples. A pre-existing active alert exercises a recovery transition; the other synthetic endpoints exercise active alert decisions. It records sampled process RSS, queries, history rows and logical JSON materialization. JSON serialization is outside the timed evaluation.
 
-### Full-evaluator PostgreSQL result (run 49871348022, PostgreSQL 17.12)
+### Full-evaluator PostgreSQL result (run 49874093483, PostgreSQL 17.12)
 
 | Metric | Baseline full-row history | Optimized projection |
 |---|---:|---:|
-| `evaluate_all_alerts(..., dry_run=True)` time (median of 2) | 17.162 s | 7.302 s |
+| `evaluate_all_alerts(..., dry_run=True)` time (median of 2) | 25.687 s | 9.340 s |
 | History rows materialized across 100 endpoints | 144,100 | 100 |
 | Logical JSON materialized, including latest-snapshot prefetch | 3,543,352,900 bytes | 2,520,600 bytes |
 | SQL queries, including legacy path | 604 | 604 |
-| Sampled process RSS peak | 216,446,976 bytes | 186,867,712 bytes |
-| RSS increase above that sweep's starting RSS | 38,313,984 bytes | 4,096 bytes |
+| Sampled process RSS peak | 216,514,560 bytes | 187,035,648 bytes |
+| RSS increase above that sweep's starting RSS | 38,623,232 bytes | 4,096 bytes |
 
-The synthetic payload average was 24,573 JSON bytes and the largest sample was 128,701 bytes. This workload produced a 57.5% lower evaluator time and 99.93% fewer logical JSON bytes. Baseline and optimized results were equal, including a recovery transition for an existing alert and creation decisions for endpoints with active disk breaches. Execution order alternated between baseline-first and optimized-first. RSS was sampled every 5 ms in the same process; allocator reuse can affect per-sweep peaks, so the RSS comparison is indicative rather than a fresh-process memory guarantee.
+The synthetic payload average was 24,573 JSON bytes and the largest sample was 128,701 bytes. This workload produced a 63.6% lower evaluator time and 99.93% fewer logical JSON bytes. Baseline and optimized results were equal, including a recovery transition for an existing alert and creation decisions for endpoints with active disk breaches. The enabled/disabled policy set matches the production policy snapshot used to construct the benchmark. Execution order alternated between baseline-first and optimized-first. RSS was sampled every 5 ms in the same process; allocator reuse can affect per-sweep peaks, so the RSS comparison is indicative rather than a fresh-process memory guarantee.
 
 This is the full alert evaluator, not the complete maintenance command. It supports the sub-60-second target for alert evaluation in this synthetic PostgreSQL workload, but does not prove the full production maintenance run will be below 60 seconds.
 
 ## Browser gate comparison
 
-The `Enrollment Identity` run 49871348058 on branch commit `513ffc8` failed the isolated browser comparison at `continuity_wait_for_command_start` with `browser_condition_timeout`; Chrome became ready in 340 ms and temporary process/profile cleanup succeeded. A workflow-dispatch run 49866607877 on unchanged `main` reproduced failures after launch: the isolated comparison timed out at `continuity_restore_after_command` after Chrome was ready in 526 ms, and the .NET/terminal E2E reported `cdp_timeout` at `chrome_session_enable` / `Network.setCookie` after Chrome was ready in 309 ms. Cleanup succeeded. These failures are pre-existing on `main` and occur after Chrome startup, but their underlying timeout cause remains undetermined. The final-head browser workflow is being revalidated separately. The evidence does not support changing Terminal behavior or weakening the checks; no independent infrastructure correction is justified yet.
+The final-head `Enrollment Identity` run 49874093594 on commit `38eaa20` failed the isolated browser comparison at `continuity_restore_after_command` with `browser_condition_timeout`; Chrome became ready in 422 ms, and process/profile cleanup succeeded. An earlier branch run 49871348058 on `513ffc8` timed out at `continuity_wait_for_command_start` after Chrome was ready in 340 ms. A workflow-dispatch run 49866607877 on unchanged `main` reproduced failures after launch: the isolated comparison timed out at `continuity_restore_after_command` after Chrome was ready in 526 ms, and the .NET/terminal E2E reported `cdp_timeout` at `chrome_session_enable` / `Network.setCookie` after Chrome was ready in 309 ms. Cleanup succeeded in these runs. This proves the browser gate failure class exists on clean `main` and the branch, but the underlying cause remains undetermined. The evidence does not support changing Terminal behavior or weakening the checks; no independent infrastructure correction is justified yet.
 
 - Production `pg_stat_statements` was unavailable, so no per-query execution-time attribution exists.
 - Historical per-task memory and CPU are not stored in `MaintenanceRun`; journal samples provide per-process totals only.
