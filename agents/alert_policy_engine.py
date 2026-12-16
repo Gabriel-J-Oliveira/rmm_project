@@ -1,5 +1,6 @@
 from bisect import bisect_right
 from datetime import datetime, timedelta
+import json
 from math import isfinite
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -23,6 +24,17 @@ HISTORY_FETCH_CHUNK = 32
 INVENTORY_METRICS = {'disk': ('disks', 'disk'), 'uptime': ('uptime_seconds', 'system'),
                      'antivirus': ('defender_status', 'security')}
 _SNAPSHOT_UNSET = object()
+
+
+def _projected_json_truthy(value):
+    """Match Python truthiness for JSON subtrees across database backends."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            # A JSON string scalar remains truthy unless it is empty.
+            pass
+    return bool(value)
 
 
 class Reading(NamedTuple):
@@ -251,6 +263,10 @@ def _projected_inventory_rows(endpoint, metrics, *, latest, now):
     # inherited observation time is identical to the snapshot row timestamp.
     annotations = {
         'alert_snapshot_source': KeyTextTransform('snapshot_source', 'raw_payload'),
+        # _inventory_timestamp() branches on the truthiness of this entire
+        # object after checking its metric-specific keys. Preserve that fact
+        # when it contains only unprojected fields.
+        'alert_heartbeat_inventory': KeyTransform('heartbeat_inventory', 'raw_payload'),
         'alert_heartbeat_unknown_fields': KeyTransform(
             'unknown_fields', KeyTransform('heartbeat_inventory', 'raw_payload')),
         'alert_heartbeat_observed_fields': KeyTransform(
@@ -288,6 +304,7 @@ def _projected_inventory_rows(endpoint, metrics, *, latest, now):
     def project(row):
         raw = {'snapshot_source': row.get('alert_snapshot_source')}
         heartbeat = {}
+        heartbeat_inventory_present = _projected_json_truthy(row.get('alert_heartbeat_inventory'))
         unknown_fields = row.get('alert_heartbeat_unknown_fields')
         observed_fields = row.get('alert_heartbeat_observed_fields')
         if unknown_fields is not None:
@@ -319,6 +336,10 @@ def _projected_inventory_rows(endpoint, metrics, *, latest, now):
                 inherited[field] = {'collected_at': inherited_at}
         if heartbeat:
             raw['heartbeat_inventory'] = heartbeat
+        elif heartbeat_inventory_present:
+            # _inventory_timestamp() only needs truthiness here; do not copy
+            # unrelated heartbeat fields into the projected Python object.
+            raw['heartbeat_inventory'] = {'_projection_present': True}
         if observations:
             raw['inventory_observations'] = observations
         if collections:
@@ -396,12 +417,12 @@ def _decisions(endpoint, policies, now, *, latest_snapshot=_SNAPSHOT_UNSET):
 
 
 @transaction.atomic
-def evaluate_policies(endpoint, policies, *, dry_run=False, latest_snapshot=_SNAPSHOT_UNSET):
+def evaluate_policies(endpoint, policies, *, dry_run=False, latest_snapshot=_SNAPSHOT_UNSET, evaluated_at=None):
     from .alerting import audit_alert, create_event
 
     if not dry_run:
         endpoint = AgentMachine.objects.select_for_update().get(pk=endpoint.pk)
-    now = timezone.now()
+    now = evaluated_at or timezone.now()
     policy_index = {rule.pk: rule for rule in policies}
     active_statuses = (EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED)
     alerts = endpoint.alerts.filter(status__in=active_statuses, alert_type__in=TYPES.values(),

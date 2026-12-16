@@ -56,6 +56,20 @@ Decision and current-evidence structures were equal at each size. The benchmark'
 
 ## Remaining measurement limits
 
+## Final review corrections and production-shaped benchmark
+
+- The small 100/500/1,000 endpoint benchmark now alternates actual execution order (`baseline` then `optimized`, then `optimized` then `baseline`) instead of reversing already-completed measurements. Its logical JSON-size calculations are outside the timed interval.
+- Projection equivalence preserves whether `heartbeat_inventory` was non-empty even when it contains only fields that the alert evaluator does not project. This matters when `snapshot_source` is absent: `_inventory_timestamp()` must still take the heartbeat branch instead of falling back to the snapshot row timestamp.
+- Regression coverage compares full and projected timestamps/evidence for absent source, empty heartbeat, non-empty unprojected heartbeat, and inherited evidence.
+- `evaluate_all_alerts` now captures one evaluation timestamp and uses it for prefetched snapshots and later legacy/policy queries. Snapshots arriving after that cutoff cannot be combined with an older preloaded scope snapshot.
+- A separate PostgreSQL benchmark runs the complete `evaluate_all_alerts(..., dry_run=True)` path, including legacy alerting, using 100 synthetic endpoints, 1,441 snapshots per endpoint, approximately 24 KB average JSON payloads, and larger samples. It records sampled process RSS, queries, history rows and logical JSON materialization. JSON serialization is outside the timed evaluation. Results will be recorded from the dedicated CI run.
+
+The `tracemalloc` figures above belong to the original 48-snapshot microbenchmark and are not RSS. The new full-evaluator benchmark reports sampled process RSS as a separate measurement.
+
+## Browser gate comparison
+
+The final-head `Enrollment Identity` workflow failed the isolated browser comparison at `continuity_wait_for_command_start` with `browser_condition_timeout`; Chrome became ready in 340 ms and temporary process/profile cleanup succeeded. A workflow-dispatch run on the unchanged `main` is being used to determine whether the same wait failure exists there. The failure occurs after Chrome/CDP startup. No Terminal behavior or test assertions have been changed without evidence of a product defect or a concrete harness correction.
+
 - Production `pg_stat_statements` was unavailable, so no per-query execution-time attribution exists.
 - Historical per-task memory and CPU are not stored in `MaintenanceRun`; journal samples provide per-process totals only.
 - Exact table growth rates and audit-event percentages were not measured. Do not infer retention requirements from a one-time table size or block sample.

@@ -123,8 +123,8 @@ def audit_alert(alert, event_type, title, description, severity=None, actor_type
     )
 
 
-def evaluate_endpoint(endpoint, options, *, unknown_keys=None, snapshot=_SNAPSHOT_UNSET):
-    now = timezone.now()
+def evaluate_endpoint(endpoint, options, *, unknown_keys=None, snapshot=_SNAPSHOT_UNSET, evaluated_at=None):
+    now = evaluated_at or timezone.now()
     if snapshot is _SNAPSHOT_UNSET:
         snapshot = endpoint.inventory_snapshots.order_by('-received_at').first()
     alerts = []
@@ -467,11 +467,15 @@ def evaluate_all_alerts(options, dry_run=False):
     from .alert_policy_engine import evaluate_policies
 
     result = AlertEvaluationResult()
+    # Use one time boundary for the prefetched snapshots and every subsequent
+    # policy/history query. This prevents a snapshot arriving mid-run from
+    # being combined with a preloaded scope snapshot from an earlier point.
+    evaluated_at = timezone.now()
     policies = list(AlertPolicy.objects.prefetch_related('endpoints'))
     prefetches = [
         Prefetch(
             'inventory_snapshots',
-            queryset=InventorySnapshot.objects.order_by('-received_at')[:1],
+            queryset=InventorySnapshot.objects.filter(received_at__lte=evaluated_at).order_by('-received_at')[:1],
             to_attr='_alert_latest_received_snapshot',
         ),
     ]
@@ -480,7 +484,7 @@ def evaluate_all_alerts(options, dry_run=False):
     ) for rule in policies):
         prefetches.append(Prefetch(
             'inventory_snapshots',
-            queryset=InventorySnapshot.objects.filter(collected_at__lte=timezone.now()).order_by(
+            queryset=InventorySnapshot.objects.filter(collected_at__lte=evaluated_at).order_by(
                 '-collected_at', '-received_at')[:1],
             to_attr='_alert_latest_collected_snapshot',
         ))
@@ -493,10 +497,12 @@ def evaluate_all_alerts(options, dry_run=False):
         desired = evaluate_endpoint(
             endpoint, options, unknown_keys=unknown_keys,
             snapshot=latest_received[0] if latest_received else None,
+            evaluated_at=evaluated_at,
         )
         managed, counts, actions = evaluate_policies(
             endpoint, policies, dry_run=dry_run,
             latest_snapshot=latest_collected[0] if latest_collected else None,
+            evaluated_at=evaluated_at,
         )
         desired = [item for item in desired if item['dedupe_key'] not in managed]
         endpoint_result = apply_alerts_for_endpoint(

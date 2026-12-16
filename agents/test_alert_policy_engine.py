@@ -14,6 +14,7 @@ from agents.alert_policy_engine import (
     _breach,
     _evidence,
     _inventory,
+    _inventory_timestamp,
     _projected_inventory_rows,
     TYPES,
     evaluate_policies,
@@ -256,6 +257,97 @@ class AlertPolicyEngineTests(TestCase):
                 expected_firing.setdefault(key, (rule, resource, readings[0]))
         self.assertEqual(optimized_firing, expected_firing)
         self.assertEqual(optimized_current, expected_current)
+
+    def test_projection_preserves_truthy_unprojected_heartbeat_without_snapshot_source(self):
+        rule = AlertPolicy.objects.get(pk='disk-critical')
+        rule.max_age_minutes = 60
+        rule.duration_minutes = 0
+        rule.save(update_fields=['max_age_minutes', 'duration_minutes'])
+        cases = (
+            # A non-empty heartbeat with fields outside the projection still
+            # makes _inventory_timestamp() take its heartbeat branch.
+            {'heartbeat_inventory': {'observed_at': self.now.isoformat(), 'future_field': 'x'}},
+            # An empty heartbeat remains false and therefore follows the
+            # legacy collected_at fallback when snapshot_source is absent.
+            {'heartbeat_inventory': {}},
+            # Missing heartbeat and source also follows collected_at.
+            {},
+        )
+        for raw_payload in cases:
+            with self.subTest(raw_payload=raw_payload):
+                InventorySnapshot.objects.all().delete()
+                latest = InventorySnapshot.objects.create(
+                    machine=self.endpoint, hostname=self.endpoint.hostname,
+                    collected_at=self.now, received_at=self.now,
+                    disks=[{'name': 'C:', 'size_bytes': 100, 'free_bytes': 1}],
+                    raw_payload=raw_payload,
+                )
+                with patch('agents.alert_policy_engine.timezone.now', return_value=self.now):
+                    full_rows = list(self.endpoint.inventory_snapshots.filter(
+                        collected_at__lte=self.now,
+                    ).order_by('-collected_at', '-received_at')[:1441])
+                    projected_rows = _projected_inventory_rows(
+                        self.endpoint, [rule], latest=latest, now=self.now,
+                    )
+                expected_timestamp = _inventory_timestamp(rule, full_rows[0])
+                if expected_timestamp is None or not (
+                    self.now - expected_timestamp <= timedelta(minutes=rule.max_age_minutes)
+                ):
+                    self.assertEqual(projected_rows, [])
+                else:
+                    self.assertEqual(len(projected_rows), 1)
+                    self.assertEqual(
+                        expected_timestamp,
+                        _inventory_timestamp(rule, projected_rows[0]),
+                    )
+                self.assertEqual(
+                    _inventory(rule, full_rows, self.now),
+                    _inventory(rule, projected_rows, self.now),
+                )
+
+    def test_fleet_evaluation_uses_one_snapshot_time_boundary(self):
+        AlertPolicy.objects.update(enabled=False)
+        rule = AlertPolicy.objects.get(pk='disk-critical')
+        rule.enabled = True
+        rule.threshold = 95
+        rule.recovery_threshold = 90
+        rule.duration_minutes = 0
+        rule.max_age_minutes = 60
+        rule.save(update_fields=['enabled', 'threshold', 'recovery_threshold', 'duration_minutes', 'max_age_minutes'])
+        InventorySnapshot.objects.create(
+            machine=self.endpoint, hostname=self.endpoint.hostname,
+            collected_at=self.now, received_at=self.now,
+            disks=[{'name': 'C:', 'size_bytes': 100, 'free_bytes': 90}],
+        )
+        original_projection = _projected_inventory_rows
+        inserted_future = False
+
+        def insert_newer_snapshot(endpoint, metrics, *, latest, now):
+            nonlocal inserted_future
+            if endpoint.pk == self.endpoint.pk and not inserted_future:
+                inserted_future = True
+                future = self.now + timedelta(seconds=1)
+                InventorySnapshot.objects.create(
+                    machine=self.endpoint, hostname=self.endpoint.hostname,
+                    collected_at=future, received_at=future,
+                    disks=[{'name': 'C:', 'size_bytes': 100, 'free_bytes': 0}],
+                    raw_payload={'snapshot_source': 'collection'},
+                )
+            return original_projection(endpoint, metrics, latest=latest, now=now)
+
+        options = {
+            'offline_warning_hours': 1, 'offline_critical_hours': 24,
+            'disk_critical_free_percent': 10, 'disk_warning_free_percent': 15,
+            'uptime_warning_days': 15, 'uptime_critical_days': 30,
+            'stale_inventory_hours': 24,
+        }
+        with patch('agents.alerting.timezone.now', return_value=self.now), patch(
+            'agents.alert_policy_engine._projected_inventory_rows', side_effect=insert_newer_snapshot,
+        ):
+            result = evaluate_all_alerts(options, dry_run=True)
+        self.assertTrue(inserted_future)
+        self.assertEqual(result.endpoints_evaluated, 1)
+        self.assertEqual(result.created, 0)
 
     def test_inventory_rules_without_current_fresh_evidence_do_not_load_history(self):
         rule = AlertPolicy.objects.get(pk='disk-critical')
