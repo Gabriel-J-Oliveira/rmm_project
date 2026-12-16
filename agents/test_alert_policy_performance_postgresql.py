@@ -179,4 +179,3 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                 'optimized': optimized_summary,
                 'decision_equivalence': True,
             }, sort_keys=True))
-
