@@ -3,6 +3,7 @@ from datetime import timedelta
 
 from django.utils import timezone
 from django.conf import settings
+from django.db.models import Prefetch
 
 from agents.audit import create_audit_event
 from agents.software_catalog import (
@@ -12,7 +13,9 @@ from agents.software_catalog import (
 )
 from agents.versioning import compare_versions
 
-from .models import AgentMachine, AlertEvent, EndpointAlert
+from .models import AgentMachine, AlertEvent, AlertPolicy, EndpointAlert, InventorySnapshot
+
+_SNAPSHOT_UNSET = object()
 
 
 ANTIVIRUS_SOFTWARE = [
@@ -120,9 +123,10 @@ def audit_alert(alert, event_type, title, description, severity=None, actor_type
     )
 
 
-def evaluate_endpoint(endpoint, options, *, unknown_keys=None):
+def evaluate_endpoint(endpoint, options, *, unknown_keys=None, snapshot=_SNAPSHOT_UNSET):
     now = timezone.now()
-    snapshot = endpoint.inventory_snapshots.order_by('-received_at').first()
+    if snapshot is _SNAPSHOT_UNSET:
+        snapshot = endpoint.inventory_snapshots.order_by('-received_at').first()
     alerts = []
     if unknown_keys is None:
         unknown_keys = set()
@@ -329,16 +333,23 @@ def evaluate_endpoint(endpoint, options, *, unknown_keys=None):
     return alerts
 
 
-def apply_alerts_for_endpoint(endpoint, desired_alerts, dry_run=False, *, unknown_keys=()):
+def apply_alerts_for_endpoint(endpoint, desired_alerts, dry_run=False, *, unknown_keys=(), active_alerts=None):
     result = AlertEvaluationResult()
     now = timezone.now()
     desired_keys = {item['dedupe_key'] for item in desired_alerts}
 
-    active_existing = EndpointAlert.objects.filter(
-        endpoint=endpoint,
-        status__in=[EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED],
-        is_temporary=False,
-    ).exclude(source__in=('continuous_telemetry', 'alert_policy'))
+    if active_alerts is None:
+        active_existing = EndpointAlert.objects.filter(
+            endpoint=endpoint,
+            status__in=[EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED],
+            is_temporary=False,
+        ).exclude(source__in=('continuous_telemetry', 'alert_policy'))
+    else:
+        active_existing = [
+            alert for alert in active_alerts
+            if alert.status in (EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED)
+            and not alert.is_temporary and alert.source not in ('continuous_telemetry', 'alert_policy')
+        ]
 
     existing_by_key = {
         alert.metadata.get('dedupe_key'): alert
@@ -346,10 +357,13 @@ def apply_alerts_for_endpoint(endpoint, desired_alerts, dry_run=False, *, unknow
         if alert.metadata.get('dedupe_key')
     }
     resolved_by_key = {}
-    for alert in EndpointAlert.objects.filter(endpoint=endpoint, status=EndpointAlert.STATUS_RESOLVED).exclude(source='alert_policy').order_by('-resolved_at', '-updated_at'):
-        dedupe_key = alert.metadata.get('dedupe_key')
-        if dedupe_key and dedupe_key not in resolved_by_key:
-            resolved_by_key[dedupe_key] = alert
+    if desired_alerts:
+        for alert in EndpointAlert.objects.filter(
+            endpoint=endpoint, status=EndpointAlert.STATUS_RESOLVED,
+        ).exclude(source='alert_policy').order_by('-resolved_at', '-updated_at'):
+            dedupe_key = alert.metadata.get('dedupe_key')
+            if dedupe_key and dedupe_key not in resolved_by_key:
+                resolved_by_key[dedupe_key] = alert
 
     for item in desired_alerts:
         alert = existing_by_key.get(item['dedupe_key'])
@@ -458,17 +472,51 @@ def apply_alerts_for_endpoint(endpoint, desired_alerts, dry_run=False, *, unknow
 
 def evaluate_all_alerts(options, dry_run=False):
     from .alert_policy_engine import evaluate_policies
-    from .models import AlertPolicy
 
     result = AlertEvaluationResult()
     policies = list(AlertPolicy.objects.prefetch_related('endpoints'))
-    for endpoint in AgentMachine.objects.filter(is_active=True).iterator(chunk_size=100):
+    active_statuses = (EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED)
+    prefetches = [
+        Prefetch(
+            'inventory_snapshots',
+            queryset=InventorySnapshot.objects.order_by('-received_at')[:1],
+            to_attr='_alert_latest_received_snapshot',
+        ),
+        Prefetch(
+            'alerts',
+            queryset=EndpointAlert.objects.filter(status__in=active_statuses, is_temporary=False),
+            to_attr='_alert_active_rows',
+        ),
+    ]
+    if any(rule.scope in (
+        AlertPolicy.Scope.SERVERS, AlertPolicy.Scope.DESKTOPS,
+    ) for rule in policies):
+        prefetches.append(Prefetch(
+            'inventory_snapshots',
+            queryset=InventorySnapshot.objects.filter(collected_at__lte=timezone.now()).order_by(
+                '-collected_at', '-received_at')[:1],
+            to_attr='_alert_latest_collected_snapshot',
+        ))
+    endpoints = AgentMachine.objects.filter(is_active=True).prefetch_related(*prefetches)
+    for endpoint in endpoints.iterator(chunk_size=100):
         result.endpoints_evaluated += 1
         unknown_keys = set()
-        desired = evaluate_endpoint(endpoint, options, unknown_keys=unknown_keys)
-        managed, counts, actions = evaluate_policies(endpoint, policies, dry_run=dry_run)
+        latest_received = getattr(endpoint, '_alert_latest_received_snapshot', [])
+        latest_collected = getattr(endpoint, '_alert_latest_collected_snapshot', [])
+        active_alerts = getattr(endpoint, '_alert_active_rows', [])
+        desired = evaluate_endpoint(
+            endpoint, options, unknown_keys=unknown_keys,
+            snapshot=latest_received[0] if latest_received else None,
+        )
+        managed, counts, actions = evaluate_policies(
+            endpoint, policies, dry_run=dry_run,
+            latest_snapshot=latest_collected[0] if latest_collected else None,
+            active_alerts=active_alerts,
+        )
         desired = [item for item in desired if item['dedupe_key'] not in managed]
-        endpoint_result = apply_alerts_for_endpoint(endpoint, desired, dry_run=dry_run, unknown_keys=unknown_keys)
+        endpoint_result = apply_alerts_for_endpoint(
+            endpoint, desired, dry_run=dry_run, unknown_keys=unknown_keys, active_alerts=active_alerts,
+        )
         result.created += counts['created']
         result.updated += counts['updated']
         result.resolved += counts['resolved']

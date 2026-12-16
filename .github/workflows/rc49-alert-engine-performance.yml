@@ -1,0 +1,75 @@
+name: RC49 Alert Engine Performance
+
+on:
+  pull_request:
+    paths:
+      - 'agents/alert_policy_engine.py'
+      - 'agents/alerting.py'
+      - 'agents/test_alert_policy_engine.py'
+      - 'agents/test_alert_policy_performance_postgresql.py'
+      - 'docs/rc49-alert-engine-performance.md'
+      - '.github/workflows/rc49-alert-engine-performance.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sqlite-regressions:
+    name: Alert policy regressions and schema checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings_test
+      DATABASE_URL: 'sqlite:///:memory:'
+      DJANGO_SECRET_KEY: synthetic-rc49-alert-test-key
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Django and migration graph checks
+        run: |
+          python manage.py check --settings=config.settings_test
+          python manage.py makemigrations --check --dry-run --settings=config.settings_test
+          git diff --check
+      - name: Alert engine regressions
+        run: >-
+          python manage.py test agents.test_alert_policy_engine
+          --settings=config.settings_test --noinput --verbosity 2
+
+  postgres-benchmark:
+    name: PostgreSQL equivalence and 100-1000 endpoint benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: nightowl_rc46_isolated
+          POSTGRES_USER: nightowl_test
+          POSTGRES_PASSWORD: isolated-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nightowl_test -d nightowl_rc46_isolated"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings_test_automations_postgres
+      NIGHTOWL_TEST_POSTGRES_URL: postgresql://nightowl_test:isolated-ci-only@127.0.0.1:5432/nightowl_rc46_isolated
+      DJANGO_SECRET_KEY: synthetic-rc49-alert-postgres-key
+      NIGHTOWL_RUN_ALERT_BENCHMARKS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: PostgreSQL alert semantics and scale benchmark
+        run: >-
+          python manage.py test agents.test_alert_policy_engine
+          agents.test_alert_policy_performance_postgresql
+          --settings=config.settings_test_automations_postgres --noinput --verbosity 2
