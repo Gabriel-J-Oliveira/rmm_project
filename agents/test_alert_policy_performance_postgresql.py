@@ -11,13 +11,21 @@ from unittest.mock import patch
 
 from django.db import connection
 from django.test import TestCase
-from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from agents.alert_policy_engine import (
     TYPES, _breach, _decisions, _evidence, _projected_inventory_rows,
 )
 from agents.models import AgentMachine, AlertPolicy, InventorySnapshot
+
+
+class QueryCounter:
+    def __init__(self):
+        self.count = 0
+
+    def __call__(self, execute, sql, params, many, context):
+        self.count += 1
+        return execute(sql, params, many, context)
 
 
 @skipUnless(os.environ.get('NIGHTOWL_RUN_ALERT_BENCHMARKS') == '1', 'Dedicated PostgreSQL benchmark only.')
@@ -115,20 +123,22 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
             gc.collect()
             tracemalloc.start()
             started = time.perf_counter()
-            with CaptureQueriesContext(connection) as baseline_query_log:
+            baseline_query_counter = QueryCounter()
+            with connection.execute_wrapper(baseline_query_counter):
                 baseline_rows, baseline_bytes, baseline_decisions = baseline_sweep()
             baseline_seconds = time.perf_counter() - started
-            baseline_queries = len(baseline_query_log)
+            baseline_queries = baseline_query_counter.count
             _, baseline_peak = tracemalloc.get_traced_memory()
             tracemalloc.stop()
 
             gc.collect()
             tracemalloc.start()
             started = time.perf_counter()
-            with CaptureQueriesContext(connection) as optimized_query_log:
+            optimized_query_counter = QueryCounter()
+            with connection.execute_wrapper(optimized_query_counter):
                 optimized_rows, optimized_bytes, optimized_decisions = optimized_sweep()
             optimized_seconds = time.perf_counter() - started
-            optimized_queries = len(optimized_query_log)
+            optimized_queries = optimized_query_counter.count
             _, optimized_peak = tracemalloc.get_traced_memory()
             tracemalloc.stop()
 
