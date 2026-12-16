@@ -35,6 +35,7 @@ class RssPeakSampler:
     def __init__(self, interval_seconds=0.005):
         self.interval_seconds = interval_seconds
         self.stop_event = Event()
+        self.start_bytes = 0
         self.peak_bytes = 0
         self.thread = None
 
@@ -45,7 +46,8 @@ class RssPeakSampler:
         return resident_pages * os.sysconf('SC_PAGE_SIZE')
 
     def __enter__(self):
-        self.peak_bytes = self.read_rss_bytes()
+        self.start_bytes = self.read_rss_bytes()
+        self.peak_bytes = self.start_bytes
 
         def sample():
             while not self.stop_event.wait(self.interval_seconds):
@@ -103,6 +105,7 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                 padding = padding_large if age == large_age else padding_normal
                 raw_payload = {
                     'snapshot_source': 'collection',
+                    'synthetic_age_minutes': age,
                     'collections': {
                         'disk': {'collected_at': at.isoformat()},
                         'system': {'collected_at': at.isoformat()},
@@ -187,7 +190,9 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
             ).order_by('-collected_at', '-received_at')[:HISTORY_LIMIT])
             baseline_rows += len(rows)
             for row in rows:
-                age = int((now - row.collected_at).total_seconds() // 60)
+                # Fixture creation takes minutes. Use its explicit age marker
+                # for materialization accounting, not wall-clock drift.
+                age = row.raw_payload['synthetic_age_minutes']
                 baseline_bytes += full_bytes_by_age[age]
             return rows
 
@@ -207,7 +212,9 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
             return {
                 'seconds': time.perf_counter() - started,
                 'queries': query_counter.count,
+                'rss_start_bytes': rss.start_bytes,
                 'peak_rss_bytes': rss.peak_bytes,
+                'peak_rss_delta_bytes': max(0, rss.peak_bytes - rss.start_bytes),
                 'result': result,
                 'sweep': sweep_name,
             }
@@ -241,7 +248,10 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
             return {
                 field: round(median(row[field] for row in rows), 3)
                 if field == 'seconds' else int(median(row[field] for row in rows))
-                for field in ('seconds', 'queries', 'peak_rss_bytes', 'logical_materialized_json_bytes')
+                for field in (
+                    'seconds', 'queries', 'rss_start_bytes', 'peak_rss_bytes',
+                    'peak_rss_delta_bytes', 'logical_materialized_json_bytes',
+                )
             }
 
         baseline_summary = summary(samples['baseline'])
