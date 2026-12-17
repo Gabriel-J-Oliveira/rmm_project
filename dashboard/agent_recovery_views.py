@@ -15,7 +15,7 @@ from dashboard.agent_recovery import (
     recovery_requires_reconciliation,
 )
 from dashboard.remote_install import InstallFailure
-from dashboard.remote_install_preflight import ProbeFailure
+from dashboard.remote_install_preflight import ProbeFailure, _sanitize_remote_stderr
 from dashboard.remote_install_batch_views import _body
 
 
@@ -170,10 +170,23 @@ def recovery_status(request, pk):
     diagnostic_operation = None
     if latest_diagnostic:
         diagnostics = latest_diagnostic.diagnostics if isinstance(latest_diagnostic.diagnostics, dict) else {}
+        raw_failure = diagnostics.get('failure') if isinstance(diagnostics.get('failure'), dict) else {}
+        failure = {}
+        for key in ('code', 'stage', 'category'):
+            value = raw_failure.get(key)
+            if isinstance(value, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', value):
+                failure[key] = value
+        exit_code = raw_failure.get('remote_exit_code')
+        if type(exit_code) is int and 0 <= exit_code <= 2**31 - 1:
+            failure['remote_exit_code'] = exit_code
+        stderr = raw_failure.get('stderr')
+        if isinstance(stderr, str):
+            failure['stderr'] = _sanitize_remote_stderr(stderr)[:640]
         diagnostic_operation = {
             'id': str(latest_diagnostic.pk), 'status': latest_diagnostic.status,
             'stage': latest_diagnostic.stage,
             'error_code': latest_diagnostic.error_code if re.fullmatch(r'[A-Z0-9_]{0,64}', latest_diagnostic.error_code or '') else '',
+            'failure': failure or None,
             'diagnostic': diagnostics.get('diagnostic') if isinstance(diagnostics.get('diagnostic'), dict) else None,
             'created_at': latest_diagnostic.created_at.isoformat(),
             'started_at': latest_diagnostic.started_at.isoformat() if latest_diagnostic.started_at else None,

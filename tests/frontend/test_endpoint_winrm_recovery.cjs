@@ -16,10 +16,11 @@ form.elements={username:new El(),password:new El(),restart_running:{checked:fals
 const documentEvents={};
 const doc={body,querySelector:s=>s==='[data-endpoint-detail]'?root:s==='[data-winrm-context]'?context:null,
  getElementById:()=>({textContent:'{}'}),createElement:()=>new El(),addEventListener:(name,fn)=>{documentEvents[name]=fn},removeEventListener(){}};
-let complete,calls=[],statusReads=0;const job={id:'j1',status:'FAILED',stage:'WAITING_HEARTBEAT',error_code:'HEARTBEAT_TIMEOUT',started_at:'2026-01-01T00:00:00Z',finished_at:'2026-01-01T00:00:01Z'};
+let complete,calls=[],statusReads=0;const job={id:'j1',status:'FAILED',stage:'WAITING_HEARTBEAT',error_code:'HEARTBEAT_TIMEOUT',created_at:'2026-01-01T00:00:00Z',started_at:'2026-01-01T00:00:00Z',finished_at:'2026-01-01T00:00:01Z'};
+const diagnosticFailure={id:'d1',status:'FAILED',stage:'REMOTE_PARSE',created_at:'2026-01-02T00:00:00Z',failure:{stage:'REMOTE_PARSE',category:'POWERSHELL_SYNTAX',remote_exit_code:1,code:'REMOTE_POWERSHELL_SYNTAX_ERROR',stderr:'ParserError [redacted]'}};
 const store=new Map(),ctx={document:doc,window:{addEventListener(){}},location:{protocol:'https:'},AbortController,Date,JSON,Number,Math,setTimeout,clearTimeout,
  localStorage:{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)},
- fetch:(url,opts)=>{calls.push({url,opts});if(url==='/status/'){statusReads++;return Promise.resolve({ok:true,json:async()=>({can_recover:true,can_diagnose:true,latest_recovery:job,history:statusReads===1?[]:[{operation:'winrm_connectivity',created_at:'2026-11-06T12:00:00Z',status:'COMPLETED',stage:'COMPLETED',tcp:'reachable',wsman:'not_verified',authentication:'not_checked',requested_by:'operator'}]})});}return new Promise(r=>complete=r);}};
+ fetch:(url,opts)=>{calls.push({url,opts});if(url==='/status/'){statusReads++;return Promise.resolve({ok:true,json:async()=>({can_recover:true,can_diagnose:true,latest_recovery:job,latest_diagnostic:diagnosticFailure,history:statusReads===1?[]:[{operation:'winrm_connectivity',created_at:'2026-11-06T12:00:00Z',status:'COMPLETED',stage:'COMPLETED',tcp:'reachable',wsman:'not_verified',authentication:'not_checked',requested_by:'operator'}]})});}return new Promise(r=>complete=r);}};
 vm.runInNewContext(fs.readFileSync('static/js/endpoint_winrm_recovery.js','utf8'),ctx);
 (async()=>{
  await new Promise(setImmediate);
@@ -49,5 +50,12 @@ vm.runInNewContext(fs.readFileSync('static/js/endpoint_winrm_recovery.js','utf8'
  diagnoseButton.listeners.click();
  assert.equal(form.action,'/diagnose/');assert.equal(title.textContent,'Diagnosticar agente');
  assert.equal(restartOption.hidden,true,'diagnosis does not expose recovery controls');
+ followButton.listeners.click();await new Promise(setImmediate);await new Promise(setImmediate);
+ const diagnosticDrawer=body.children[1],diagnosticContent=diagnosticDrawer.children[1];
+ const textTree=node=>[node.textContent,...(node.children||[]).map(textTree)].join(' ');
+ const diagnosticText=textTree(diagnosticContent);
+ assert(diagnosticText.includes('Análise sintática do PowerShell'));
+ assert(diagnosticText.includes('Exit code remoto: 1'));
+ assert(diagnosticText.includes('ParserError [redacted]'));
  console.log('WinRM recovery/diagnosis: independent eligibility, shared credentials and mode routing OK');
 })().catch(e=>{console.error(e);process.exitCode=1});

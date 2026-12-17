@@ -38,6 +38,14 @@ MAX_DNS_IPV4_CANDIDATES = 16
 WINRM_DEADLINE_SECONDS = 25
 IDENTITY_VALIDATION_TIMEOUT_SECONDS = 10
 MAX_OUTPUT_BYTES = 8192
+MAX_REMOTE_STDERR_BYTES = 4096
+MAX_REMOTE_STDERR_TEXT = 640
+_REMOTE_SECRET = re.compile(
+    r'''(?i)(\b(?:[A-Z0-9_]*(?:TOKEN|PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET|CREDENTIAL|API[_-]?KEY|PRIVATE[_-]?KEY|AUTHORIZATION))\b["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^,;\r\n]+)'''
+)
+_REMOTE_AUTH = re.compile(r'(?i)\b(Bearer|Basic)(\s+)[A-Za-z0-9+/=_\-.]+')
+_REMOTE_JWT = re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b')
+_REMOTE_URL_CREDENTIALS = re.compile(r'(?i)(https?://)[^/@\s]+:[^/@\s]+@')
 _DNS_LABEL = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
 _CORPORATE_NETWORKS = tuple(ipaddress.IPv4Network(network) for network in (
     '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
@@ -77,11 +85,66 @@ $identityDomain = if ($dnsDomain) { $dnsDomain } else { [string]$cs.Domain }
 
 
 class ProbeFailure(Exception):
-    def __init__(self, code, *, stage='', exception=''):
+    def __init__(self, code, *, stage='', exception='', remote_exit_code=None,
+                 remote_error_category='', remote_stderr=''):
         self.code = code
         self.stage = stage
         self.exception_type = exception
+        self.remote_exit_code = remote_exit_code if type(remote_exit_code) is int else None
+        self.remote_error_category = remote_error_category
+        self.remote_stderr = remote_stderr
         super().__init__(code)
+
+
+def _sanitize_remote_stderr(value):
+    if isinstance(value, (bytes, bytearray)):
+        text = bytes(value).decode('utf-8-sig', errors='replace')
+    else:
+        text = str(value or '')
+    text = _REMOTE_AUTH.sub(lambda match: f'{match.group(1)}{match.group(2)}[redacted]', text)
+    text = _REMOTE_SECRET.sub(lambda match: match.group(1) + '[redacted]', text)
+    text = _REMOTE_JWT.sub('[redacted]', text)
+    text = _REMOTE_URL_CREDENTIALS.sub(r'\1[redacted]@', text)
+    text = re.sub(r'(?i)(https?://[^\s?]+)\?[^\s]+', r'\1?[redacted]', text)
+    text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]+', ' ', text)
+    return re.sub(r'[\r\n\t ]+', ' ', text).strip()[:MAX_REMOTE_STDERR_TEXT]
+
+
+def _remote_powershell_error_category(stderr):
+    lowered = stderr.casefold()
+    if any(term in lowered for term in ('parsererror', 'unexpectedtoken', 'missingendcurlybrace',
+                                         'missingexpressionafter', 'terminatorexpected')):
+        return 'POWERSHELL_SYNTAX'
+    if any(term in lowered for term in ('unauthorizedaccess', 'access is denied', 'accessdenied',
+                                         'permissiondenied', 'privilege_not_held')):
+        return 'AUTHORIZATION_OR_PERMISSION'
+    if any(term in lowered for term in ('commandnotfoundexception', 'module_not_found',
+                                         'is not recognized as the name')):
+        return 'REQUIRED_COMPONENT_MISSING'
+    if any(term in lowered for term in ('win32exception', 'cimexception', 'get-winevent')):
+        return 'WINDOWS_QUERY_FAILED'
+    if stderr:
+        return 'POWERSHELL_RUNTIME'
+    return 'UNKNOWN_REMOTE_FAILURE'
+
+
+def _remote_powershell_error_stage(category):
+    return {
+        'POWERSHELL_SYNTAX': 'REMOTE_PARSE',
+        'AUTHORIZATION_OR_PERMISSION': 'REMOTE_AUTHORIZATION',
+        'REQUIRED_COMPONENT_MISSING': 'REMOTE_DEPENDENCY',
+        'WINDOWS_QUERY_FAILED': 'REMOTE_COLLECTION',
+        'POWERSHELL_RUNTIME': 'REMOTE_EXECUTION',
+        'UNKNOWN_REMOTE_FAILURE': 'REMOTE_EXECUTION',
+    }.get(category, 'REMOTE_EXECUTION')
+
+
+def _remote_powershell_failure(exit_code, stderr):
+    sanitized = _sanitize_remote_stderr(stderr)
+    category = _remote_powershell_error_category(sanitized)
+    code = 'REMOTE_POWERSHELL_SYNTAX_ERROR' if category == 'POWERSHELL_SYNTAX' else 'REMOTE_PROBE_FAILED'
+    return ProbeFailure(code, stage=_remote_powershell_error_stage(category), remote_exit_code=exit_code,
+                        remote_error_category=category, remote_stderr=sanitized)
 
 
 class _PinnedAddressMixin:
@@ -480,29 +543,43 @@ def _winrm_probe(fqdn, username, password, *, pinned_address=None, expected_comp
         command_id = protocol.run_command(shell_id, 'powershell.exe',
                                           ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded])
         stdout = bytearray()
+        stderr = bytearray()
         stage = 'REMOTE_OUTPUT'
         while time.monotonic() < deadline:
             try:
-                out, _err, exit_code, done = protocol.get_command_output_raw(shell_id, command_id)
+                out, err, exit_code, done = protocol.get_command_output_raw(shell_id, command_id)
             except WinRMOperationTimeoutError:
                 continue
+            out = out or b''
+            err = err or b''
             if len(stdout) + len(out) > max_output_bytes:
                 raise ProbeFailure('REMOTE_OUTPUT_INVALID')
+            if len(stderr) + len(err) > MAX_REMOTE_STDERR_BYTES:
+                raise ProbeFailure('REMOTE_ERROR_OUTPUT_INVALID', stage='REMOTE_STDERR',
+                                   remote_exit_code=exit_code, remote_error_category='REMOTE_ERROR_OUTPUT_TOO_LARGE')
             stdout.extend(out)
+            stderr.extend(err)
             if done:
                 if exit_code != 0:
-                    raise ProbeFailure('REMOTE_PROBE_FAILED')
+                    raise _remote_powershell_failure(exit_code, stderr)
                 try:
                     data = json.loads(stdout.decode('utf-8-sig'))
                 except (UnicodeError, ValueError):
-                    raise ProbeFailure('REMOTE_OUTPUT_INVALID') from None
+                    raise ProbeFailure('REMOTE_OUTPUT_INVALID', stage='RESULT_PROCESSING') from None
                 if not isinstance(data, dict):
-                    raise ProbeFailure('REMOTE_OUTPUT_INVALID')
+                    raise ProbeFailure('REMOTE_OUTPUT_INVALID', stage='RESULT_PROCESSING')
                 if expected_computer is not None:
                     stage = 'IDENTITY_VALIDATION'
                     identity_failure = _remote_identity_failure(data, expected_computer)
                     if identity_failure:
                         raise ProbeFailure(identity_failure, stage=stage)
+                if stderr:
+                    sanitized_stderr = _sanitize_remote_stderr(stderr)
+                    data['_remote_execution'] = {
+                        'exit_code': exit_code if type(exit_code) is int else None,
+                        'error_category': _remote_powershell_error_category(sanitized_stderr),
+                        'stderr': sanitized_stderr,
+                    }
                 return data
         raise ProbeFailure('REMOTE_TIMEOUT')
     except Exception as exc:

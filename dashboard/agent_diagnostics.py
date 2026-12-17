@@ -38,6 +38,12 @@ def build_diagnostic_script(machine_id):
     expected = machine_id.replace("'", "''")
     return r'''
 $ErrorActionPreference = 'Stop'
+$collectionStatus = [ordered]@{}
+function Set-CollectionStatus([string]$Name, [string]$Status, [string]$Code = '') {
+    $item = @{ category=$Name; status=$Status }
+    if ($Code -match '^[A-Z0-9_]{1,64}$') { $item.error_code=$Code }
+    $script:collectionStatus[$Name] = $item
+}
 function Safe-Text([object]$Value, [int]$Limit = 320) {
     $text = [string]$Value
     $text = $text -replace '(?i)\b(Bearer|Basic)(\s+)[A-Za-z0-9+/=_\-.]+', '$1$2[redacted]'
@@ -72,11 +78,18 @@ function Read-Binary([string]$Path) {
 }
 $expectedMachine = '__EXPECTED_MACHINE__'
 $backendUrl = '__BACKEND_URL__'
-$computer = Get-CimInstance Win32_ComputerSystem
-$os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-$principal = [Security.Principal.WindowsPrincipal]([Security.Principal.WindowsIdentity]::GetCurrent())
+$computer = $null
+$os = $null
+$principal = $null
+try {
+    $computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+    $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+    $principal = [Security.Principal.WindowsPrincipal]([Security.Principal.WindowsIdentity]::GetCurrent())
+    Set-CollectionStatus 'system_identity' 'complete'
+} catch { Set-CollectionStatus 'system_identity' 'failed' 'SYSTEM_QUERY_FAILED' }
 $computerSid = ''
 try {
+    if (-not $computer) { throw 'computer_query_unavailable' }
     $account = [Security.Principal.NTAccount]::new([string]$computer.Domain, ([string]$env:COMPUTERNAME + '$'))
     $computerSid = $account.Translate([Security.Principal.SecurityIdentifier]).Value
 } catch { }
@@ -85,40 +98,68 @@ $agentExe = Join-Path $agentRoot 'NightOwl.Agent.Windows.exe'
 $updaterExe = Join-Path $agentRoot 'NightOwl.Agent.Updater.exe'
 $configPath = Join-Path $env:ProgramData 'NightOwl\Config\agent.config.json'
 $configLocation = 'current_config_dir'
-if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
-    $legacyConfigPath = Join-Path $agentRoot 'agent.config.json'
-    if (Test-Path -LiteralPath $legacyConfigPath -PathType Leaf) {
-        $configPath = $legacyConfigPath
-        $configLocation = 'legacy_install_dir'
-    } else { $configLocation = 'missing' }
+$configPathAccessible = $true
+try {
+    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf -ErrorAction Stop)) {
+        $legacyConfigPath = Join-Path $agentRoot 'agent.config.json'
+        if (Test-Path -LiteralPath $legacyConfigPath -PathType Leaf -ErrorAction Stop) {
+            $configPath = $legacyConfigPath
+            $configLocation = 'legacy_install_dir'
+        } else { $configLocation = 'missing' }
+    }
+} catch {
+    $configPathAccessible = $false
+    $configLocation = 'inaccessible'
+    Set-CollectionStatus 'agent_configuration' 'partial' 'CONFIG_PATH_QUERY_FAILED'
 }
 $versionPath = Join-Path $agentRoot 'agent.version.json'
 $releaseVersion = ''
 try { $releaseVersion = [string](Get-Content -LiteralPath $versionPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).version } catch { }
 $identityPath = Join-Path $env:ProgramData 'NightOwl\Identity\agent.identity.json'
-$config = @{ present=(Test-Path -LiteralPath $configPath -PathType Leaf); valid=$false; json_valid=$false;
-    config_location=$configLocation;
-    machine_id_matches=$false; token_present=$false; backend_host_matches=$false;
-    identity_present=(Test-Path -LiteralPath $identityPath -PathType Leaf); identity_valid=$false; identity_machine_id_matches=$false }
-if ($config.present) {
-    try {
-        $cfg = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        $config.json_valid = $true
-        $config.machine_id_matches = ([string]$cfg.machineId -ceq $expectedMachine)
-        $config.token_present = ([string]$cfg.agentToken).Length -gt 0
+$config = @{ present=$null; valid=$null; json_valid=$null; config_location=$configLocation;
+    machine_id_matches=$null; token_present=$null; backend_host_matches=$null;
+    identity_present=$null; identity_valid=$null; identity_machine_id_matches=$null }
+try {
+    if (-not $configPathAccessible) { throw 'config_path_query_failed' }
+    $config.present = Test-Path -LiteralPath $configPath -PathType Leaf -ErrorAction Stop
+    $config.identity_present = Test-Path -LiteralPath $identityPath -PathType Leaf -ErrorAction Stop
+    if ($config.present) {
         try {
-            $configuredHost = ([uri][string]$cfg.serverBaseUrl).DnsSafeHost
-            $config.backend_host_matches = ($configuredHost -and $configuredHost -ieq ([uri]$backendUrl).DnsSafeHost)
-        } catch { }
-        $config.valid = ($config.machine_id_matches -and $config.token_present -and $config.backend_host_matches)
-    } catch { $config.parse_error='CONFIG_JSON_INVALID' }
-}
-if ($config.identity_present) {
-    try {
-        $identity = Get-Content -LiteralPath $identityPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        $config.identity_valid = $true
-        $config.identity_machine_id_matches = ([string]$identity.machine_id -ceq $expectedMachine)
-    } catch { $config.identity_valid=$false }
+            $cfg = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $config.json_valid = $true
+            $config.machine_id_matches = ([string]$cfg.machineId -ceq $expectedMachine)
+            $config.token_present = ([string]$cfg.agentToken).Length -gt 0
+            try {
+                $configuredHost = ([uri][string]$cfg.serverBaseUrl).DnsSafeHost
+                $config.backend_host_matches = ($configuredHost -and $configuredHost -ieq ([uri]$backendUrl).DnsSafeHost)
+            } catch { $config.backend_host_matches = $false }
+            $config.valid = ($config.machine_id_matches -and $config.token_present -and $config.backend_host_matches)
+        } catch {
+            $config.json_valid = $false
+            $config.valid = $false
+            $config.parse_error='CONFIG_JSON_INVALID'
+        }
+    } elseif ($config.present -eq $false) {
+        $config.valid = $false
+        $config.json_valid = $false
+    }
+    if ($config.identity_present) {
+        try {
+            $identity = Get-Content -LiteralPath $identityPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $config.identity_valid = $true
+            $config.identity_machine_id_matches = ([string]$identity.machine_id -ceq $expectedMachine)
+        } catch {
+            $config.identity_valid=$false
+            $config.identity_machine_id_matches=$false
+        }
+    } elseif ($config.identity_present -eq $false) {
+        $config.identity_valid=$false
+        $config.identity_machine_id_matches=$false
+    }
+    Set-CollectionStatus 'agent_configuration' 'complete'
+} catch {
+    $config.read_error = if ($configLocation -eq 'inaccessible') {'CONFIG_PATH_QUERY_FAILED'} else {'CONFIG_QUERY_FAILED'}
+    Set-CollectionStatus 'agent_configuration' 'partial' $config.read_error
 }
 $backend = @{ host=([uri]$backendUrl).DnsSafeHost; dns='UNKNOWN'; https='UNKNOWN'; tls='UNKNOWN'; http_status=$null }
 try {
@@ -135,6 +176,11 @@ try {
     elseif ($_.Exception.ToString() -match '(?i)certificate|trust|ssl|tls') { $backend.https='FAILED'; $backend.tls='INVALID' }
     else { $backend.https='FAILED'; $backend.tls='UNKNOWN' }
 }
+if ($backend.dns -eq 'RESOLVED' -and $backend.https -eq 'REACHABLE') {
+    Set-CollectionStatus 'backend_connectivity' 'complete'
+} else {
+    Set-CollectionStatus 'backend_connectivity' 'partial' 'BACKEND_CONNECTIVITY_INCOMPLETE'
+}
 $events = @()
 try {
     $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddDays(-14);
@@ -142,14 +188,16 @@ try {
         Where-Object { $_.Message -match 'NightOwlAgentDotNet|NightOwl\.Agent\.Updater|NightOwl Agent' } |
         Select-Object -First 6 | ForEach-Object { @{ log='System'; provider=Safe-Text $_.ProviderName 80;
             id=[int]$_.Id; time=$_.TimeCreated.ToUniversalTime().ToString('o'); message=Safe-Text $_.Message 320 } })
-} catch { $events=@(@{log='System'; read_error='EVENT_QUERY_FAILED'}) }
+    Set-CollectionStatus 'scm_events' 'complete'
+} catch { $events=@(@{log='System'; read_error='EVENT_QUERY_FAILED'}); Set-CollectionStatus 'scm_events' 'failed' 'SCM_EVENT_QUERY_FAILED' }
 $dotnet = @()
 try {
     $dotnet = @(Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddDays(-14)} -MaxEvents 80 -ErrorAction Stop |
         Where-Object { $_.ProviderName -match '\.NET Runtime|Application Error' -and $_.Message -match 'NightOwl' } |
         Select-Object -First 6 | ForEach-Object { @{ log='Application'; provider=Safe-Text $_.ProviderName 80;
             id=[int]$_.Id; time=$_.TimeCreated.ToUniversalTime().ToString('o'); message=Safe-Text $_.Message 320 } })
-} catch { $dotnet=@(@{log='Application'; read_error='EVENT_QUERY_FAILED'}) }
+    Set-CollectionStatus 'dotnet_events' 'complete'
+} catch { $dotnet=@(@{log='Application'; read_error='EVENT_QUERY_FAILED'}); Set-CollectionStatus 'dotnet_events' 'failed' 'DOTNET_EVENT_QUERY_FAILED' }
 function Read-RecentLog([string]$Path) {
     try {
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ present=$false; entries=@() } }
@@ -165,27 +213,55 @@ function Read-RecentLog([string]$Path) {
     } catch { return @{ present=$null; read_error='LOG_READ_FAILED'; entries=@() } }
 }
 $serviceNames = @('NightOwlAgentDotNet')
-$services = @($serviceNames | ForEach-Object { Read-Service $_ })
-$processes = @(Get-Process -Name 'NightOwl.Agent.Updater' -ErrorAction SilentlyContinue |
-    Select-Object -First 4 | ForEach-Object { @{ name=$_.ProcessName; pid=[int]$_.Id } })
+$services = @()
+try {
+    $services = @($serviceNames | ForEach-Object { Read-Service $_ })
+    Set-CollectionStatus 'agent_services' $(if ($services | Where-Object read_error) {'partial'} else {'complete'}) $(if ($services | Where-Object read_error) {'SERVICE_QUERY_FAILED'} else {''})
+} catch { Set-CollectionStatus 'agent_services' 'failed' 'SERVICE_QUERY_FAILED' }
+$processes = @()
+try {
+    $processes = @(Get-CimInstance Win32_Process -Filter "Name='NightOwl.Agent.Updater.exe'" -ErrorAction Stop |
+        Select-Object -First 4 | ForEach-Object { @{ name=([IO.Path]::GetFileNameWithoutExtension([string]$_.Name)); pid=[int]$_.ProcessId } })
+    Set-CollectionStatus 'updater_process' 'complete'
+} catch { Set-CollectionStatus 'updater_process' 'partial' 'UPDATER_PROCESS_QUERY_FAILED' }
 $trayTask = @{ present=$false; state='NOT_FOUND' }
 try {
     $t = Get-ScheduledTask -TaskName 'NightOwl Agent Tray' -ErrorAction Stop
     $trayTask = @{ present=$true; state=[string]$t.State }
-} catch { }
+    Set-CollectionStatus 'tray_task' 'complete'
+} catch {
+    $taskErrorId = [string]$_.FullyQualifiedErrorId
+    if ($taskErrorId -match '(?i)NoMSFT_ScheduledTaskObjectsFound|ObjectNotFound') {
+        $trayTask = @{ present=$false; state='NOT_FOUND' }
+        Set-CollectionStatus 'tray_task' 'complete'
+    } else {
+        $trayTask = @{ present=$null; state='UNKNOWN'; read_error='TRAY_TASK_QUERY_FAILED' }
+        Set-CollectionStatus 'tray_task' 'partial' 'TRAY_TASK_QUERY_FAILED'
+    }
+}
 $identityDomain = [string]$computer.Domain
+if (-not $computer) { $identityDomain = '' }
+$binaries = @{agent=(Read-Binary $agentExe); updater=(Read-Binary $updaterExe)}
+if ($binaries.agent.read_error -or $binaries.updater.read_error) {
+    Set-CollectionStatus 'agent_binaries' 'partial' 'BINARY_QUERY_FAILED'
+} else { Set-CollectionStatus 'agent_binaries' 'complete' }
+$logs = @{agent=(Read-RecentLog (Join-Path $env:ProgramData 'NightOwlLogsagent-dotnet.jsonl'));
+    updater=(Read-RecentLog (Join-Path $env:ProgramData 'NightOwlLogsagent-updater.jsonl'))}
+if ($logs.agent.read_error -or $logs.updater.read_error) {
+    Set-CollectionStatus 'agent_logs' 'partial' 'LOG_QUERY_FAILED'
+} else { Set-CollectionStatus 'agent_logs' 'complete' }
 @{
-    hostname=[string]$env:COMPUTERNAME; windows_name=[string]$os.ProductName;
-    build=[int]$os.CurrentBuildNumber; architecture=$(if ([Environment]::Is64BitOperatingSystem) {'x64'} else {'x86'});
+    hostname=[string]$env:COMPUTERNAME; windows_name=$(if ($os) {[string]$os.ProductName} else {''});
+    build=$(if ($os) {[int]$os.CurrentBuildNumber} else {$null}); architecture=$(if ([Environment]::Is64BitOperatingSystem) {'x64'} else {'x86'});
     powershell_major=[int]$PSVersionTable.PSVersion.Major;
-    admin=[bool]$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);
-    part_of_domain=[bool]$computer.PartOfDomain; domain=$identityDomain; computer_sid=$computerSid;
+    admin=$(if ($principal) {[bool]$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)} else {$null});
+    part_of_domain=$(if ($computer) {[bool]$computer.PartOfDomain} else {$null}); domain=$identityDomain; computer_sid=$computerSid;
     expected_machine_id=$expectedMachine; agent_version=$(if ($releaseVersion -match '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9.-]{1,32}$') {$releaseVersion} else {(Read-Binary $agentExe).product_version});
     services=$services; updater_service_model='on_demand_process'; updater_processes=$processes; tray_task=$trayTask;
-    binaries=@{agent=(Read-Binary $agentExe); updater=(Read-Binary $updaterExe)};
+    binaries=$binaries;
     configuration=$config; backend=$backend; scm_events=$events; dotnet_events=$dotnet;
-    logs=@{agent=(Read-RecentLog (Join-Path $env:ProgramData 'NightOwl\Logs\agent-dotnet.jsonl'));
-        updater=(Read-RecentLog (Join-Path $env:ProgramData 'NightOwl\Logs\agent-updater.jsonl'))}
+    collection_status=@($collectionStatus.Values);
+    logs=$logs
 } | ConvertTo-Json -Compress -Depth 8
 '''.replace('__EXPECTED_MACHINE__', expected).replace('__BACKEND_URL__', backend)
 
@@ -228,6 +304,24 @@ def sanitize_diagnostics(data, *, expected_machine_id):
         return [{key: safe_value(key, item.get(key)) for key in fields if key in item}
                 for item in value[:MAX_ITEMS] if isinstance(item, dict)]
 
+    raw_collection = data.get('collection_status')
+    collection_status = []
+    if isinstance(raw_collection, list):
+        for item in raw_collection[:16]:
+            if not isinstance(item, dict):
+                continue
+            category = item.get('category')
+            status = item.get('status')
+            error_code = item.get('error_code')
+            if not isinstance(category, str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', category):
+                continue
+            if status not in ('complete', 'partial', 'failed'):
+                status = 'failed'
+            safe = {'category': category, 'status': status}
+            if isinstance(error_code, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', error_code):
+                safe['error_code'] = error_code
+            collection_status.append(safe)
+
     result = {
         'identity': {key: text(data.get(key), 160) for key in ('hostname', 'windows_name', 'domain', 'computer_sid')},
         'agent_version': text(data.get('agent_version'), 80),
@@ -238,14 +332,24 @@ def sanitize_diagnostics(data, *, expected_machine_id):
         'binaries': {}, 'configuration': {}, 'backend': {},
         'scm_events': safe_items(data.get('scm_events'), ('log','provider','id','time','message','read_error')),
         'dotnet_events': safe_items(data.get('dotnet_events'), ('log','provider','id','time','message','read_error')),
-        'logs': {}, 'facts': [], 'hypotheses': [], 'recommendations': [],
+        'logs': {}, 'collection_status': collection_status,
+        'facts': [], 'hypotheses': [], 'recommendations': [],
     }
+    remote_execution = data.get('_remote_execution') if isinstance(data.get('_remote_execution'), dict) else {}
+    if remote_execution:
+        exit_code = remote_execution.get('exit_code')
+        category = remote_execution.get('error_category')
+        result['execution'] = {
+            'exit_code': exit_code if type(exit_code) is int and 0 <= exit_code <= 2**31 - 1 else None,
+            'error_category': category if isinstance(category, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', category) else '',
+            'stderr': text(remote_execution.get('stderr'), MAX_TEXT),
+        }
     for name in ('agent', 'updater'):
         binary = data.get('binaries', {}).get(name, {}) if isinstance(data.get('binaries'), dict) else {}
         result['binaries'][name] = {key: safe_value(key, binary.get(key))
                                     for key in ('present','file_version','product_version','sha256','signature_status','signer','read_error') if key in binary}
     config = data.get('configuration') if isinstance(data.get('configuration'), dict) else {}
-    result['configuration'] = {key: safe_value(key, config.get(key)) for key in ('present','valid','json_valid','machine_id_matches','token_present','backend_host_matches','identity_present','identity_valid','identity_machine_id_matches','config_location') if key in config}
+    result['configuration'] = {key: safe_value(key, config.get(key)) for key in ('present','valid','json_valid','machine_id_matches','token_present','backend_host_matches','identity_present','identity_valid','identity_machine_id_matches','config_location','read_error') if key in config}
     if config.get('parse_error'):
         result['configuration']['parse_error'] = 'CONFIG_JSON_INVALID'
     backend = data.get('backend') if isinstance(data.get('backend'), dict) else {}

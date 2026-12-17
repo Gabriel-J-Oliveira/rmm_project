@@ -83,7 +83,9 @@
         });
         const categories = [
             ['Identidade Windows', diagnostic.identity], ['Versão do agente', diagnostic.agent_version],
+            ['Execução do PowerShell', diagnostic.execution],
             ['Serviço do agente', diagnostic.services], ['Updater sob demanda e tarefa do Tray', {execution_model:diagnostic.updater_service_model,processes:diagnostic.updater_processes,tray_task:diagnostic.tray_task}],
+            ['Estado das coletas', diagnostic.collection_status],
             ['Binários e integridade', diagnostic.binaries], ['Configuração e identidade local', diagnostic.configuration],
             ['DNS, HTTPS e TLS do backend', diagnostic.backend], ['Eventos do SCM', diagnostic.scm_events],
             ['Eventos .NET', diagnostic.dotnet_events], ['Logs recentes sanitizados', diagnostic.logs]
@@ -94,6 +96,35 @@
             details.append(make('pre', JSON.stringify(value ?? null, null, 2)));
             parent.append(details);
         });
+    }
+
+    function renderDiagnosticFailure(parent, failure) {
+        const labels = {
+            PYTHON_ENVIRONMENT: 'Ambiente Python local',
+            DJANGO_SETUP: 'Inicialização Django',
+            PYTHON_CONFIGURATION: 'Configuração local',
+            IMPLEMENTATION_IMPORT: 'Importação do diagnóstico',
+            AD_IDENTITY: 'Validação da identidade no AD',
+            TLS: 'Validação TLS',
+            AUTHENTICATION: 'Autenticação WinRM',
+            AUTHORIZATION: 'Autorização da conta',
+            IDENTITY: 'Validação da identidade remota',
+            REMOTE_PARSE: 'Análise sintática do PowerShell',
+            REMOTE_DEPENDENCY: 'Dependência remota',
+            REMOTE_COLLECTION: 'Coleta remota',
+            REMOTE_EXECUTION: 'Execução remota',
+            RESULT_PROCESSING: 'Processamento do resultado'
+        };
+        const section = make('section');
+        section.append(make('strong', 'Falha no diagnóstico'));
+        const list = make('ul');
+        list.append(make('li', `Etapa: ${labels[failure.stage] || failure.stage || 'não informada'}`));
+        if (failure.category) list.append(make('li', `Categoria: ${failure.category}`));
+        if (Number.isInteger(failure.remote_exit_code)) list.append(make('li', `Exit code remoto: ${failure.remote_exit_code}`));
+        if (failure.code) list.append(make('li', `Código: ${failure.code}`));
+        if (failure.stderr) list.append(make('li', `Detalhe sanitizado: ${failure.stderr}`));
+        section.append(list);
+        parent.append(section);
     }
 
     function winrmLabel() {
@@ -251,6 +282,10 @@
         const finished = current.finished_at || new Date().toISOString();
         const seconds = current.started_at ? Math.max(0, Math.floor((Date.parse(finished) - Date.parse(current.started_at)) / 1000)) : 0;
         content.append(make('p', `Etapa registrada: ${current.stage || 'não informada'} · tempo decorrido: ${Number.isFinite(seconds) ? seconds : 0}s`));
+        if (trackedKind === 'diagnostic' && current.failure) {
+            renderDiagnosticFailure(content, current.failure);
+            return;
+        }
         if (trackedKind === 'diagnostic' && current.diagnostic) {
             renderDiagnostic(content, current.diagnostic);
             return;

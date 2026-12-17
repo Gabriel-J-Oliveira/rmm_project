@@ -275,7 +275,7 @@ def run_agent_diagnostic(job_id, username, password):
     import threading
     from django.db import close_old_connections
     from dashboard.agent_diagnostics import build_diagnostic_script, diagnostic_script_output_limit, sanitize_diagnostics
-    from dashboard.remote_install_preflight import ProbeFailure, _remote_identity_failure, _winrm_probe
+    from dashboard.remote_install_preflight import ProbeFailure, _remote_identity_failure, _sanitize_remote_stderr, _winrm_probe
 
     stop = threading.Event()
     pulse = threading.Thread(target=_pulse, args=(job_id, stop), daemon=True)
@@ -313,8 +313,17 @@ def run_agent_diagnostic(job_id, username, password):
             diagnostic={'safe_to_retry': 'YES', 'diagnostic_error': exc.code})
     except ProbeFailure as exc:
         code = exc.code if isinstance(exc.code, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', exc.code) else 'WINRM_PROBE_FAILED'
+        failure = {'code': code}
+        if isinstance(exc.stage, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', exc.stage):
+            failure['stage'] = exc.stage
+        if type(exc.remote_exit_code) is int:
+            failure['remote_exit_code'] = exc.remote_exit_code
+        if isinstance(exc.remote_error_category, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', exc.remote_error_category):
+            failure['category'] = exc.remote_error_category
+        if isinstance(exc.remote_stderr, str) and exc.remote_stderr:
+            failure['stderr'] = _sanitize_remote_stderr(exc.remote_stderr)
         _update(job_id, 'INTERRUPTED', status='FAILED', error_code=code,
-            diagnostic={'safe_to_retry': 'YES', 'diagnostic_error': code})
+            diagnostic={'safe_to_retry': 'YES', 'diagnostic_error': code, 'failure': failure})
     except Exception:
         _update(job_id, 'INTERRUPTED', status='FAILED', error_code='AGENT_DIAGNOSTIC_FAILED',
             diagnostic={'safe_to_retry': 'NO', 'diagnostic_error': 'AGENT_DIAGNOSTIC_FAILED'})

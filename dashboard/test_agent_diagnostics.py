@@ -1,8 +1,13 @@
+import json
+import os
+import shutil
+import subprocess
+import tempfile
 from datetime import timedelta
-from unittest import mock
+from unittest import mock, skipUnless
 
 from django.contrib.auth import get_user_model
-from django.test import Client, TestCase
+from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -80,6 +85,48 @@ class AgentDiagnosticTests(TestCase):
         self.assertNotIn('Restart-Service', script)
         self.assertNotIn('Invoke-Expression', script)
 
+    def test_sanitizer_preserves_partial_collection_status_without_untrusted_fields(self):
+        payload = self.payload()
+        payload['_remote_execution'] = {'exit_code':0, 'error_category':'POWERSHELL_RUNTIME',
+            'stderr':'warning; NIGHTOWL_AGENT_TOKEN=runtime-secret'}
+        payload['collection_status'] = [
+            {'category':'agent_configuration','status':'failed','error_code':'CONFIG_QUERY_FAILED',
+             'stderr':'password=must-not-pass'},
+            {'category':'backend_connectivity','status':'partial','error_code':'BACKEND_CONNECTIVITY_INCOMPLETE'},
+            {'category':'invalid name','status':'complete'},
+        ]
+        result = sanitize_diagnostics(payload, expected_machine_id=self.machine.machine_id)
+        self.assertEqual(result['collection_status'], [
+            {'category':'agent_configuration','status':'failed','error_code':'CONFIG_QUERY_FAILED'},
+            {'category':'backend_connectivity','status':'partial','error_code':'BACKEND_CONNECTIVITY_INCOMPLETE'},
+        ])
+        self.assertNotIn('must-not-pass', str(result))
+        self.assertNotIn('runtime-secret', str(result))
+        self.assertEqual(result['execution']['exit_code'], 0)
+        self.assertIn('[redacted]', result['execution']['stderr'])
+
+    @skipUnless(os.name == 'nt' and shutil.which('powershell.exe'), 'Requires real Windows PowerShell')
+    @override_settings(NIGHTOWL_AGENT_PUBLIC_SERVER_URL='https://127.0.0.1:1')
+    def test_generated_diagnostic_parses_and_executes_in_real_powershell_with_partial_data(self):
+        script = build_diagnostic_script(self.machine.machine_id)
+        parsed = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command','-'],
+            input=script, text=True, capture_output=True, timeout=20)
+        self.assertEqual(parsed.returncode, 0, parsed.stderr[:500])
+        with tempfile.NamedTemporaryFile('w', suffix='.ps1', encoding='utf-8-sig', delete=False) as handle:
+            handle.write(script)
+            path = handle.name
+        try:
+            executed = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-File',path],
+                text=True, capture_output=True, timeout=45)
+        finally:
+            os.unlink(path)
+        self.assertEqual(executed.returncode, 0, executed.stderr[:500])
+        result = json.loads(executed.stdout)
+        self.assertEqual(result['expected_machine_id'], self.machine.machine_id)
+        self.assertTrue(result['collection_status'])
+        self.assertIn('agent_configuration', {item['category'] for item in result['collection_status']})
+        self.assertNotIn('agentToken', executed.stdout)
+
     def test_sanitization_redacts_sensitive_text_and_limits_to_whitelisted_fields(self):
         result = sanitize_diagnostics(self.payload(), expected_machine_id=self.machine.machine_id)
         serialized = str(result)
@@ -156,6 +203,27 @@ class AgentDiagnosticTests(TestCase):
         self.assertEqual(job.status, 'FAILED')
         self.assertEqual(job.error_code, 'TLS_VALIDATION_FAILED')
         self.assertNotIn('fixture-password', str(job.diagnostics))
+
+    def test_worker_and_status_api_preserve_sanitized_remote_failure_context(self):
+        from dashboard.remote_install_preflight import ProbeFailure
+        queued = diagnose_agent(self.machine, self.actor, 'fixture-admin', 'fixture-password')
+        failure = ProbeFailure('REMOTE_POWERSHELL_SYNTAX_ERROR', stage='REMOTE_PARSE',
+            remote_exit_code=1, remote_error_category='POWERSHELL_SYNTAX',
+            remote_stderr='ParserError; NIGHTOWL_AGENT_TOKEN=must-not-persist')
+        with mock.patch('dashboard.remote_install_preflight._winrm_probe', side_effect=failure):
+            run_agent_diagnostic(queued['job_id'], 'fixture-admin', 'fixture-password')
+        job = RemoteInstallJob.objects.get(pk=queued['job_id'])
+        persisted_failure = job.diagnostics['failure']
+        self.assertEqual(persisted_failure['stage'], 'REMOTE_PARSE')
+        self.assertEqual(persisted_failure['category'], 'POWERSHELL_SYNTAX')
+        self.assertEqual(persisted_failure['remote_exit_code'], 1)
+        self.assertNotIn('must-not-persist', str(job.diagnostics))
+        client = Client()
+        client.force_login(self.actor)
+        response = client.get(reverse('agent-recovery-status', args=[self.machine.pk]), secure=True)
+        self.assertEqual(response.json()['latest_diagnostic']['failure']['stage'], 'REMOTE_PARSE')
+        self.assertEqual(response.json()['latest_diagnostic']['failure']['remote_exit_code'], 1)
+        self.assertNotIn('must-not-persist', response.content.decode())
 
     def test_http_diagnostic_is_staff_https_and_does_not_wait_for_remote_job(self):
         client = Client()
