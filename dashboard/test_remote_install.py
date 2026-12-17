@@ -119,6 +119,19 @@ class RemoteInstallJobTests(TestCase):
         job.refresh_from_db()
         self.assertIsNone(job.active_slot)
 
+    def test_interrupted_offline_recovery_releases_slot_but_keeps_unknown_outcome(self):
+        job = self.job(stage='CONNECTING', status='RUNNING',
+            runner_heartbeat_at=timezone.now() - timedelta(minutes=2),
+            diagnostics={'operation':'offline_recovery','safe_to_retry':'NO',
+                         'dispatch_started_at':timezone.now().isoformat(),
+                         'command_executed':'UNKNOWN'})
+        remote_install.reconcile_stale_jobs()
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'OUTCOME_UNKNOWN')
+        self.assertEqual(job.error_code, 'RUNNER_INTERRUPTED')
+        self.assertIsNone(job.active_slot)
+        self.assertFalse(remote_install.job_is_retry_safe(job))
+
     def test_credential_pipe_only_and_no_secret_in_job_argv_or_env(self):
         job = self.job()
         class CapturePipe(io.BytesIO):
