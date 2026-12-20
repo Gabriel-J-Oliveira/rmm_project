@@ -1,5 +1,7 @@
 # NightOwl RC49 — planejamento de produto, contratos e roadmap
 
+> Para decisões e estado operacional atuais, consulte o [estado operacional vigente](estado-operacional.md). As etapas e atribuições datadas abaixo pertencem ao planejamento da época.
+
 **Estado:** planejamento registrado em 24/11/2026, em discussão. **Não é autorização de implementação ou deploy.** As decisões já tomadas estão separadas de propostas e questões ainda abertas.
 
 **Base técnica consultada:** RC48 consolidada no SHA `3afda56812f27f1a9bff47a0ac474326a24a1202` (PRs #54–#58). O agente RC48 assinado e backend foram publicados em 24/11, conforme handoff operacional informado pelo responsável. Este documento não altera código, releases, flags ou endpoints.
