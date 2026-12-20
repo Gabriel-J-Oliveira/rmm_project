@@ -61,7 +61,6 @@ let phase = 'initialization';
         if (await chooser.isVisible()) await chooser.locator('[data-terminal-mode-select="conpty"]').click();
         const consentModal = page.locator('[data-terminal-authorization-modal]');
         await consentModal.waitFor({state: 'visible'});
-        await consentModal.locator('[data-terminal-authorization-form] button[type="submit"]').click();
         await consentModal.locator('[data-terminal-authorization-state]').getByText(/consentimento no Tray/i).waitFor({state: 'visible'});
         assert.equal(await consentModal.evaluate(node => getComputedStyle(node).display), 'grid', 'waiting overlay remains visible');
         await page.locator('[data-endpoint-tab="inventory"]').evaluate(node => node.click());
