@@ -122,24 +122,20 @@ class NativeActionCatalogApiTests(TestCase):
         user = get_user_model().objects.create_user('limited-native-operator')
         user.user_permissions.add(Permission.objects.get(content_type__app_label='agents', codename='add_agentjob'))
         self.client.force_login(user)
-        with self.settings(NIGHTOWL_TECHNICAL_USERNAMES=['limited-native-operator']):
-            response = self.client.get(reverse('native-action-catalog'))
-        self.assertEqual(response.status_code, 200)
-        ids = {item['id'] for item in response.json()['actions']}
+        self.assertEqual(self.client.get(reverse('native-action-catalog')).status_code, 403)
+        user.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+            codename='use_homologated_operations'))
+        ids = {item['id'] for item in self.client.get(reverse('native-action-catalog')).json()['actions']}
         self.assertIn('collect_logs', ids)
-        self.assertNotIn('flush_dns', ids)
-        self.assertNotIn('start_service', ids)
+        self.assertIn('flush_dns', ids)
+        self.assertIn('start_service', ids)
 
     def test_script_action_requires_separate_catalog_and_execution_permissions(self):
         from django.contrib.auth.models import Permission
         user = get_user_model().objects.create_user('script-action-limited', is_staff=True)
-        user.user_permissions.add(*Permission.objects.filter(content_type__app_label='agents',
-            codename__in=['add_agentjob', 'execute_approvedscriptversion']))
-        self.client.force_login(user)
-        actions = {item['id'] for item in self.client.get(reverse('native-action-catalog')).json()['actions']}
-        self.assertNotIn('run_approved_script', actions)
         user.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
-            codename='view_approvedscriptversion'))
+            codename='use_homologated_operations'))
+        self.client.force_login(user)
         actions = {item['id'] for item in self.client.get(reverse('native-action-catalog')).json()['actions']}
         self.assertIn('run_approved_script', actions)
 
@@ -151,21 +147,20 @@ class NativeActionCatalogApiTests(TestCase):
         self.assertEqual(response.status_code, 200)
         services = next(item for item in response.json()['actions'] if item['id'] == 'collect_services')
         self.assertFalse(services['availability']['enabled'])
-        self.assertEqual(services['availability']['reason'], 'endpoint_not_allowed')
+        self.assertEqual(services['availability']['reason'], 'service_collection_capability_unconfirmed')
 
         snapshot = InventorySnapshot.objects.create(
             machine=self.endpoint, collected_at=timezone.now(), received_at=timezone.now(),
             raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
                          'agent_version': self.endpoint.agent_version,
                          'agent': {'capabilities': ['collect_services_paged:3']}})
-        with self.settings(NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+        services = next(item for item in self.client.get(url).json()['actions'] if item['id'] == 'collect_services')
+        self.assertTrue(services['availability']['enabled'])
+        from unittest.mock import patch
+        with patch('agents.internal_jobs.internal_capability', return_value=False):
             services = next(item for item in self.client.get(url).json()['actions'] if item['id'] == 'collect_services')
-            self.assertTrue(services['availability']['enabled'])
-            from unittest.mock import patch
-            with patch('agents.internal_jobs.internal_capability', return_value=False):
-                services = next(item for item in self.client.get(url).json()['actions'] if item['id'] == 'collect_services')
-            self.assertFalse(services['availability']['enabled'])
-            self.assertEqual(services['availability']['reason'], 'service_collection_capability_unconfirmed')
+        self.assertFalse(services['availability']['enabled'])
+        self.assertEqual(services['availability']['reason'], 'service_collection_capability_unconfirmed')
         self.assertIsNotNone(snapshot.pk)
 
     def test_endpoint_catalog_uses_each_standard_job_gate_not_operational_action_map(self):
@@ -202,7 +197,10 @@ class NativeActionCatalogApiTests(TestCase):
         self.assertEqual(response.status_code, 201)
         from .models import AgentJob, AuditEvent
         job = AgentJob.objects.get()
-        self.assertEqual(job.payload, {'max_lines': 42})
+        self.assertEqual(job.payload, {
+            'max_lines': 42,
+            '_operator_permission': 'agents.use_homologated_operations',
+        })
         self.assertEqual(job.timeout_seconds, 180)
         event = AuditEvent.objects.get(event_type='job.created', endpoint=self.endpoint)
         self.assertEqual(event.metadata['action_id'], 'collect_logs')

@@ -167,7 +167,6 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
         NIGHTOWL_AGENT_PUBLIC_SERVER_URL='https://nightowl.test',
         NIGHTOWL_AGENT_INSTALLER_URL='https://nightowl.test/downloads/nightowl-agent/Install-NightOwlAgentDotNet.ps1',
         NIGHTOWL_AGENT_HEARTBEAT_URL='https://nightowl.test/api/agent/heartbeat/',
-        NIGHTOWL_TECHNICAL_USERNAMES={'nightowl.tech'},
         AD_AUTH_CONFIG={
             'ENABLED': True,
             'SERVER_URI': 'ldaps://ad.example.local',
@@ -240,7 +239,6 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
         NIGHTOWL_AGENT_PUBLIC_SERVER_URL='https://nightowl.test',
         NIGHTOWL_AGENT_INSTALLER_URL='https://nightowl.test/downloads/nightowl-agent/Install-NightOwlAgentDotNet.ps1',
         NIGHTOWL_AGENT_HEARTBEAT_URL='https://nightowl.test/api/agent/heartbeat/',
-        NIGHTOWL_TECHNICAL_USERNAMES={'nightowl.tech'},
         AD_AUTH_CONFIG={'ENABLED': False},
         EMAIL_HOST='smtp.example.local',
         EMAIL_HOST_PASSWORD='smtp-secret-value-not-printed',
@@ -279,7 +277,6 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
             NIGHTOWL_AGENT_PUBLIC_SERVER_URL='https://nightowl.test',
             NIGHTOWL_AGENT_INSTALLER_URL='https://nightowl.test/downloads/nightowl-agent/Install-NightOwlAgentDotNet.ps1',
             NIGHTOWL_AGENT_HEARTBEAT_URL='https://nightowl.test/api/agent/heartbeat/',
-            NIGHTOWL_TECHNICAL_USERNAMES={'nightowl.tech'},
             AD_AUTH_CONFIG=ad_config,
             EMAIL_HOST='smtp.example.local',
             EMAIL_USE_TLS=True,
@@ -288,7 +285,7 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
 
     def test_security_preflight_strict_passes_for_ldaps(self):
         ad_config = {'ENABLED': True, 'SERVER_URI': 'ldaps://ad.example.local', 'BIND_DN': 'hidden', 'BIND_PASSWORD': 'hidden', 'REQUIRE_TLS': False}
-        with self.secure_strict_settings(ad_config), mock.patch.dict(os.environ, {'NIGHTOWL_TECHNICAL_USERNAMES': 'nightowl.tech'}):
+        with self.secure_strict_settings(ad_config):
             output = self.run_preflight('--strict')
 
         self.assertIn('[PASS] AD TLS provided by LDAPS', output)
@@ -297,7 +294,7 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
 
     def test_security_preflight_strict_passes_for_ldap_starttls(self):
         ad_config = {'ENABLED': True, 'SERVER_URI': 'ldap://ad.example.local', 'BIND_DN': 'hidden', 'BIND_PASSWORD': 'hidden', 'REQUIRE_TLS': True}
-        with self.secure_strict_settings(ad_config), mock.patch.dict(os.environ, {'NIGHTOWL_TECHNICAL_USERNAMES': 'nightowl.tech'}):
+        with self.secure_strict_settings(ad_config):
             output = self.run_preflight('--strict')
 
         self.assertIn('[PASS] AD TLS required', output)
@@ -307,7 +304,7 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
     def test_security_preflight_strict_fails_for_invalid_ad_uri(self):
         ad_config = {'ENABLED': True, 'SERVER_URI': 'ldap://', 'BIND_DN': 'hidden', 'BIND_PASSWORD': 'hidden', 'REQUIRE_TLS': True}
         output = StringIO()
-        with self.secure_strict_settings(ad_config), mock.patch.dict(os.environ, {'NIGHTOWL_TECHNICAL_USERNAMES': 'nightowl.tech'}):
+        with self.secure_strict_settings(ad_config):
             with self.assertRaises(CommandError):
                 call_command('security_preflight', '--strict', stdout=output)
 
@@ -427,28 +424,6 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
 
         self.assertIn('[WARN] .env is symbolic link', output)
         self.assertNotIn('super-secret-value', output)
-
-    @override_settings(NIGHTOWL_TECHNICAL_USERNAMES={'gabriel.oliveira'})
-    def test_security_preflight_explicit_default_technical_username_passes(self):
-        with mock.patch.dict(os.environ, {'NIGHTOWL_TECHNICAL_USERNAMES': 'gabriel.oliveira'}):
-            output = self.run_preflight()
-
-        self.assertIn('[PASS] technical usernames configured', output)
-        self.assertNotIn('gabriel.oliveira', output)
-
-    @override_settings(NIGHTOWL_TECHNICAL_USERNAMES={'gabriel.oliveira'})
-    def test_security_preflight_missing_technical_username_env_warns(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            output = self.run_preflight()
-
-        self.assertIn('[WARN] technical usernames not configured', output)
-
-    @override_settings(NIGHTOWL_TECHNICAL_USERNAMES=set())
-    def test_security_preflight_empty_technical_username_env_warns(self):
-        with mock.patch.dict(os.environ, {'NIGHTOWL_TECHNICAL_USERNAMES': ''}):
-            output = self.run_preflight()
-
-        self.assertIn('[WARN] technical usernames not configured', output)
 
     @override_settings(DEBUG=True)
     def test_security_preflight_strict_returns_nonzero_for_fail(self):

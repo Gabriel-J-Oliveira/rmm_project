@@ -12,7 +12,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access, is_nightowl_operator
 from .internal_jobs import (create_internal_job, internal_capability, required_internal_capability,
                             validate_internal_completion, validate_internal_payload)
 from .models import AgentJob, AgentMachine, InventorySnapshot
@@ -80,10 +80,10 @@ def _private(response):
 
 
 def _operator_allowed(user, *, create=False):
-    return bool(user and user.is_active and is_nightowl_technical_user(user)
+    return bool(user and user.is_active and is_nightowl_operator(user)
                 and user.has_perm('agents.view_agentmachine')
                 and user.has_perm('agents.view_agentjob')
-                and (not create or user.has_perm('agents.add_agentjob')))
+                and (not create or has_homologated_operations_access(user)))
 
 
 def _availability(endpoint):
@@ -140,9 +140,12 @@ class PrinterInventoryView(APIView):
             return _private(Response(response))
 
         allowed, reason = _availability(endpoint)
+        allowed = allowed and has_homologated_operations_access(request.user)
+        if not allowed and reason == '' and not has_homologated_operations_access(request.user):
+            reason = 'printer_operator_forbidden'
         saved, collected_at, received_at = get_saved_printer_inventory(endpoint)
         return _private(Response({'available': allowed, 'reason_code': reason,
-            'can_request': bool(request.user.has_perm('agents.add_agentjob')),
+            'can_request': has_homologated_operations_access(request.user),
             'machine_id': endpoint.machine_id, 'inventory': saved,
             'collected_at': collected_at.isoformat() if saved and collected_at else None,
             'received_at': received_at.isoformat() if saved and received_at else None}))

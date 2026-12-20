@@ -27,7 +27,7 @@ def active_lifecycle_job(endpoint):
 
 def agent_job_parameters(job):
     # Policy/correlation metadata is stored for backend auditing, not sent to the strict agent contract.
-    excluded = {'rollout_metadata', 'policy_channel'}
+    excluded = {'rollout_metadata', 'policy_channel', '_operator_permission'}
     if job.job_type == AgentJob.TYPE_REPAIR_AGENT:
         excluded.add('source_channel')
     if job.job_type == AgentJob.TYPE_FORCE_INVENTORY:

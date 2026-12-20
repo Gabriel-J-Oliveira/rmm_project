@@ -106,13 +106,13 @@ class PrinterOperationContractTests(TestCase):
             'changed': params['operation'] != 'verify', 'requires_logon': state in {'pending_install', 'pending_remove'},
             'error_code': error_code, 'evidence': {'before': before, 'after': evidence_observation(after_name)}}
 
-    def test_feature_default_and_allowlist_fail_closed(self):
+    def test_global_feature_flag_fails_closed_without_endpoint_allowlist(self):
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ENABLED=False):
             self.assertEqual(self.client.get(self.url).json()['reason_code'], 'printer_operations_disabled')
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=()):
-            self.assertEqual(self.client.get(self.url).json()['reason_code'], 'printer_endpoint_not_allowed')
+            self.assertTrue(self.client.get(self.url).json()['available'])
             self.assertEqual(self.client.post(self.url, data=json.dumps(self.request_body()),
-                content_type='application/json').status_code, 409)
+                content_type='application/json').status_code, 202)
 
     def test_api_creates_frozen_idempotent_job_and_audits_operator(self):
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=(str(self.machine.pk),)):
@@ -228,9 +228,6 @@ class PrinterOperationContractTests(TestCase):
                 AgentJob.objects.filter(pk=job.pk).update(status=AgentJob.STATUS_FAILED)
 
     def test_tcp_ip_contract_requires_effective_raw_or_lpr_provider_evidence(self):
-        original_allowlist = settings.NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS
-        self.addCleanup(setattr, settings, 'NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS', original_allowlist)
-        settings.NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS = (str(self.machine.pk),)
         for protocol in ('raw', 'lpr'):
             profile, revision = _tcp_profile(self.operator, protocol)
             job = create_printer_operation_job(self.operator, self.machine.pk, profile.pk, revision.revision,
@@ -311,7 +308,7 @@ class PrinterOperationContractTests(TestCase):
         from django.contrib.auth.models import Permission
         operator = get_user_model().objects.create_user('printer-endpoint-operator', is_staff=True)
         operator.user_permissions.add(*Permission.objects.filter(content_type__app_label='agents', codename__in=[
-            'add_agentjob', 'change_agentmachine', 'view_agentmachine', 'view_agentjob', 'view_printerprofile']))
+            'use_homologated_operations', 'view_agentmachine', 'view_agentjob', 'view_printerprofile']))
         self.assertFalse(operator.has_perm('agents.change_printerprofile'))
         self.client.force_login(operator)
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=(str(self.machine.pk),)):

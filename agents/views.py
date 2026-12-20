@@ -133,6 +133,14 @@ def _update_agent_dispatch_block_reason(job, endpoint, release, campaigns, waves
 
     automatic_rollout = source == 'rollout_campaign'
     manual = source == 'manual_panel'
+    manual_operator_authorized = False
+    if manual:
+        from django.contrib.auth import get_user_model
+        from config.authz import has_homologated_operations_access
+        actor = get_user_model().objects.filter(username=job.created_by, is_active=True).first()
+        manual_operator_authorized = has_homologated_operations_access(actor)
+        if not manual_operator_authorized:
+            return 'manual_operator_unauthorized'
     if source == 'update_policy' and payload.get('force'):
         return 'update_override_invalid'
     if automatic_rollout:
@@ -189,6 +197,7 @@ def _update_agent_dispatch_block_reason(job, endpoint, release, campaigns, waves
             for_agent=True,
             explicit_release=release,
             allow_downgrade=manual and payload.get('force') is True,
+            manual_operator_authorized=manual_operator_authorized,
             automatic_rollout=automatic_rollout,
             campaign_selection=False,
             freshness_seconds=campaign.freshness_seconds if automatic_rollout else 900,
@@ -1538,6 +1547,37 @@ class AgentJobsPullView(APIView):
         for job in jobs:
             if job.pk in deferred_automation_job_ids:
                 continue
+            job_payload = job.payload if isinstance(job.payload, dict) else {}
+            required_operator_permission = job_payload.get('_operator_permission')
+            if required_operator_permission == 'agents.use_homologated_operations':
+                from django.contrib.auth import get_user_model
+                from config.authz import has_homologated_operations_access
+                actor = get_user_model().objects.filter(
+                    username=job.created_by, is_active=True,
+                ).first()
+                if not has_homologated_operations_access(actor):
+                    job.status = AgentJob.STATUS_CANCELLED
+                    job.finished_at = now
+                    job.error_code = 'OPERATOR_AUTHORIZATION_REVOKED'
+                    job.error_message = 'A autorização do operador foi revogada antes do despacho.'
+                    job.save(update_fields=[
+                        'status', 'finished_at', 'error_code', 'error_message', 'updated_at',
+                    ])
+                    create_audit_event(
+                        event_type='job.cancelled',
+                        title='Job manual cancelado por revogação de autorização',
+                        description='A autorização RBAC do operador deixou de ser válida antes do pull.',
+                        severity=AuditEvent.SEVERITY_WARNING,
+                        actor_type=AuditEvent.ACTOR_SYSTEM,
+                        actor_name='Sistema',
+                        endpoint=machine,
+                        metadata={
+                            'job_id': str(job.pk),
+                            'job_type': job.job_type,
+                            'reason_code': 'operator_authorization_revoked',
+                        },
+                    )
+                    continue
             from .restart_management import has_active_restart, job_mutates_endpoint
             if job_mutates_endpoint(job) and has_active_restart(machine):
                 continue
@@ -1769,12 +1809,13 @@ class AgentJobsPullView(APIView):
                                       'reason_code': str(exc)[:100]})
                         continue
                 if job.job_type == 'collect_services':
-                    from .service_collection_policy import service_collection_endpoint_allowed
-                    allowed, _ = service_collection_endpoint_allowed(
-                        machine.pk, getattr(settings, 'NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS', ()))
+                    from django.contrib.auth import get_user_model
+                    from config.authz import has_homologated_operations_access
+                    actor = get_user_model().objects.filter(username=job.created_by, is_active=True).first()
                     identity_unique = bool(machine.machine_id) and AgentMachine.objects.filter(
                         machine_id__iexact=machine.machine_id).count() == 1
-                    if (not getattr(settings, flag, False) or not allowed or not identity_unique
+                    if (not has_homologated_operations_access(actor) or not getattr(settings, flag, False)
+                            or not identity_unique
                             or machine.has_terminal_lifecycle):
                         job.status = AgentJob.STATUS_CANCELLED
                         job.error_code = 'SERVICE_COLLECTION_AUTHORIZATION_REVOKED'

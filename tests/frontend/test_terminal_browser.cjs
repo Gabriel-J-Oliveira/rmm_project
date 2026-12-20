@@ -48,7 +48,6 @@ let phase='launch';
             await evaluate(`document.querySelector('[data-terminal-start]').click()`);
             await evaluate(`(()=>{const chooser=document.querySelector('[data-terminal-mode-chooser]');if(chooser&&!chooser.hidden)chooser.querySelector('[data-terminal-mode-select="conpty"]').click()})()`);
             await until(`!document.querySelector('[data-terminal-authorization-modal]').hidden`);
-            await evaluate(`document.querySelector('[data-terminal-authorization-duration]').value='15';document.querySelector('[data-terminal-authorization-form] button[type="submit"]').click()`);
         }
         phase='request_and_consent';
         await requestSession();

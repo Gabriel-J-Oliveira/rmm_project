@@ -18,7 +18,7 @@ class Rc49RuntimeDiagnosticsTests(TestCase):
         NIGHTOWL_JOB_AUTOMATIONS_ENABLED=True,
         NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PEM='diagnostic-secret-must-not-appear',
         NIGHTOWL_SOFTWARE_PACKAGE_STORAGE_ROOT='C:/private/path-must-not-appear',
-        NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS=['00000000-0000-0000-0000-000000000001'],
+        NIGHTOWL_SERVICE_COLLECTION_ENABLED=True,
     )
     def test_report_is_read_only_and_does_not_emit_secret_settings_or_allowlist_ids(self):
         before = {
@@ -34,13 +34,9 @@ class Rc49RuntimeDiagnosticsTests(TestCase):
         self.assertTrue(report['read_only'])
         self.assertEqual(report['process']['scope'], 'current_management_process_only')
         self.assertTrue(report['flags']['NIGHTOWL_JOB_AUTOMATIONS_ENABLED'])
-        self.assertEqual(
-            report['flags']['NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS'],
-            {'configured_endpoint_count': 1},
-        )
+        self.assertTrue(report['flags']['NIGHTOWL_SERVICE_COLLECTION_ENABLED'])
         self.assertNotIn('diagnostic-secret-must-not-appear', rendered)
         self.assertNotIn('C:/private/path-must-not-appear', rendered)
-        self.assertNotIn('00000000-0000-0000-0000-000000000001', rendered)
         self.assertEqual(before, {
             'jobs': AgentJob.objects.count(),
             'audit': AuditEvent.objects.count(),

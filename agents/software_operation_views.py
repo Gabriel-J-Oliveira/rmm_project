@@ -15,7 +15,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access
 from .audit import create_audit_event
 from .authentication import authenticate_agent_token
 from .models import AgentMachine, AuditEvent, SoftwarePackageRecord
@@ -36,10 +36,7 @@ def _no_store(response):
 
 
 def _operator_allowed(user):
-    return bool(
-        user and user.is_authenticated and user.is_active and is_nightowl_technical_user(user)
-        and (user.is_superuser or user.has_perm('agents.execute_softwarepackageoperation'))
-    )
+    return has_homologated_operations_access(user)
 
 
 @require_POST

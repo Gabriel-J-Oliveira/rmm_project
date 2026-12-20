@@ -10,11 +10,11 @@ from django.views.decorators.http import require_GET
 
 from agents.models import AgentMachine, SoftwarePackageRecord
 from agents.software_execution_profiles import package_profile_binding_matches, package_operation_is_ready
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access, is_nightowl_operator
 
 
 def _authorized(request):
-    return bool(request.user.is_authenticated and request.user.is_active and is_nightowl_technical_user(request.user))
+    return bool(request.user.is_authenticated and request.user.is_active and is_nightowl_operator(request.user))
 
 
 @never_cache
@@ -38,7 +38,8 @@ def software_center(request):
         'can_download_packages': request.user.is_superuser or request.user.has_perm('agents.download_softwarepackage'),
         'can_configure_software_profiles': request.user.is_superuser or request.user.has_perm('agents.configure_softwarepackageprofile'),
         'can_approve_software_profiles': request.user.is_superuser or request.user.has_perm('agents.approve_softwarepackageprofile'),
-        'can_execute_software_operations': request.user.is_superuser or request.user.has_perm('agents.execute_softwarepackageoperation'),
+        'can_execute_software_operations': (has_homologated_operations_access(request.user)
+            or request.user.is_superuser or request.user.has_perm('agents.execute_softwarepackageoperation')),
         'software_campaigns_enabled': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False)),
         'software_campaign_dispatch_enabled': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED', False)
             and getattr(settings, 'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', False)),
@@ -47,7 +48,8 @@ def software_center(request):
         'software_campaign_global_concurrency': int(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_GLOBAL_CONCURRENCY', 25)),
         'software_campaign_default_timezone': str(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_TIMEZONE', 'America/Sao_Paulo')),
         'can_manage_publishers': request.user.is_superuser or request.user.has_perm('agents.add_softwarepublisherrecord'),
-        'can_view_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.view_printerprofile'),
+        'can_view_printer_profiles': (has_homologated_operations_access(request.user)
+            or request.user.is_superuser or request.user.has_perm('agents.view_printerprofile')),
         'can_create_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.add_printerprofile'),
         'can_edit_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.change_printerprofile'),
         'can_approve_printer_profiles': request.user.is_superuser or request.user.has_perm('agents.approve_printerprofile'),
@@ -159,7 +161,8 @@ def software_inventory_data(request):
 @require_GET
 @never_cache
 def software_packages_data(request):
-    if not _authorized(request) or not (request.user.is_superuser or request.user.has_perm('agents.view_softwarepackagerecord')):
+    if not _authorized(request) or not (has_homologated_operations_access(request.user)
+            or request.user.is_superuser or request.user.has_perm('agents.view_softwarepackagerecord')):
         return JsonResponse({'error': 'forbidden'}, status=403)
     query = str(request.GET.get('q', '')).strip()
     packages = SoftwarePackageRecord.objects.all()

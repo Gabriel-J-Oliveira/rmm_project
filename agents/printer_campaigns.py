@@ -299,17 +299,9 @@ def _profile_is_current(campaign):
         return False
 
 
-def _static_endpoint_gate(endpoint, *, allowed_ids=None, duplicate_identity=False):
+def _static_endpoint_gate(endpoint, *, duplicate_identity=False):
     if not getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ENABLED', False):
         return False, 'printer_operations_disabled'
-    if allowed_ids is None:
-        try:
-            allowed_ids = {str(uuid.UUID(str(item))) for item in
-                           getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS', ())}
-        except (ValueError, TypeError, AttributeError):
-            return False, 'printer_operations_configuration_invalid'
-    if not allowed_ids or str(endpoint.pk) not in allowed_ids:
-        return False, 'printer_endpoint_not_allowed'
     if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
         return False, 'operational_actions_disabled'
     if not endpoint.machine_id or duplicate_identity:
@@ -332,11 +324,11 @@ def _preflight_conflict_ids(endpoint_ids):
     return conflict
 
 
-def _endpoint_preflight(actor, endpoint, *, conflicts, duplicates, capabilities, allowed_ids, now):
+def _endpoint_preflight(actor, endpoint, *, conflicts, duplicates, capabilities, now):
     if endpoint is None:
         return {'state': PrinterOperationCampaignTarget.STATE_EXCLUDED, 'reason': 'endpoint_not_found',
                 'identity': {'machine_id': '', 'hostname': ''}}
-    static_ok, reason = _static_endpoint_gate(endpoint, allowed_ids=allowed_ids,
+    static_ok, reason = _static_endpoint_gate(endpoint,
         duplicate_identity=str(endpoint.machine_id or '').casefold() in duplicates)
     identity = {'endpoint_uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id or '',
                 'hostname': endpoint.hostname or '', 'agent_version': endpoint.agent_version or ''}
@@ -414,16 +406,11 @@ def preview_printer_campaign(actor, *, profile_id, revision, operation, endpoint
         raise PrinterCampaignError('printer_campaign_concurrency_invalid')
     endpoint_map = {row.pk: row for row in AgentMachine.objects.filter(pk__in=ids).order_by('pk')}
     duplicates, capabilities = _bulk_identity_and_capability(endpoint_map, now)
-    try:
-        allowed_ids = {str(uuid.UUID(str(item))) for item in
-                       getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS', ())}
-    except (ValueError, TypeError, AttributeError):
-        allowed_ids = set()
     conflicts = _preflight_conflict_ids(endpoint_map)
     targets = []
     for endpoint_id in ids:
         result = _endpoint_preflight(actor, endpoint_map.get(endpoint_id), conflicts=conflicts,
-            duplicates=duplicates, capabilities=capabilities, allowed_ids=allowed_ids, now=now)
+            duplicates=duplicates, capabilities=capabilities, now=now)
         ident = result['identity']
         targets.append({'endpoint_uuid': str(endpoint_id), 'machine_id': ident.get('machine_id', ''),
             'hostname': ident.get('hostname', ''), 'agent_version': ident.get('agent_version', ''),

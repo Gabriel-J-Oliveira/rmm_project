@@ -3,7 +3,7 @@ import uuid
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
-from django.contrib.auth.models import AnonymousUser
+from django.contrib.auth.models import AnonymousUser, Permission
 from django.test import Client, RequestFactory, TestCase
 from django.utils import timezone
 
@@ -18,6 +18,8 @@ class TelemetryConfigurationTests(TestCase):
         self.machine.set_agent_token('synthetic-token')
         self.machine.save()
         self.user = get_user_model().objects.create_user('telemetry-operator', is_staff=True)
+        self.user.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+            codename='use_homologated_operations'))
         self.client = Client(HTTP_AUTHORIZATION='Bearer synthetic-token')
         self.config = {'telemetryEnabled': True, 'telemetrySampleSeconds': 300, 'telemetryFlushSeconds': 900}
         self.heartbeat()

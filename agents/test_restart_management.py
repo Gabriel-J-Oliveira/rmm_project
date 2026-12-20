@@ -79,7 +79,7 @@ class RestartManagementTests(TestCase):
     def test_maintenance_authorization_requires_separate_permission(self, _capability):
         with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
             operator = get_user_model().objects.create_user('restart-requester', password='synthetic-only', is_staff=True)
-            for permission in ('add_agentjob', 'request_endpoint_restart'):
+            for permission in ('use_homologated_operations',):
                 operator.user_permissions.add(__import__('django.contrib.auth.models', fromlist=['Permission']).Permission.objects.get(
                     content_type__app_label='agents', codename=permission))
             parameters = self.parameters(mode='authorized_window', maintenance_authorized=True,
