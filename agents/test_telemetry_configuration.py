@@ -10,6 +10,7 @@ from django.utils import timezone
 from dashboard.views import endpoint_job_create
 from .models import AgentJob, AgentJobResultReceipt, AgentMachine, InventorySnapshot, EndpointPerformanceSample
 from .telemetry_configuration import monitoring_summary, validate_configuration
+from .lifecycle_jobs import job_contract_parameters
 
 
 class TelemetryConfigurationTests(TestCase):
@@ -146,7 +147,7 @@ class TelemetryConfigurationTests(TestCase):
 
     def test_compatible_job_is_bounded_and_audited(self):
         job = self.job()
-        self.assertEqual(job.payload, self.config)
+        self.assertEqual(job_contract_parameters(job), self.config)
         self.assertTrue(self.machine.audit_events.filter(event_type='job.created', metadata__job_id=str(job.pk)).exists())
         self.assertEqual(self.create().status_code, 409)
 

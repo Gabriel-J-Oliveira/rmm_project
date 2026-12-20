@@ -9,6 +9,7 @@ from pathlib import Path
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
+from django.contrib.auth.models import Permission
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 
@@ -88,7 +89,10 @@ class ConPtyTransportTests(TransactionTestCase):
             await agent.control({'type': 'process_ready', 'mode': 'conpty', 'execution': True, 'non_system': True})
             self.assertEqual((await operator.until('ready'))['mode'], 'conpty')
             await agent.until('ready')
-            await sync_to_async(TerminalAccessGrant.objects.filter(operator=self.operator).update)(allow_conpty=False)
+            permission = await sync_to_async(Permission.objects.get)(
+                content_type__app_label='agents', codename='use_homologated_operations')
+            await sync_to_async(self.operator.user_permissions.remove)(permission)
+            await sync_to_async(self.operator.refresh_from_db)()
             self.assertEqual((await operator.until('closed'))['code'], 'session_expired_or_revoked')
             await operator.close(); await agent.close()
 

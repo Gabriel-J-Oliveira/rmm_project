@@ -14,6 +14,7 @@ from django.utils import timezone
 from config.authz import has_homologated_operations_access, is_nightowl_technical_user
 from .internal_jobs import SOFTWARE_OPERATION_CAPABILITIES, internal_capability
 from .models import AgentJob, AgentMachine, AuditEvent, SoftwarePackageOperation, SoftwarePackageRecord
+from .lifecycle_jobs import job_contract_parameters
 from .software_execution_profiles import package_profile_binding_matches, operation_is_configured
 from .software_package_storage import open_private
 
@@ -313,7 +314,7 @@ def validate_software_operation_dispatch(job, *, endpoint=None, allow_dispatched
     """Revalidate the operation; dispatch is queued-only, reads require a sent job."""
     from .internal_jobs import internal_capability, validate_internal_payload
 
-    payload = validate_internal_payload(AgentJob.TYPE_INSTALL_SOFTWARE, job.payload)
+    payload = validate_internal_payload(AgentJob.TYPE_INSTALL_SOFTWARE, job_contract_parameters(job))
     if payload.get('schema_version') != SOFTWARE_JOB_SCHEMA_VERSION:
         raise SoftwareOperationBlocked('software_operation_schema_invalid')
     record = SoftwarePackageOperation.objects.select_for_update().filter(
@@ -478,7 +479,8 @@ def validate_software_operation_download(machine, job_id):
         record = validate_software_operation_dispatch(job, endpoint=machine, allow_dispatched=True)
         if not _artifact_matches(record.package, handle=handle):
             raise SoftwareOperationBlocked('artifact_integrity_failed')
-        if not isinstance(job.payload, dict) or validate_internal_payload(job.job_type, job.payload) != job.payload:
+        contract_payload = job_contract_parameters(job)
+        if not isinstance(job.payload, dict) or validate_internal_payload(job.job_type, contract_payload) != contract_payload:
             raise SoftwareOperationBlocked('software_operation_payload_invalid')
         return job, record, record.package, handle
     except Exception:
@@ -503,7 +505,8 @@ def validate_software_operation_profile(machine, job_id):
     if record is None:
         raise SoftwareOperationBlocked('software_operation_not_found')
     record = validate_software_operation_dispatch(job, endpoint=machine, allow_dispatched=True)
-    if not isinstance(job.payload, dict) or validate_internal_payload(job.job_type, job.payload) != job.payload:
+    contract_payload = job_contract_parameters(job)
+    if not isinstance(job.payload, dict) or validate_internal_payload(job.job_type, contract_payload) != contract_payload:
         raise SoftwareOperationBlocked('software_operation_payload_invalid')
     package_snapshot = record.snapshot.get('package', {}) if isinstance(record.snapshot, dict) else {}
     profile = package_snapshot.get('profile')

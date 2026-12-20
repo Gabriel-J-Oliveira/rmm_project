@@ -16,6 +16,7 @@ from config.authz import has_homologated_operations_access, is_nightowl_operator
 from .internal_jobs import (create_internal_job, internal_capability, required_internal_capability,
                             validate_internal_completion, validate_internal_payload)
 from .models import AgentJob, AgentMachine, InventorySnapshot
+from .lifecycle_jobs import job_contract_parameters
 
 FINAL_STATUSES = {AgentJob.STATUS_COMPLETED, AgentJob.STATUS_FAILED, AgentJob.STATUS_EXPIRED,
                   AgentJob.STATUS_CANCELLED, AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_UNSUPPORTED,
@@ -45,7 +46,7 @@ def get_saved_printer_inventory(endpoint):
 
 def validate_printer_inventory_dispatch(job, endpoint, *, protocol_v2):
     """Revalidate the original operator, identity and current authorization at pull time."""
-    payload = job.payload if isinstance(job.payload, dict) else {}
+    payload = job_contract_parameters(job)
     if job.job_type != AgentJob.TYPE_COLLECT_PRINTERS or job.endpoint_id != endpoint.pk:
         raise ValueError('printer_job_binding_invalid')
     if not protocol_v2:

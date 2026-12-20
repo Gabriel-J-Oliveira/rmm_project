@@ -15,6 +15,7 @@ from rest_framework.views import APIView
 from config.authz import has_homologated_operations_access, is_nightowl_operator
 from .internal_jobs import internal_capability
 from .models import AgentJob, AgentMachine, AuditEvent
+from .lifecycle_jobs import job_contract_parameters
 from .services import create_audit_event
 from . import administrative_actions as admin
 from .native_actions import OPERATIONAL_ACTIONS, validate_schema
@@ -130,7 +131,7 @@ def authorize_scope(operator, endpoint, action, parameters=None, *, policy_conte
 
 
 def validate_dispatch(job, *, creating=False):
-    payload = validate_payload(job.payload)
+    payload = validate_payload(job_contract_parameters(job))
     operator = get_user_model().objects.filter(username=job.created_by).first()
     authorize(operator, payload['action_id'], policy_context='policy_context' in job.payload)
     if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
@@ -231,16 +232,17 @@ def validate_completion(job, result):
     if not isinstance(job.payload, dict):
         raise ValueError('invalid_action_envelope')
     # A revoked script cannot start again, but its final evidence must still ACK.
-    if job.payload.get('action_id') == 'run_approved_script':
+    contract_payload = job_contract_parameters(job)
+    if contract_payload.get('action_id') == 'run_approved_script':
         from .script_library import validate_completion as validate_script_completion
-        if (set(job.payload) != {'action_id', 'action_version', 'parameters'}
-                or type(job.payload['action_version']) is not int or job.payload['action_version'] != 1):
+        if (set(contract_payload) != {'action_id', 'action_version', 'parameters'}
+                or type(contract_payload['action_version']) is not int or contract_payload['action_version'] != 1):
             raise ValueError('invalid_action_envelope')
         if not isinstance(result, dict) or result.get('machine_id') != job.endpoint.machine_id or result.get('output_truncated'):
             raise ValueError('invalid_action_confirmation')
-        validate_script_completion(job.payload['parameters'], result.get('output'))
+        validate_script_completion(contract_payload['parameters'], result.get('output'))
         return
-    payload = validate_payload(job.payload, allow_expired_policy_context=True)
+    payload = validate_payload(contract_payload, allow_expired_policy_context=True)
     if not isinstance(result, dict) or result.get('machine_id') != job.endpoint.machine_id or result.get('output_truncated'):
         raise ValueError('invalid_action_confirmation')
     output = result.get('output')

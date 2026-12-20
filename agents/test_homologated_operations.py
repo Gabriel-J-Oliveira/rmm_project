@@ -136,13 +136,17 @@ class HomologatedOperatorAuthorizationTests(TestCase):
         self.assertEqual(job.error_code, 'OPERATOR_AUTHORIZATION_REVOKED')
 
     def test_internal_operator_permission_marker_is_not_sent_to_agent(self):
-        response = self.client.post(reverse('api-endpoint-job-create', args=[self.endpoint.pk]),
-            {'job_type': 'ping'})
+        response = self.client.post(reverse('operational-action-create', args=[self.endpoint.pk]),
+            {'action_id': 'flush_dns', 'action_version': 1, 'parameters': {}},
+            content_type='application/json')
         self.assertEqual(response.status_code, 201, response.content)
         pull = self.agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
         self.assertEqual(pull.status_code, 200, pull.content)
         self.assertEqual(len(pull.json()['jobs']), 1)
         self.assertNotIn('_operator_permission', pull.json()['jobs'][0]['payload'])
+        self.assertEqual(pull.json()['jobs'][0]['payload'], {
+            'action_id': 'flush_dns', 'action_version': 1, 'parameters': {},
+        })
 
     def test_permission_revocation_blocks_new_manual_operation(self):
         permission = Permission.objects.get(content_type__app_label='agents',

@@ -1710,7 +1710,8 @@ class AgentJobsPullView(APIView):
                 from .internal_jobs import validate_internal_payload
                 from .software_operation_contract import validate_software_operation_dispatch
                 try:
-                    validate_internal_payload(job.job_type, job.payload)
+                    from .lifecycle_jobs import job_contract_parameters
+                    validate_internal_payload(job.job_type, job_contract_parameters(job))
                     validate_software_operation_dispatch(job, endpoint=machine)
                 except (PermissionError, ValueError) as exc:
                     code = getattr(exc, 'code', '')
@@ -1832,7 +1833,8 @@ class AgentJobsPullView(APIView):
                     if (not getattr(settings,flag,False) or
                             not internal_capability(machine,required_internal_capability(job.job_type,job.payload))):
                         raise ValueError('internal_job_disabled')
-                    validate_internal_payload(job.job_type,job.payload)
+                    from .lifecycle_jobs import job_contract_parameters
+                    validate_internal_payload(job.job_type, job_contract_parameters(job))
                 except ValueError:
                     job.status=AgentJob.STATUS_UNSUPPORTED
                     job.error_code='INTERNAL_CAPABILITY_DISABLED'
@@ -1847,7 +1849,8 @@ class AgentJobsPullView(APIView):
                 from .telemetry_configuration import telemetry_capability, validate_configuration
                 try:
                     compatible, _ = telemetry_capability(machine)
-                    validate_configuration(job.payload)
+                    from .lifecycle_jobs import job_contract_parameters
+                    validate_configuration(job_contract_parameters(job))
                     if not compatible:
                         raise ValueError('Unsupported telemetry configuration.')
                 except ValueError:

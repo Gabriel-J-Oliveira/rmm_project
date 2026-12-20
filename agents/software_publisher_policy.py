@@ -20,6 +20,7 @@ from .models import (AgentJob, AgentMachine, AuditEvent, InventorySnapshot,
                      SoftwarePublisherGrant, SoftwarePublisherPolicyReconciliationState,
                      SoftwarePublisherPolicyRevision,
                      SoftwarePublisherRecord)
+from .lifecycle_jobs import job_contract_parameters
 
 
 POLICY_PURPOSE = 'nightowl.software-publisher-trust-policy'
@@ -613,10 +614,10 @@ def validate_policy_job_for_dispatch(job, endpoint):
         raise PublisherPolicyError('publisher_policy_sync_revoked')
     from .internal_jobs import internal_capability, validate_internal_payload
     try:
-        validate_internal_payload(job.job_type, job.payload)
+        validate_internal_payload(job.job_type, job_contract_parameters(job))
     except ValueError:
         raise PublisherPolicyError('publisher_policy_payload_invalid') from None
-    payload = job.payload
+    payload = job_contract_parameters(job)
     revision = SoftwarePublisherPolicyRevision.objects.filter(pk=payload['revision_id'], job=job).first()
     if (not revision or revision.sequence != payload['sequence'] or revision.expires_at <= timezone.now()
             or revision.endpoint_uuid_snapshot != endpoint.pk or revision.machine_id_snapshot != endpoint.machine_id
