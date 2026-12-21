@@ -3,13 +3,14 @@ import uuid
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
-from django.contrib.auth.models import AnonymousUser
+from django.contrib.auth.models import AnonymousUser, Permission
 from django.test import Client, RequestFactory, TestCase
 from django.utils import timezone
 
 from dashboard.views import endpoint_job_create
 from .models import AgentJob, AgentJobResultReceipt, AgentMachine, InventorySnapshot, EndpointPerformanceSample
 from .telemetry_configuration import monitoring_summary, validate_configuration
+from .lifecycle_jobs import job_contract_parameters
 
 
 class TelemetryConfigurationTests(TestCase):
@@ -18,6 +19,8 @@ class TelemetryConfigurationTests(TestCase):
         self.machine.set_agent_token('synthetic-token')
         self.machine.save()
         self.user = get_user_model().objects.create_user('telemetry-operator', is_staff=True)
+        self.user.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+            codename='use_homologated_operations'))
         self.client = Client(HTTP_AUTHORIZATION='Bearer synthetic-token')
         self.config = {'telemetryEnabled': True, 'telemetrySampleSeconds': 300, 'telemetryFlushSeconds': 900}
         self.heartbeat()
@@ -144,7 +147,7 @@ class TelemetryConfigurationTests(TestCase):
 
     def test_compatible_job_is_bounded_and_audited(self):
         job = self.job()
-        self.assertEqual(job.payload, self.config)
+        self.assertEqual(job_contract_parameters(job), self.config)
         self.assertTrue(self.machine.audit_events.filter(event_type='job.created', metadata__job_id=str(job.pk)).exists())
         self.assertEqual(self.create().status_code, 409)
 

@@ -20,7 +20,7 @@ from agents.software_execution_profiles import (
     ExecutionProfileError, execution_profile_digest, normalize_execution_profile,
     package_profile_binding_matches, package_operation_is_ready,
 )
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access, is_nightowl_technical_user
 
 
 ACTIVE_JOB_STATES = (AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING)
@@ -41,9 +41,12 @@ class PackageActionError(Exception):
 
 def _authorized(request, permission=None):
     user = request.user
-    if not (user.is_authenticated and user.is_active and is_nightowl_technical_user(user)):
+    if not (user.is_authenticated and user.is_active
+            and (is_nightowl_technical_user(user) or has_homologated_operations_access(user))):
         return False
     if permission is None:
+        return True
+    if permission == 'agents.view_softwarepackagerecord' and has_homologated_operations_access(user):
         return True
     return bool(user.is_superuser or user.has_perm(permission))
 

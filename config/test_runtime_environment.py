@@ -16,7 +16,7 @@ class RuntimeEnvironmentTests(TestCase):
             root = Path(directory)
             policy = root / 'approved.env'
             policy.write_text('NIGHTOWL_TERMINAL_ENABLED=True\nNIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=False\n'
-                              'NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS=pilot\n', encoding='utf-8')
+                              'NIGHTOWL_TERMINAL_CONPTY_ENABLED=True\n', encoding='utf-8')
             for release in ('old', 'upgrade', 'old', 'reinstall', 'reinstall'):
                 checkout = root / release
                 checkout.mkdir(exist_ok=True)
@@ -27,7 +27,7 @@ class RuntimeEnvironmentTests(TestCase):
                     env = environ.Env()
                     self.assertTrue(env.bool('NIGHTOWL_TERMINAL_ENABLED'))
                     self.assertFalse(env.bool('NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED'))
-                    self.assertEqual(env.list('NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS'), ['pilot'])
+                    self.assertTrue(env.bool('NIGHTOWL_TERMINAL_CONPTY_ENABLED'))
 
     def test_missing_external_file_never_falls_back_or_overrides_environment(self):
         with TemporaryDirectory() as directory:

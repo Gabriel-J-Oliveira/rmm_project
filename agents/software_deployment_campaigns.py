@@ -206,7 +206,8 @@ def _preflight_endpoint(actor, endpoint, package, operation, *, now=None, artifa
                 'identity': identity, 'operation_snapshot': {'publisher_policy': publisher_policy}}
     try:
         snapshot = prepare_software_operation_snapshot(actor, endpoint.pk, package.pk, operation,
-                                                       uuid.uuid4(), _artifact_verified=artifact_verified)
+                                                       uuid.uuid4(), _artifact_verified=artifact_verified,
+                                                       _campaign_authorized=True)
     except SoftwareOperationBlocked as exc:
         state = SoftwareDeploymentTarget.STATE_WAITING_CONFLICT if exc.code == 'endpoint_job_conflict' else SoftwareDeploymentTarget.STATE_BLOCKED
         return {'state': state, 'reason_code': exc.code, 'identity': identity, 'operation_snapshot': {}}
@@ -1055,6 +1056,7 @@ def process_software_deployment_campaigns(*, limit=None, now=None, dry_run=None)
                     operation, created = create_software_operation_job(
                         campaign.operator, endpoint.pk, campaign.package_id, campaign.operation, request_id,
                         _publisher_policy_snapshot=publisher_snapshot,
+                        _campaign_authorized=True,
                     )
                     if not created:
                         raise SoftwareCampaignError('campaign_attempt_request_reused', 409)

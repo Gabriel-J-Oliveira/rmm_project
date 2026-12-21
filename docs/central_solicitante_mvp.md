@@ -94,3 +94,5 @@ O portal nao exibe:
 - RBAC por grupos AD.
 - Experiencia de anexos mais rica no portal.
 - Regras formais de transicao de status para respostas/reaberturas.
+# Histórico: a exceção temporária `NIGHTOWL_TECHNICAL_USERNAMES` foi removida. As
+# operações manuais atuais usam a permissão Django `agents.use_homologated_operations`.

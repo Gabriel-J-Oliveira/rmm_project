@@ -92,7 +92,7 @@ class ScriptLibraryTests(TestCase):
         self.assertEqual(self.create().status_code, 403)
         user.user_permissions.add(*Permission.objects.filter(content_type__app_label='agents',
             codename__in=['add_agentjob', 'view_agentmachine', 'view_approvedscriptversion',
-                          'execute_approvedscriptversion']))
+                          'execute_approvedscriptversion', 'use_homologated_operations']))
         csrf = Client(enforce_csrf_checks=True)
         csrf.force_login(user)
         self.assertEqual(csrf.post(self.url, payload(), content_type='application/json').status_code, 403)

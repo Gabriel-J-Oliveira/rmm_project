@@ -12,7 +12,7 @@ from rest_framework.authentication import SessionAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access, is_nightowl_operator
 
 UPDATE_ID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I | re.ASCII)
 RESULT_STATES = {
@@ -111,9 +111,6 @@ def validate_preview_binding(endpoint, parameters, *, actor_name=''):
     if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
             or not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)):
         raise ValueError('windows_update_install_disabled')
-    allowed = {str(item) for item in getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS', ())}
-    if str(endpoint.pk) not in allowed:
-        raise ValueError('windows_update_endpoint_not_allowed')
 
 
 def validate_policy_parameters(parameters):
@@ -280,9 +277,8 @@ class WindowsUpdateView(APIView):
 
     def _endpoint(self, request, endpoint_id):
         from .models import AgentMachine
-        if (not request.user.is_active or not is_nightowl_technical_user(request.user)
-                or not request.user.has_perm('agents.view_agentmachine')
-                or not request.user.has_perm('agents.add_agentjob')):
+        if (not request.user.is_active or not is_nightowl_operator(request.user)
+                or not has_homologated_operations_access(request.user)):
             return None, Response({'error': 'windows_update_forbidden'}, status=403)
         endpoint = AgentMachine.objects.filter(pk=endpoint_id).first()
         if endpoint is None:
@@ -298,8 +294,7 @@ class WindowsUpdateView(APIView):
             return Response({'endpoint_id': str(endpoint.pk), 'machine_id': endpoint.machine_id,
                 'install_enabled': bool(getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
                     and getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)
-                    and request.user.has_perm('agents.change_agentmachine')
-                    and str(endpoint.pk) in {str(value) for value in getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS', ())}),
+                    and has_homologated_operations_access(request.user)),
                 'install_capability': __import__('agents.internal_jobs', fromlist=['internal_capability'])
                     .internal_capability(endpoint, 'windows_update_install:1')})
         job = AgentJob.objects.filter(pk=job_id, endpoint=endpoint,
@@ -372,12 +367,10 @@ class WindowsUpdateView(APIView):
                     actor_name=request.user.get_username(), metadata={'job_id': str(job.pk), 'request_id': request_id})
                 return Response({'job_id': str(job.pk), 'status': job.status}, status=202)
 
-            allowed = {str(item) for item in getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS', ())}
             if (set(body) != {'action', 'request_id', 'preview_job_id', 'preview_sha256', 'selected_updates', 'confirm_install'}
                     or not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
                     or not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)
-                    or not request.user.has_perm('agents.change_agentmachine')
-                    or str(endpoint.pk) not in allowed):
+                    or not has_homologated_operations_access(request.user)):
                 return Response({'error': 'windows_update_install_disabled'}, status=409)
             params = validate_install_parameters({'preview_job_id': body['preview_job_id'],
                 'selected_updates': body['selected_updates'], 'confirm_install': body['confirm_install'],

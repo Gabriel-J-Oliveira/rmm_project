@@ -102,10 +102,9 @@ const context = {
 };
 vm.runInNewContext(fs.readFileSync('static/js/terminal_admin_auth.js', 'utf8'), context);
 const source = fs.readFileSync('static/js/terminal_admin_auth.js', 'utf8');
-assert.match(fs.readFileSync('templates/dashboard/terminal_admin_auth.html', 'utf8'), /sessão administrativa termina em até \{\{ terminal_session_limit_minutes \}\} minutos, independentemente da validade do grant/);
+assert.match(fs.readFileSync('templates/dashboard/terminal_admin_auth.html', 'utf8'), /A autorização administrativa é controlada pela permissão NightOwl/);
 assert(!/localStorage\.setItem|sessionStorage|indexedDB/.test(source), 'terminal UI has no credential persistence path');
-for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_admin_grant.js',
-    'static/js/terminal_conpty_grant.js','static/js/endpoint_terminal.js']) {
+for (const filename of ['static/js/terminal_admin_auth.js','static/js/endpoint_terminal.js']) {
     const script = fs.readFileSync(filename, 'utf8');
     assert(!/form\.elements\s*\.|form\.action\b/.test(script), `${filename} avoids named-form DOM clobbering`);
 }
@@ -136,7 +135,10 @@ for (const filename of ['static/js/terminal_admin_auth.js','static/js/terminal_a
         if (input === 'gabriel.oliveira') continue;
         form.elements.password.value = 'synthetic-secret';
         await form.listeners.submit({preventDefault(){}});
-        assert.equal(JSON.parse(calls.at(-1)[1].body).authorization_minutes, 30);
+        const requestPayload = JSON.parse(calls.at(-1)[1].body);
+        assert.equal(requestPayload.mode, 'admin_auth');
+        assert.equal('authorization_minutes' in requestPayload, false);
+        assert.equal('password' in requestPayload, false);
         ws.onopen();
         ws.onmessage({data: JSON.stringify({type: 'transport_ready', mode: 'admin_auth', execution: true})});
         ws.onmessage({data: JSON.stringify({type: 'windows_auth_result', result: 'accepted'})});

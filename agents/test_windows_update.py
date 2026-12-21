@@ -2,6 +2,7 @@ import uuid
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -78,10 +79,10 @@ class WindowsUpdateContractTests(TestCase):
                        NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED=True)
     def test_endpoint_api_preview_and_manual_install_are_gated_and_audited(self):
         gate = self.client.get(self.url).json()
-        self.assertFalse(gate['install_enabled'])
+        self.assertTrue(gate['install_enabled'])
         with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
                            NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED=True,
-                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
+                           NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS=[]):
             gate = self.client.get(self.url).json()
             self.assertTrue(gate['install_enabled'])
             self.assertTrue(gate['install_capability'])
