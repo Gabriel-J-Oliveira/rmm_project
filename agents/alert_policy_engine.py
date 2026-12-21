@@ -1,13 +1,17 @@
 from bisect import bisect_right
 from datetime import datetime, timedelta
+import json
 from math import isfinite
+from types import SimpleNamespace
 from typing import NamedTuple
 
 from django.db import transaction
+from django.db.models import Subquery
+from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from .models import AgentJob, AgentMachine, AlertEvent, AlertPolicy, EndpointAlert
+from .models import AgentJob, AgentMachine, AlertEvent, AlertPolicy, EndpointAlert, InventorySnapshot
 
 SOURCE = 'alert_policy'
 TYPES = {'cpu': 'cpu_pressure', 'ram': 'memory_pressure', 'disk': 'disk_low',
@@ -17,6 +21,26 @@ UNITS = {'cpu': '%', 'ram': '%', 'disk': '%', 'offline': 'h', 'uptime': 'dias', 
 TELEMETRY = {'cpu': 'cpu.usage_percent', 'ram': 'memory.used_percent'}
 SEVERITY = {'critical': 0, 'warning': 1, 'info': 2}
 HISTORY_LIMIT = 1441
+HISTORY_FETCH_CHUNK = 32
+# The correlated PK-first plan avoids repeatedly extracting large JSONB/TOAST
+# values when an endpoint has a long history. Short histories are cheaper to
+# materialize as full rows than to pay for PK-first probes and JSON projection.
+# This is a query-plan choice only; every path returns the same ordered evidence.
+CANDIDATE_FIRST_MIN_SNAPSHOTS = 64
+INVENTORY_METRICS = {'disk': ('disks', 'disk'), 'uptime': ('uptime_seconds', 'system'),
+                     'antivirus': ('defender_status', 'security')}
+_SNAPSHOT_UNSET = object()
+
+
+def _projected_json_truthy(value):
+    """Match Python truthiness for JSON subtrees across database backends."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            # A JSON string scalar remains truthy unless it is empty.
+            pass
+    return bool(value)
 
 
 class Reading(NamedTuple):
@@ -205,15 +229,208 @@ def _bounded_timestamp(now, minutes):
     return now - min(elapsed, timedelta(minutes=minutes))
 
 
-def _decisions(endpoint, policies, now):
+def _latest_inventory(endpoint, now):
+    return endpoint.inventory_snapshots.filter(collected_at__lte=now).order_by(
+        '-collected_at', '-received_at')[:1]
+
+
+def _inventory_history_complete(rule, snapshots, now):
+    if not snapshots:
+        return True
+    latest = _inventory_timestamp(rule, snapshots[0])
+    if not _fresh(latest, now, rule.max_age_minutes):
+        return True
+    for snapshot in snapshots:
+        observed_at = _inventory_timestamp(rule, snapshot)
+        if observed_at is None or observed_at > latest:
+            return True
+        if latest - observed_at >= timedelta(minutes=rule.duration_minutes):
+            return True
+    return len(snapshots) >= HISTORY_LIMIT
+
+
+def _inventory_projection_expressions(relevant_metrics):
+    """Build the evidence-only JSONB projection shared by runtime and benchmarks."""
+    # The query streams in small batches and stops as soon as every fresh rule
+    # has enough timestamp coverage. This avoids assuming that projected or
+    # inherited observation time is identical to the snapshot row timestamp.
+    annotations = {
+        'alert_snapshot_source': KeyTextTransform('snapshot_source', 'raw_payload'),
+        # _inventory_timestamp() branches on the truthiness of this entire
+        # object after checking its metric-specific keys. Preserve that fact
+        # when it contains only unprojected fields.
+        'alert_heartbeat_inventory': KeyTransform('heartbeat_inventory', 'raw_payload'),
+        'alert_heartbeat_unknown_fields': KeyTransform(
+            'unknown_fields', KeyTransform('heartbeat_inventory', 'raw_payload')),
+        'alert_heartbeat_observed_fields': KeyTransform(
+            'observed_fields', KeyTransform('heartbeat_inventory', 'raw_payload')),
+    }
+    for metric in relevant_metrics:
+        field, section = INVENTORY_METRICS[metric]
+        observation = KeyTransform(section, KeyTransform('inventory_observations', 'raw_payload'))
+        inherited = KeyTransform(field, KeyTransform(
+            'inherited', KeyTransform('heartbeat_inventory', 'raw_payload')))
+        collection = KeyTransform(section, KeyTransform('collections', 'raw_payload'))
+        annotations.update({
+            f'alert_{metric}_observation_status': KeyTextTransform('status', observation),
+            f'alert_{metric}_observation_last_success': KeyTextTransform('last_success_at', observation),
+            f'alert_{metric}_inherited_collected_at': KeyTextTransform('collected_at', inherited),
+            f'alert_{metric}_collection_collected_at': KeyTextTransform('collected_at', collection),
+        })
+        if metric == 'antivirus':
+            security = KeyTransform('security', KeyTransform('collections', 'raw_payload'))
+            annotations.update({
+                'alert_antivirus_products': KeyTransform('antivirus_products', security),
+                'alert_antivirus_detected_products': KeyTransform('detected_antivirus_products', security),
+            })
+
+    fields = ['collected_at', 'received_at', 'uptime_seconds']
+    if 'disk' in relevant_metrics:
+        fields.append('disks')
+    if 'antivirus' in relevant_metrics:
+        fields.extend(('defender_status', 'installed_software'))
+    return annotations, fields
+
+
+def _projected_inventory_rows(endpoint, metrics, *, latest, now):
+    """Read only alert evidence columns and the provenance paths they consume."""
+    if not metrics:
+        return []
+
+    relevant_metrics = {rule.metric for rule in metrics}
+    fresh_rules = None
+    if latest is not None:
+        fresh_rules = [(rule, _inventory_timestamp(rule, latest)) for rule in metrics]
+        fresh_rules = [(rule, at) for rule, at in fresh_rules if _fresh(at, now, rule.max_age_minutes)]
+        if not fresh_rules:
+            return []
+        if not any(rule.duration_minutes > 0 for rule, _ in fresh_rules):
+            return [latest]
+
+    snapshot_count = getattr(endpoint, '_alert_snapshot_count', None)
+    if snapshot_count is not None and snapshot_count <= CANDIDATE_FIRST_MIN_SNAPSHOTS:
+        short_limit = HISTORY_LIMIT if any(rule.duration_minutes > 0 for rule in metrics) else 1
+        rows = list(endpoint.inventory_snapshots.filter(collected_at__lte=now).order_by(
+            '-collected_at', '-received_at')[:short_limit])
+        if not rows:
+            return []
+        latest = latest or rows[0]
+        fresh_rules = [(rule, _inventory_timestamp(rule, latest)) for rule in metrics]
+        fresh_rules = [(rule, at) for rule, at in fresh_rules if _fresh(at, now, rule.max_age_minutes)]
+        if not fresh_rules:
+            return []
+        if not any(rule.duration_minutes > 0 for rule, _ in fresh_rules):
+            return [latest]
+        return rows
+
+    annotations, fields = _inventory_projection_expressions(relevant_metrics)
+
+    def queryset_for_limit(limit):
+        # Keep the candidate sort narrow. PostgreSQL otherwise evaluates every
+        # JSONB annotation (and repeatedly detoasts raw_payload) in the bitmap
+        # heap scan before applying LIMIT.
+        candidate_ids = endpoint.inventory_snapshots.filter(collected_at__lte=now).order_by(
+            '-collected_at', '-received_at').values('pk')[:limit]
+        return InventorySnapshot.objects.filter(pk__in=Subquery(candidate_ids)).annotate(
+            **annotations,
+        ).order_by('-collected_at', '-received_at')[:limit].values(*fields, *annotations.keys())
+
+    def project(row):
+        raw = {'snapshot_source': row.get('alert_snapshot_source')}
+        heartbeat = {}
+        heartbeat_inventory_present = _projected_json_truthy(row.get('alert_heartbeat_inventory'))
+        unknown_fields = row.get('alert_heartbeat_unknown_fields')
+        observed_fields = row.get('alert_heartbeat_observed_fields')
+        if unknown_fields is not None:
+            heartbeat['unknown_fields'] = unknown_fields
+        if observed_fields is not None:
+            heartbeat['observed_fields'] = observed_fields
+        observations, collections = {}, {}
+        for metric in relevant_metrics:
+            field, section = INVENTORY_METRICS[metric]
+            status = row.get(f'alert_{metric}_observation_status')
+            last_success = row.get(f'alert_{metric}_observation_last_success')
+            if status is not None or last_success is not None:
+                observations[section] = {'status': status, 'last_success_at': last_success}
+            collected = row.get(f'alert_{metric}_collection_collected_at')
+            if collected is not None:
+                collections[section] = {'collected_at': collected}
+            if metric == 'antivirus':
+                security = collections.setdefault('security', {})
+                security.update({
+                    key: row.get(annotation)
+                    for key, annotation in (
+                        ('antivirus_products', 'alert_antivirus_products'),
+                        ('detected_antivirus_products', 'alert_antivirus_detected_products'),
+                    ) if row.get(annotation) is not None
+                })
+            inherited_at = row.get(f'alert_{metric}_inherited_collected_at')
+            if inherited_at is not None:
+                inherited = heartbeat.setdefault('inherited', {})
+                inherited[field] = {'collected_at': inherited_at}
+        if heartbeat:
+            raw['heartbeat_inventory'] = heartbeat
+        elif heartbeat_inventory_present:
+            # _inventory_timestamp() only needs truthiness here; do not copy
+            # unrelated heartbeat fields into the projected Python object.
+            raw['heartbeat_inventory'] = {'_projection_present': True}
+        if observations:
+            raw['inventory_observations'] = observations
+        if collections:
+            raw['collections'] = collections
+        return SimpleNamespace(
+            collected_at=row['collected_at'], received_at=row['received_at'],
+            uptime_seconds=row.get('uptime_seconds'), disks=row.get('disks') or [],
+            defender_status=row.get('defender_status') or {},
+            installed_software=row.get('installed_software') or [], raw_payload=raw,
+        )
+
+    if fresh_rules is None:
+        # A single-row query needs no server-side cursor. Using iterator here
+        # made PostgreSQL expose FETCH FORWARD 1 during maintenance; sustained
+        # history below still uses a bounded streaming cursor.
+        latest_row = queryset_for_limit(1).first()
+        if latest_row is None:
+            return []
+        latest = project(latest_row)
+        fresh_rules = [(rule, _inventory_timestamp(rule, latest)) for rule in metrics]
+        fresh_rules = [(rule, at) for rule, at in fresh_rules if _fresh(at, now, rule.max_age_minutes)]
+        if not fresh_rules:
+            return []
+        if not any(rule.duration_minutes > 0 for rule, _ in fresh_rules):
+            return [latest]
+
+    row_limit = HISTORY_LIMIT if any(rule.duration_minutes > 0 for rule, _ in fresh_rules) else 1
+    queryset = queryset_for_limit(row_limit)
+    projected = []
+    for row in queryset.iterator(chunk_size=min(HISTORY_FETCH_CHUNK, row_limit)):
+        projected.append(project(row))
+        if len(projected) % HISTORY_FETCH_CHUNK == 0 and all(
+            _inventory_history_complete(rule, projected, now) for rule, _ in fresh_rules
+        ):
+            break
+        if len(projected) >= HISTORY_LIMIT:
+            break
+    return projected
+
+
+def _decisions(endpoint, policies, now, *, latest_snapshot=_SNAPSHOT_UNSET):
     rules = [rule for rule in policies if rule.metric in TYPES and rule.severity in SEVERITY
              and (rule.antivirus_condition if rule.metric == 'antivirus'
                   else rule.threshold is not None and rule.recovery_threshold is not None)]
     if not rules:
         return {}, {}
-    inventory = list(endpoint.inventory_snapshots.filter(collected_at__lte=now)
-                     .order_by('-collected_at', '-received_at')[:HISTORY_LIMIT])
-    rules = [rule for rule in rules if _matches(rule, endpoint, inventory[0] if inventory else None)]
+
+    needs_latest_for_scope = any(rule.scope in (AlertPolicy.Scope.SERVERS, AlertPolicy.Scope.DESKTOPS)
+                                 for rule in rules)
+    if latest_snapshot is _SNAPSHOT_UNSET:
+        latest_snapshot = _latest_inventory(endpoint, now).first() if needs_latest_for_scope else None
+    rules = [rule for rule in rules if _matches(rule, endpoint, latest_snapshot)]
+    if not rules:
+        return {}, {}
+
+    inventory_rules = [rule for rule in rules if rule.metric in INVENTORY_METRICS]
+    inventory = _projected_inventory_rows(endpoint, inventory_rules, latest=None, now=now)
     windows, jobs = [], []
     if any(rule.metric in TELEMETRY for rule in rules):
         minutes = min(HISTORY_LIMIT, max(rule.duration_minutes + (rule.max_age_minutes or 0) + 1
@@ -243,12 +460,12 @@ def _decisions(endpoint, policies, now):
 
 
 @transaction.atomic
-def evaluate_policies(endpoint, policies, *, dry_run=False):
+def evaluate_policies(endpoint, policies, *, dry_run=False, latest_snapshot=_SNAPSHOT_UNSET, evaluated_at=None):
     from .alerting import audit_alert, create_event
 
     if not dry_run:
         endpoint = AgentMachine.objects.select_for_update().get(pk=endpoint.pk)
-    now = timezone.now()
+    now = evaluated_at or timezone.now()
     policy_index = {rule.pk: rule for rule in policies}
     active_statuses = (EndpointAlert.STATUS_OPEN, EndpointAlert.STATUS_ACKNOWLEDGED)
     alerts = endpoint.alerts.filter(status__in=active_statuses, alert_type__in=TYPES.values(),
@@ -257,7 +474,10 @@ def evaluate_policies(endpoint, policies, *, dry_run=False):
     for alert in alerts:
         existing.setdefault(alert.metadata.get('dedupe_key'), alert)
     owners = {alert.metadata.get('policy') for alert in existing.values() if alert.source == SOURCE}
-    firing, current = _decisions(endpoint, [rule for rule in policies if rule.enabled or rule.pk in owners], now)
+    firing, current = _decisions(
+        endpoint, [rule for rule in policies if rule.enabled or rule.pk in owners], now,
+        latest_snapshot=latest_snapshot,
+    )
     for key, alert in existing.items():
         if alert.source != SOURCE or key not in firing:
             continue
