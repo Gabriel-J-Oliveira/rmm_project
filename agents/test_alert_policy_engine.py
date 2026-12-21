@@ -235,8 +235,18 @@ class AlertPolicyEngineTests(TestCase):
             projected_rows = _projected_inventory_rows(
                 self.endpoint, [rule], latest=latest, now=self.now,
             )
+            self.endpoint._alert_snapshot_count = 31
+            short_history_rows = _projected_inventory_rows(
+                self.endpoint, [rule], latest=latest, now=self.now,
+            )
         self.assertEqual(len(projected_rows), 31)
+        self.assertEqual(projected_rows, short_history_rows)
         self.assertNotIn('padding', projected_rows[0].raw_payload)
+        with CaptureQueriesContext(connection) as queries:
+            _projected_inventory_rows(self.endpoint, [rule], latest=latest, now=self.now)
+        projection_sql = next(query['sql'].lower() for query in queries
+                              if 'agents_inventorysnapshot' in query['sql'])
+        self.assertNotIn(' in (select ', projection_sql)
         self.assertEqual(
             _inventory(rule, full_rows, self.now),
             _inventory(rule, projected_rows, self.now),
@@ -408,9 +418,15 @@ class AlertPolicyEngineTests(TestCase):
         with CaptureQueriesContext(connection) as queries:
             result = evaluate_all_alerts(options, dry_run=True)
         self.assertEqual(result.endpoints_evaluated, 21)
-        snapshot_reads = [query for query in queries if 'FROM "agents_inventorysnapshot"' in query['sql']]
+        snapshot_counts = next(query for query in queries
+                               if 'COUNT(' in query['sql'].upper()
+                               and 'agents_inventorysnapshot' in query['sql'].lower())
+        snapshot_reads = [query for query in queries
+                          if 'FROM "agents_inventorysnapshot"' in query['sql']
+                          and 'COUNT(' not in query['sql'].upper()]
         self.assertEqual(len(snapshot_reads), 2)
         latest_id_lookup, selected_model_hydration = snapshot_reads
+        self.assertNotIn('RAW_PAYLOAD', snapshot_counts['sql'].upper())
         self.assertIn('LIMIT 1', latest_id_lookup['sql'].upper())
         self.assertNotIn('ROW_NUMBER', latest_id_lookup['sql'].upper())
         self.assertIn(' IN ', selected_model_hydration['sql'].upper())

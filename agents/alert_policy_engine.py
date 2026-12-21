@@ -22,6 +22,11 @@ TELEMETRY = {'cpu': 'cpu.usage_percent', 'ram': 'memory.used_percent'}
 SEVERITY = {'critical': 0, 'warning': 1, 'info': 2}
 HISTORY_LIMIT = 1441
 HISTORY_FETCH_CHUNK = 32
+# The correlated PK-first plan avoids repeatedly extracting large JSONB/TOAST
+# values when an endpoint has a long history. For short histories its extra
+# index probes cost more than projecting the bounded rows directly. This is a
+# query-plan choice only; both paths return the same ordered evidence.
+CANDIDATE_FIRST_MIN_SNAPSHOTS = 64
 INVENTORY_METRICS = {'disk': ('disks', 'disk'), 'uptime': ('uptime_seconds', 'system'),
                      'antivirus': ('defender_status', 'security')}
 _SNAPSHOT_UNSET = object()
@@ -303,8 +308,14 @@ def _projected_inventory_rows(endpoint, metrics, *, latest, now):
             return [latest]
 
     annotations, fields = _inventory_projection_expressions(relevant_metrics)
+    snapshot_count = getattr(endpoint, '_alert_snapshot_count', None)
+    use_candidate_first = snapshot_count is None or snapshot_count > CANDIDATE_FIRST_MIN_SNAPSHOTS
 
     def queryset_for_limit(limit):
+        if not use_candidate_first:
+            return endpoint.inventory_snapshots.filter(collected_at__lte=now).annotate(
+                **annotations,
+            ).order_by('-collected_at', '-received_at')[:limit].values(*fields, *annotations.keys())
         # Keep the candidate sort narrow. PostgreSQL otherwise evaluates every
         # JSONB annotation (and repeatedly detoasts raw_payload) in the bitmap
         # heap scan before applying LIMIT.

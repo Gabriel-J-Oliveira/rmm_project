@@ -328,6 +328,10 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
             endpoints = list(AgentMachine.objects.filter(
                 hostname__startswith=f'alert-bench-{endpoint_count}-',
             ).order_by('hostname'))
+            for endpoint in endpoints:
+                # Model the one-time fleet count annotation used by
+                # evaluate_all_alerts to select the direct short-history plan.
+                endpoint._alert_snapshot_count = 48
 
             snapshots = []
             for endpoint in endpoints:
@@ -448,6 +452,7 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                 'snapshots_per_endpoint': 48,
                 'duration_minutes': rule.duration_minutes,
                 'max_age_minutes': rule.max_age_minutes,
+                'projection_plan': 'direct_bounded_rows_for_histories_at_or_below_64',
                 'repetitions': 3,
                 'reported_statistic': 'median',
                 'execution_orders': execution_orders,

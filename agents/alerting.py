@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from django.utils import timezone
 from django.conf import settings
-from django.db.models import OuterRef, Subquery
+from django.db.models import Count, OuterRef, Subquery
 
 from agents.audit import create_audit_event
 from agents.software_catalog import (
@@ -497,6 +497,13 @@ def evaluate_all_alerts(options, dry_run=False):
         )
 
     endpoints = list(endpoints_query)
+    if endpoints and any(rule.metric in ('disk', 'uptime', 'antivirus') for rule in policies):
+        snapshot_counts = dict(InventorySnapshot.objects.filter(
+            machine_id__in=[endpoint.pk for endpoint in endpoints],
+            collected_at__lte=evaluated_at,
+        ).values('machine_id').annotate(total=Count('pk')).values_list('machine_id', 'total'))
+        for endpoint in endpoints:
+            endpoint._alert_snapshot_count = snapshot_counts.get(endpoint.pk, 0)
     selected_ids = {
         snapshot_id
         for endpoint in endpoints
