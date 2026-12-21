@@ -365,7 +365,10 @@ def _projected_inventory_rows(endpoint, metrics, *, latest, now):
         )
 
     if fresh_rules is None:
-        latest_row = next(iter(queryset_for_limit(1).iterator(chunk_size=1)), None)
+        # A single-row query needs no server-side cursor. Using iterator here
+        # made PostgreSQL expose FETCH FORWARD 1 during maintenance; sustained
+        # history below still uses a bounded streaming cursor.
+        latest_row = queryset_for_limit(1).first()
         if latest_row is None:
             return []
         latest = project(latest_row)
