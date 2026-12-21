@@ -12,7 +12,6 @@ from config.ad_ldap import ActiveDirectoryConfigError, parse_ad_server_uri
 
 
 INSECURE_SECRET_KEY_FALLBACK = 'django-insecure-rf)kc(p+3jf71*prhdcwpa7u&xdbzy%f%zaz8g=xr5e(i_-tmz'
-DEFAULT_TECHNICAL_USERNAMES = {'gabriel.oliveira'}
 SECRET_LIKE_PATTERNS = (
     ('TOKEN_RMM_LIVE', re.compile(r'rmm_live_[A-Za-z0-9_\-]{20,}')),
     ('TOKEN_DEPLOY', re.compile(r'deploy_[A-Za-z0-9_\-]{20,}')),
@@ -158,14 +157,6 @@ class Command(BaseCommand):
         self._record('PASS' if tls_enabled else 'WARN', 'SMTP TLS/SSL enabled' if tls_enabled else 'SMTP TLS/SSL disabled')
 
     def _check_nightowl_urls(self, strict):
-        tech_users = {str(item).casefold() for item in getattr(settings, 'NIGHTOWL_TECHNICAL_USERNAMES', set()) or set()}
-        explicit_tech_users = os.environ.get('NIGHTOWL_TECHNICAL_USERNAMES') is not None
-        self._record(
-            'PASS' if explicit_tech_users and tech_users else 'WARN',
-            'technical usernames configured' if explicit_tech_users and tech_users else 'technical usernames not configured',
-            strict_severity='WARN',
-            strict=strict,
-        )
         for setting_name in (
             'NIGHTOWL_PUBLIC_URL',
             'NIGHTOWL_AGENT_PUBLIC_SERVER_URL',

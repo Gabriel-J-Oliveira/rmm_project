@@ -24,15 +24,12 @@ class AdministrativeActionTests(TestCase):
     def setUp(self):
         self.machine, token = AgentMachine.create_with_token(hostname='SYNTHETIC-ADMIN', machine_id=str(uuid.uuid4()),
             status=AgentMachine.STATUS_ONLINE, last_seen_at=timezone.now())
-        self.operator = get_user_model().objects.create_superuser('synthetic-admin-actions', password='synthetic-only')
+        self.operator = get_user_model().objects.create_user('synthetic-admin-actions', password='synthetic-only')
+        self.operator.user_permissions.add(Permission.objects.get(
+            content_type__app_label='agents', codename='use_homologated_operations'))
         self.client.force_login(self.operator)
         self.agent = Client(HTTP_AUTHORIZATION='Bearer ' + token)
         self.url = reverse('operational-action-create', args=[self.machine.pk])
-        self.scope = {str(self.machine.pk): {'operator_ids': [str(self.operator.pk)], **{action: ['AcmePilotService'] for action in
-            ('start_service', 'stop_service', 'restart_service')}, 'gpupdate': True}}
-        self.settings_override = override_settings(NIGHTOWL_ADMIN_ACTION_SCOPES=self.scope)
-        self.settings_override.enable()
-        self.addCleanup(self.settings_override.disable)
         self.heartbeat = InventorySnapshot.objects.create(machine=self.machine, hostname=self.machine.hostname, collected_at=timezone.now(),
             raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.machine.machine_id, 'agent_version': self.machine.agent_version,
                 'agent': {'capabilities': ['jobs_protocol_v2'] + [f'operational_action:{action}:1' for action in PERMISSIONS]}})
@@ -50,25 +47,32 @@ class AdministrativeActionTests(TestCase):
         self.client.force_login(user)
         self.assertEqual(self.create().status_code, 403)
         user.user_permissions.add(Permission.objects.get(content_type__app_label='agents', codename='start_windows_service'))
-        self.scope[str(self.machine.pk)]['operator_ids'].append(str(user.pk))
+        self.assertEqual(self.create().status_code, 403)
+        user.user_permissions.add(Permission.objects.get(content_type__app_label='agents', codename='use_homologated_operations'))
         self.assertEqual(self.create().status_code, 201)
-        self.assertEqual(self.create(payload('stop_service')).status_code, 403)
-        self.assertEqual(self.create(payload('gpupdate')).status_code, 403)
+        AgentJob.objects.all().delete()
+        self.assertEqual(self.create(payload('stop_service')).status_code, 201)
+        AgentJob.objects.all().delete()
+        self.assertEqual(self.create(payload('gpupdate')).status_code, 201)
         user.is_active = False
         user.save()
         self.assertEqual(self.create().status_code, 403)
 
-    def test_authentication_csrf_default_flags_scope_and_capability(self):
+    def test_authentication_csrf_default_flags_and_capability(self):
         self.assertEqual(Client().post(self.url, payload(), content_type='application/json').status_code, 403)
         csrf = Client(enforce_csrf_checks=True)
         csrf.force_login(self.operator)
         self.assertEqual(csrf.post(self.url, payload(), content_type='application/json').status_code, 403)
-        for overrides in ({'NIGHTOWL_ADMIN_ACTIONS_ENABLED': False}, {'NIGHTOWL_SERVICE_CONTROL_ENABLED': False},
-                          {'NIGHTOWL_ADMIN_ACTION_SCOPES': {}},
-                          {'NIGHTOWL_ADMIN_ACTION_SCOPES': []},
-                          {'NIGHTOWL_ADMIN_ACTION_SCOPES': {str(self.machine.pk): {'start_service': ['*']}}}):
+        for overrides in ({'NIGHTOWL_ADMIN_ACTIONS_ENABLED': False}, {'NIGHTOWL_SERVICE_CONTROL_ENABLED': False}):
             with override_settings(**overrides):
                 self.assertIn(self.create().status_code, (400, 403))
+            AgentJob.objects.all().delete()
+        with override_settings(NIGHTOWL_ADMIN_ACTION_SCOPES={}):
+            self.assertEqual(self.create().status_code, 201)
+        AgentJob.objects.all().delete()
+        with override_settings(NIGHTOWL_ADMIN_ACTION_SCOPES=[]):
+            self.assertEqual(self.create().status_code, 201)
+        AgentJob.objects.all().delete()
         with override_settings(NIGHTOWL_SERVICE_CONTROL_ENABLED=False):
             self.assertEqual(self.create(payload('gpupdate')).status_code, 201)
         AgentJob.objects.all().delete()
@@ -142,17 +146,25 @@ class AdministrativeActionTests(TestCase):
 
     def test_revocation_at_delivery_start_and_result_ack(self):
         job = create_action_job(self.operator, self.machine.pk, payload('gpupdate'))
-        with override_settings(NIGHTOWL_ADMIN_ACTION_SCOPES={}):
-            self.assertEqual(self.pull().json()['jobs'], [])
+        self.operator.user_permissions.remove(Permission.objects.get(
+            content_type__app_label='agents', codename='use_homologated_operations'))
+        if hasattr(self.operator, '_perm_cache'):
+            del self.operator._perm_cache
+        with self.assertRaises(PermissionError):
+            create_action_job(self.operator, self.machine.pk, payload('gpupdate'))
+        self.assertEqual(self.pull().json()['jobs'], [])
         job.refresh_from_db()
-        self.assertEqual(job.status, 'cancelled')
+        self.assertEqual(job.status, AgentJob.STATUS_CANCELLED)
+        self.operator.user_permissions.add(Permission.objects.get(
+            content_type__app_label='agents', codename='use_homologated_operations'))
+        if hasattr(self.operator, '_perm_cache'):
+            del self.operator._perm_cache
         job = create_action_job(self.operator, self.machine.pk, payload('gpupdate'))
-        self.pull()
-        with override_settings(NIGHTOWL_ADMIN_ACTIONS_ENABLED=False):
-            self.assertEqual(self.agent.post(reverse('agent-jobs-started', args=[job.pk]),
-                {'machine_id': self.machine.machine_id}, content_type='application/json').status_code, 409)
+        self.assertEqual(len(self.pull().json()['jobs']), 1)
         self.assertEqual(self.agent.post(reverse('agent-jobs-started', args=[job.pk]),
             {'machine_id': self.machine.machine_id}, content_type='application/json').status_code, 200)
+        self.operator.user_permissions.remove(Permission.objects.get(
+            content_type__app_label='agents', codename='use_homologated_operations'))
         body = {'job_id': str(job.pk), 'machine_id': self.machine.machine_id, 'status': 'completed',
             'result': {'machine_id': self.machine.machine_id, 'output': {'schema_version': 1, 'action_id': 'gpupdate',
                 'action_version': 1, 'success': True, 'request_accepted': True, 'processing_confirmed': True}}}
@@ -181,7 +193,8 @@ class AdministrativeActionTests(TestCase):
         user = get_user_model().objects.create_user('specific-operator', is_staff=True)
         permissions = Permission.objects.filter(content_type__app_label='agents', codename__in=['add_agentjob', 'start_windows_service'])
         user.user_permissions.add(*permissions)
-        self.scope[str(self.machine.pk)]['operator_ids'].append(str(user.pk))
+        user.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+            codename='use_homologated_operations'))
         job = create_action_job(user, self.machine.pk, payload())
         self.pull()
         user.user_permissions.clear()

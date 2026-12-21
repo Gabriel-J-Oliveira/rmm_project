@@ -51,17 +51,9 @@ SAFE_BOOLEAN_SETTINGS = (
     'NIGHTOWL_TERMINAL_CONPTY_ENABLED',
     'NIGHTOWL_TERMINAL_BROWSER_ENABLED',
     'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED',
-    'NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY',
     'NIGHTOWL_ADMIN_ACTIONS_ENABLED',
     'NIGHTOWL_SERVICE_CONTROL_ENABLED',
     'AD_COMPUTER_DISCOVERY_ENABLED',
-)
-SAFE_ALLOWLIST_SETTINGS = (
-    'NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS',
-    'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS',
-    'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS',
-    'NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS',
-    'NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS',
 )
 SCHEDULER_UNITS = (
     'nightowl.service', 'nightowl-terminal.service',
@@ -88,13 +80,6 @@ def _safe_flags():
         value = getattr(settings, name, None)
         if type(value) is bool:
             values[name] = value
-    for name in SAFE_ALLOWLIST_SETTINGS:
-        value = getattr(settings, name, None)
-        if value is not None:
-            try:
-                values[name] = {'configured_endpoint_count': len(value)}
-            except TypeError:
-                values[name] = {'configured_endpoint_count': None}
     ad = getattr(settings, 'AD_AUTH_CONFIG', {}) or {}
     values['AD_AUTH_CONFIG'] = {
         'enabled': bool(ad.get('ENABLED')),

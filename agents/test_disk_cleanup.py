@@ -200,25 +200,31 @@ class DiskCleanupContractTests(TestCase):
 
     @override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
         NIGHTOWL_DISK_CLEANUP_ENABLED=True, NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS=[])
-    def test_api_defaults_to_closed_and_requires_allowlisted_capability(self):
+    def test_api_requires_central_operator_and_no_endpoint_allowlist(self):
         url = reverse('disk-cleanup', args=[self.endpoint.pk])
-        self.assertFalse(self.client.get(url).json()['enabled'])
-        with self.settings(NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
-            self.assertTrue(self.client.get(url).json()['enabled'])
-            self.assertTrue(self.client.get(url).json()['can_execute'])
-            body = {'action': 'preview', 'request_id': str(uuid.uuid4()),
-                'parameters': {'categories': ['windows_temp'], 'min_age_days': 15,
-                    'max_bytes': 1048576, 'volume': 'C:'}}
-            response = self.client.post(url, body, content_type='application/json')
-            self.assertEqual(response.status_code, 202, response.content)
-            self.assertEqual(AgentJob.objects.filter(payload__action_id='disk_cleanup').count(), 1)
-            duplicate = self.client.post(url, body, content_type='application/json')
-            self.assertEqual(duplicate.status_code, 200)
-            self.assertEqual(AgentJob.objects.filter(payload__action_id='disk_cleanup').count(), 1)
-            history = self.client.get(url).json()['history']
-            self.assertEqual(len(history), 1)
-            self.assertEqual(history[0]['mode'], 'preview')
-            self.assertNotIn('payload', history[0])
+        self.assertTrue(self.client.get(url).json()['enabled'])
+        self.assertTrue(self.client.get(url).json()['can_execute'])
+        body = {'action': 'preview', 'request_id': str(uuid.uuid4()),
+            'parameters': {'categories': ['windows_temp'], 'min_age_days': 15,
+                'max_bytes': 1048576, 'volume': 'C:'}}
+        response = self.client.post(url, body, content_type='application/json')
+        self.assertEqual(response.status_code, 202, response.content)
+        self.assertEqual(AgentJob.objects.filter(payload__action_id='disk_cleanup').count(), 1)
+        duplicate = self.client.post(url, body, content_type='application/json')
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertEqual(AgentJob.objects.filter(payload__action_id='disk_cleanup').count(), 1)
+        history = self.client.get(url).json()['history']
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]['mode'], 'preview')
+        self.assertNotIn('payload', history[0])
+
+    def test_legacy_job_permission_without_central_permission_is_denied(self):
+        user = get_user_model().objects.create_user('cleanup-legacy-job-user', is_staff=True)
+        user.user_permissions.add(*__import__('django.contrib.auth.models', fromlist=['Permission'])
+            .Permission.objects.filter(content_type__app_label='agents', codename__in=['add_agentjob', 'view_agentmachine']))
+        self.client.force_login(user)
+        response = self.client.get(reverse('disk-cleanup', args=[self.endpoint.pk]))
+        self.assertEqual(response.status_code, 403)
 
     @override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
         NIGHTOWL_DISK_CLEANUP_ENABLED=True, NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS=[])
@@ -228,8 +234,7 @@ class DiskCleanupContractTests(TestCase):
         body = {'action': 'execute', 'request_id': str(uuid.uuid4()),
             'preview_job_id': str(preview.pk), 'preview_sha256': output['preview_sha256'],
             'confirm_cleanup': True}
-        with self.settings(NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
-            response = self.client.post(url, body, content_type='application/json')
+        response = self.client.post(url, body, content_type='application/json')
         self.assertEqual(response.status_code, 202, response.content)
         job = AgentJob.objects.exclude(pk=preview.pk).get()
         self.assertEqual(job.payload['parameters']['items'], output['items'])

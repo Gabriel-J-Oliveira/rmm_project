@@ -11,9 +11,10 @@ from django.core.exceptions import ImproperlyConfigured, PermissionDenied
 from django.db import transaction
 from django.utils import timezone
 
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access, is_nightowl_technical_user
 from .internal_jobs import SOFTWARE_OPERATION_CAPABILITIES, internal_capability
 from .models import AgentJob, AgentMachine, AuditEvent, SoftwarePackageOperation, SoftwarePackageRecord
+from .lifecycle_jobs import job_contract_parameters
 from .software_execution_profiles import package_profile_binding_matches, operation_is_configured
 from .software_package_storage import open_private
 
@@ -32,6 +33,20 @@ def operation_capability(package_type, operation):
     return mapping.get(operation)
 ACTIVE_STATES = (AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING)
 SOFTWARE_JOB_SCHEMA_VERSION = 2
+SOFTWARE_OPERATION_PERMISSION = 'agents.execute_softwarepackageoperation'
+HOMOLOGATED_OPERATIONS_PERMISSION = 'agents.use_homologated_operations'
+
+
+def _software_operator_authorization(operator, *, campaign=False):
+    if not operator or not operator.is_authenticated or not operator.is_active:
+        return None
+    if campaign:
+        return SOFTWARE_OPERATION_PERMISSION if (
+            is_nightowl_technical_user(operator)
+            and (operator.is_superuser or operator.has_perm(SOFTWARE_OPERATION_PERMISSION))) else None
+    if has_homologated_operations_access(operator):
+        return HOMOLOGATED_OPERATIONS_PERMISSION
+    return None
 
 
 class SoftwareOperationBlocked(ValueError):
@@ -69,11 +84,11 @@ def _artifact_matches(package, *, handle=None):
 
 @transaction.atomic
 def prepare_software_operation_snapshot(operator, endpoint_id, package_id, operation, request_id,
-                                        *, _artifact_verified=False, _publisher_policy_snapshot=None):
+                                        *, _artifact_verified=False, _publisher_policy_snapshot=None,
+                                        _campaign_authorized=False):
     """Validate a snapshot; a caller's outer transaction retains these row locks."""
-    if not (operator and operator.is_authenticated and operator.is_active
-            and is_nightowl_technical_user(operator)
-            and (operator.is_superuser or operator.has_perm('agents.execute_softwarepackageoperation'))):
+    authorization = _software_operator_authorization(operator, campaign=_campaign_authorized)
+    if not authorization:
         raise PermissionDenied('software_operation_forbidden')
     try:
         normalized_request_id = str(uuid.UUID(str(request_id)))
@@ -156,7 +171,7 @@ def prepare_software_operation_snapshot(operator, endpoint_id, package_id, opera
         },
         'operator': {
             'id': str(operator.pk), 'username': operator.get_username(),
-            'authorization': 'agents.execute_softwarepackageoperation',
+            'authorization': authorization,
         },
         'publisher_policy': publisher_policy,
         'created_at': now.isoformat(),
@@ -194,15 +209,14 @@ def _lock_global_software_operation_capacity():
 
 @transaction.atomic
 def create_software_operation_job(operator, endpoint_id, package_id, operation, request_id,
-                                  *, _publisher_policy_snapshot=None):
+                                  *, _publisher_policy_snapshot=None, _campaign_authorized=False):
     """Create one approved operation and its AgentJob atomically, behind the dispatch gate."""
     try:
         normalized_request_id = str(uuid.UUID(str(request_id)))
     except (ValueError, TypeError, AttributeError):
         raise SoftwareOperationBlocked('request_id_invalid') from None
-    if not (operator and operator.is_authenticated and operator.is_active
-            and is_nightowl_technical_user(operator)
-            and (operator.is_superuser or operator.has_perm('agents.execute_softwarepackageoperation'))):
+    authorization = _software_operator_authorization(operator, campaign=_campaign_authorized)
+    if not authorization:
         raise PermissionDenied('software_operation_forbidden')
 
     # Idempotency keys are global UUIDs. A replay for another intent is a conflict,
@@ -239,6 +253,7 @@ def create_software_operation_job(operator, endpoint_id, package_id, operation, 
     snapshot = prepare_software_operation_snapshot(
         operator, endpoint_id, package_id, operation, normalized_request_id,
         _publisher_policy_snapshot=_publisher_policy_snapshot,
+        _campaign_authorized=_campaign_authorized,
     )
     package = SoftwarePackageRecord.objects.select_for_update().get(pk=package_id)
     operation_record = SoftwarePackageOperation.objects.create(
@@ -253,7 +268,7 @@ def create_software_operation_job(operator, endpoint_id, package_id, operation, 
         profile_revision=package.execution_profile_revision,
         profile_sha256=package.execution_profile_sha256,
         operator=operator,
-        authorization='agents.execute_softwarepackageoperation',
+        authorization=authorization,
         snapshot=snapshot,
     )
     payload = software_operation_payload(operation_record)
@@ -299,7 +314,7 @@ def validate_software_operation_dispatch(job, *, endpoint=None, allow_dispatched
     """Revalidate the operation; dispatch is queued-only, reads require a sent job."""
     from .internal_jobs import internal_capability, validate_internal_payload
 
-    payload = validate_internal_payload(AgentJob.TYPE_INSTALL_SOFTWARE, job.payload)
+    payload = validate_internal_payload(AgentJob.TYPE_INSTALL_SOFTWARE, job_contract_parameters(job))
     if payload.get('schema_version') != SOFTWARE_JOB_SCHEMA_VERSION:
         raise SoftwareOperationBlocked('software_operation_schema_invalid')
     record = SoftwarePackageOperation.objects.select_for_update().filter(
@@ -423,8 +438,11 @@ def validate_software_operation_dispatch(job, *, endpoint=None, allow_dispatched
         raise SoftwareOperationBlocked('artifact_integrity_failed')
     if AgentJob.objects.filter(endpoint=target, status__in=ACTIVE_STATES).exclude(pk=job.pk).exists():
         raise SoftwareOperationBlocked('endpoint_job_conflict')
-    if not (operator and operator.is_active and is_nightowl_technical_user(operator)
-            and (operator.is_superuser or operator.has_perm(record.authorization))):
+    currently_authorized = (has_homologated_operations_access(operator)
+                            if record.authorization == HOMOLOGATED_OPERATIONS_PERMISSION else
+                            bool(operator and operator.is_active and is_nightowl_technical_user(operator)
+                                 and (operator.is_superuser or operator.has_perm(record.authorization))))
+    if not currently_authorized:
         raise SoftwareOperationBlocked('software_operation_authorization_revoked')
     capability = operation_capability(package.package_type, record.operation)
     if not capability or not internal_capability(target, capability):
@@ -461,7 +479,8 @@ def validate_software_operation_download(machine, job_id):
         record = validate_software_operation_dispatch(job, endpoint=machine, allow_dispatched=True)
         if not _artifact_matches(record.package, handle=handle):
             raise SoftwareOperationBlocked('artifact_integrity_failed')
-        if not isinstance(job.payload, dict) or validate_internal_payload(job.job_type, job.payload) != job.payload:
+        contract_payload = job_contract_parameters(job)
+        if not isinstance(job.payload, dict) or validate_internal_payload(job.job_type, contract_payload) != contract_payload:
             raise SoftwareOperationBlocked('software_operation_payload_invalid')
         return job, record, record.package, handle
     except Exception:
@@ -486,7 +505,8 @@ def validate_software_operation_profile(machine, job_id):
     if record is None:
         raise SoftwareOperationBlocked('software_operation_not_found')
     record = validate_software_operation_dispatch(job, endpoint=machine, allow_dispatched=True)
-    if not isinstance(job.payload, dict) or validate_internal_payload(job.job_type, job.payload) != job.payload:
+    contract_payload = job_contract_parameters(job)
+    if not isinstance(job.payload, dict) or validate_internal_payload(job.job_type, contract_payload) != contract_payload:
         raise SoftwareOperationBlocked('software_operation_payload_invalid')
     package_snapshot = record.snapshot.get('package', {}) if isinstance(record.snapshot, dict) else {}
     profile = package_snapshot.get('profile')

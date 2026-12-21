@@ -48,7 +48,6 @@ let phase='launch';
             await evaluate(`document.querySelector('[data-terminal-start]').click()`);
             await evaluate(`(()=>{const chooser=document.querySelector('[data-terminal-mode-chooser]');if(chooser&&!chooser.hidden)chooser.querySelector('[data-terminal-mode-select="conpty"]').click()})()`);
             await until(`!document.querySelector('[data-terminal-authorization-modal]').hidden`);
-            await evaluate(`document.querySelector('[data-terminal-authorization-duration]').value='15';document.querySelector('[data-terminal-authorization-form] button[type="submit"]').click()`);
         }
         phase='request_and_consent';
         await requestSession();
@@ -76,13 +75,19 @@ let phase='launch';
         await until(`document.querySelector('[data-terminal-shell]').hidden && document.querySelector('[data-terminal-state]').textContent==='Conectado'`);
         await sleep(3500); // Allow the command to finish while the xterm DOM is hidden.
         phase='continuity_restore_after_command';
-        assert(await evaluate(`document.querySelector('[data-terminal-shell]').hidden && !document.querySelector('[data-terminal-dock]').hidden`));
-        assert.equal(await evaluate(`document.querySelector('[data-terminal-state]').textContent`),'Conectado');
-        await evaluate(`document.querySelector('[data-terminal-dock]').click()`);
-        await until(`!document.querySelector('[data-terminal-shell]').hidden && document.querySelector('[data-terminal-dock]').hidden && (${text}).includes('CONT_LATE')`);
-        assert.equal(await evaluate(`document.querySelector('[data-terminal-state]').textContent`),'Conectado');
-        assert.equal(await evaluate(`window.__terminalMetrics.find(m=>m.stage==='request_to_authorized')?.session_id`),sessionBeforeMinimize,
-            'minimize and internal-tab change preserve the same terminal session');
+        try {
+            assert(await evaluate(`document.querySelector('[data-terminal-shell]').hidden && !document.querySelector('[data-terminal-dock]').hidden`));
+            assert.equal(await evaluate(`document.querySelector('[data-terminal-state]').textContent`),'Conectado');
+            await evaluate(`document.querySelector('[data-terminal-dock]').click()`);
+            await until(`!document.querySelector('[data-terminal-shell]').hidden && document.querySelector('[data-terminal-dock]').hidden && (${text}).includes('CONT_LATE')`);
+            assert.equal(await evaluate(`document.querySelector('[data-terminal-state]').textContent`),'Conectado');
+            assert.equal(await evaluate(`window.__terminalMetrics.find(m=>m.stage==='request_to_authorized')?.session_id`),sessionBeforeMinimize,
+                'minimize and internal-tab change preserve the same terminal session');
+        } catch(error) {
+            const state=await evaluate(`(()=>({shell_hidden:document.querySelector('[data-terminal-shell]').hidden,dock_hidden:document.querySelector('[data-terminal-dock]').hidden,connected:document.querySelector('[data-terminal-state]').textContent==='Conectado',start_marker:(${text}).includes('CONT_START'),late_marker:(${text}).includes('CONT_LATE'),render_samples:window.__terminalMetrics.filter(m=>m.stage==='receive_to_render').length,session_id_matches:window.__terminalMetrics.find(m=>m.stage==='request_to_authorized')?.session_id===${JSON.stringify(sessionBeforeMinimize)}}))()`);
+            console.log('TERMINAL_CONTINUITY_STATE='+JSON.stringify(state));
+            throw error;
+        }
         async function focus() {await evaluate(`document.querySelector('[data-terminal-screen] .xterm-helper-textarea').focus()`);}
         async function enter() {
             await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,text:'\r'});

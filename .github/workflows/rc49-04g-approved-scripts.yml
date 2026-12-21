@@ -76,7 +76,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Script library and integration regressions
         run: >-
-          python manage.py test agents.test_script_library agents.test_operational_pilot_scope
+          python manage.py test agents.test_script_library agents.test_homologated_operations
           agents.test_native_actions agents.test_automation agents.test_execution_policies
           agents.test_restart_management dashboard.test_approved_script_library
           dashboard.test_approved_scripts_ui

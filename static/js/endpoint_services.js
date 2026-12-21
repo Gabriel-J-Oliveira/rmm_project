@@ -256,7 +256,9 @@
             for (const action of ["start_service", "stop_service", "restart_service"]) actions.appendChild(actionButton(action, item));
             const authorized = ["start_service", "stop_service", "restart_service"].some(action =>
                 (state.serviceActions[action] && state.serviceActions[action].enabled === true) &&
-                (state.serviceActions[action].services || []).some(name => String(name).toLocaleLowerCase() === item.name.toLocaleLowerCase()));
+                ((state.serviceActions[action].all_services === true &&
+                  !(state.serviceActions[action].protected_services || []).some(name => String(name).toLocaleLowerCase() === item.name.toLocaleLowerCase())) ||
+                 (state.serviceActions[action].services || []).some(name => String(name).toLocaleLowerCase() === item.name.toLocaleLowerCase())));
             if (!authorized) addText(actions, "small", "endpoint-services-action-blocked", "Sem autorização para este serviço.");
             actionCell.appendChild(actions);
             row.appendChild(actionCell);

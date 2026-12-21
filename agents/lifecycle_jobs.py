@@ -25,11 +25,17 @@ def active_lifecycle_job(endpoint):
                                    status__in=ACTIVE_STATUSES).order_by('-created_at').first()
 
 
+def job_contract_parameters(job):
+    """Return the operation payload without backend-only authorization metadata."""
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    return {key: value for key, value in payload.items() if key != '_operator_permission'}
+
+
 def agent_job_parameters(job):
     # Policy/correlation metadata is stored for backend auditing, not sent to the strict agent contract.
-    excluded = {'rollout_metadata', 'policy_channel'}
+    excluded = {'rollout_metadata', 'policy_channel', '_operator_permission'}
     if job.job_type == AgentJob.TYPE_REPAIR_AGENT:
         excluded.add('source_channel')
     if job.job_type == AgentJob.TYPE_FORCE_INVENTORY:
         excluded.add('asset_validation')
-    return {key: value for key, value in job.payload.items() if key not in excluded}
+    return {key: value for key, value in job_contract_parameters(job).items() if key not in excluded}

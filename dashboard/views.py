@@ -2227,26 +2227,28 @@ def _endpoint_diagnostic(endpoint):
         return None
 
 
-def _manual_update_release_options(endpoint):
+def _manual_update_release_options(endpoint, user=None):
     channel = endpoint.update_channel or AgentMachine.UPDATE_CHANNEL_STABLE
-    releases = list(AgentRelease.objects.select_related('replacement_release').filter(
-        channel=channel,
-        status__in=set(AGENT_RELEASE_AVAILABLE_STATUSES) | {
-            AgentRelease.STATUS_PAUSED,
-            AgentRelease.STATUS_REVOKED,
-            AgentRelease.STATUS_SUPERSEDED,
-        },
+    from config.authz import has_homologated_operations_access
+    operator_authorized = has_homologated_operations_access(user)
+    release_query = AgentRelease.objects.select_related('replacement_release')
+    if not operator_authorized:
+        release_query = release_query.filter(channel=channel)
+    releases = list(release_query.filter(
+        status__in=set(AGENT_RELEASE_AVAILABLE_STATUSES) | {AgentRelease.STATUS_PAUSED},
     ))
-    releases = sort_releases_by_version(releases, reverse=True)[:20]
+    releases = sort_releases_by_version(releases, reverse=True)
     rows = []
     for release in releases:
-        decision = evaluate_agent_update_policy(endpoint, manual=True, explicit_release=release, record_evaluation=False)
+        decision = evaluate_agent_update_policy(endpoint, manual=True, explicit_release=release,
+            manual_operator_authorized=operator_authorized, record_evaluation=False)
         version_comparison = compare_versions(endpoint.agent_version or '', release.version)
         requires_force = version_comparison is not None and version_comparison > 0
         downgrade_decision = decision
         if decision.reason_code == UPDATE_POLICY_REASON_DOWNGRADE_REQUIRES_FORCE:
             downgrade_decision = evaluate_agent_update_policy(
-                endpoint, manual=True, explicit_release=release, allow_downgrade=True, record_evaluation=False,
+                endpoint, manual=True, explicit_release=release, allow_downgrade=True,
+                manual_operator_authorized=operator_authorized, record_evaluation=False,
             )
         rows.append({
             'id': str(release.id),
@@ -2741,9 +2743,6 @@ def operational_action_availability(endpoint, user):
     if not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1:
         for entry in result.values(): entry['reason'] = 'Identidade do agente não confirmada.'
         return result
-    scopes = getattr(settings, 'NIGHTOWL_ADMIN_ACTION_SCOPES', {})
-    scope = scopes.get(str(endpoint.pk), {}) if isinstance(scopes, dict) else {}
-    scope = scope if isinstance(scope, dict) else {}
     from agents.service_manager import service_control_availability
     service_controls = service_control_availability(endpoint, user)
     for definition in actions:
@@ -2761,10 +2760,6 @@ def operational_action_availability(endpoint, user):
                 if not getattr(settings, 'NIGHTOWL_ADMIN_ACTIONS_ENABLED', False):
                     result[name]['reason'] = 'Ações administrativas desativadas no backend.'
                     continue
-                if name == 'gpupdate':
-                    if scope.get(name) is not True:
-                        result[name]['reason'] = 'Recurso não autorizado para este endpoint.'
-                        continue
             result[name]['enabled'] = True
         except PermissionError:
             result[name]['reason'] = 'Operação não autorizada para este usuário ou endpoint.'
@@ -2772,55 +2767,11 @@ def operational_action_availability(endpoint, user):
     return result
 
 
-def _terminal_grant_management_access(user, endpoint):
-    from agents.assisted_terminal_grants import can_manage_assisted_grant
-    from agents.terminal_grants import PILOT_ENDPOINT_ID
-    from agents.terminal_sessions import has_explicit_admin_permission
-
-    conpty = can_manage_assisted_grant(user, endpoint.pk)
-    admin = (not settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY or endpoint.pk == PILOT_ENDPOINT_ID)
-    admin = bool(admin and is_nightowl_technical_user(user) and
-        has_explicit_admin_permission(user, 'manage_admin_terminal_grant'))
-    return conpty, admin
-
-
-@login_required
-def endpoint_terminal_grants(request, pk):
-    endpoint = resolve_agent_endpoint(pk)
-    if endpoint is None:
-        raise Http404('Endpoint nao encontrado.')
-    conpty_manage, admin_manage = _terminal_grant_management_access(request.user, endpoint)
-    if not (conpty_manage or admin_manage):
-        raise PermissionDenied
-
-    context = {'active_nav': 'endpoints', 'endpoint': endpoint,
-        'terminal_conpty_grant_manage': conpty_manage,
-        'terminal_admin_grant_manage': admin_manage}
-    if conpty_manage:
-        from agents.assisted_terminal_grants import inspect_assisted_grant
-        from agents.terminal_grants import PILOT_MACHINE_ID, PILOT_OPERATOR_USERNAME
-        from agents.terminal_sessions import has_explicit_admin_permission
-
-        context.update(terminal_conpty_grant_self_manage=(
-            str(request.user.get_username()).strip().casefold() == PILOT_OPERATOR_USERNAME.casefold() and
-            not has_explicit_admin_permission(request.user, 'manage_conpty_terminal_grant')),
-            terminal_conpty_grant_operator=PILOT_OPERATOR_USERNAME,
-            terminal_conpty_grant_machine_id=PILOT_MACHINE_ID)
-        try:
-            context['terminal_conpty_grant_status'] = inspect_assisted_grant(endpoint_id=endpoint.pk)
-        except (PermissionDenied, ValidationError):
-            context['terminal_conpty_grant_status'] = {'grant_current': False, 'allow_admin_auth': False}
-    if admin_manage and settings.NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY:
-        from agents.terminal_grants import PILOT_MACHINE_ID, PILOT_OPERATOR_USERNAME
-        context.update(terminal_admin_grant_machine_id=PILOT_MACHINE_ID,
-            terminal_admin_grant_operator=PILOT_OPERATOR_USERNAME)
-    return render(request, 'dashboard/endpoint_terminal_grants.html', context)
-
-
 def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention, endpoint_sector, endpoint_type, endpoint_alerts, audit_events, related_tickets, *, request=None):
     update_decision = evaluate_agent_update_policy(endpoint, manual=False)
     recommended_version = update_decision.target_version or latest_agent_version()
-    can_view_technical = is_nightowl_technical_user(getattr(request, 'user', None)) if request is not None else True
+    from config.authz import has_homologated_operations_access, is_nightowl_operator
+    can_view_technical = is_nightowl_operator(getattr(request, 'user', None)) if request is not None else True
     user = getattr(request, 'user', None)
     can_view_admin = bool(user and getattr(user, 'is_authenticated', False) and (getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False)))
     operational_actions = operational_action_availability(endpoint, user)
@@ -2833,9 +2784,10 @@ def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention
         if action.action_id in operational_actions:
             availability = operational_actions[action.action_id]
         else:
-            permitted = bool(user and user.is_active and is_nightowl_technical_user(user)
-                             and user.has_perm('agents.add_agentjob')
-                             and all(user.has_perm(permission) for permission in action.required_permissions))
+            permitted = bool(has_homologated_operations_access(user) or (
+                user and user.is_active and is_nightowl_technical_user(user)
+                and user.has_perm('agents.add_agentjob')
+                and all(user.has_perm(permission) for permission in action.required_permissions)))
             availability = {'enabled': permitted, 'reason': '' if permitted else 'Ação não autorizada para esta conta.'}
         item['availability'] = availability
         native_actions.append(item)
@@ -3150,7 +3102,7 @@ def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention
         'recommended_agent_version': recommended_version,
         'agent_update_policy': update_decision.as_panel_payload(),
         'can_change_update_policy': bool(can_view_technical),
-        'agent_update_releases': _manual_update_release_options(endpoint) if can_view_technical else [],
+        'agent_update_releases': _manual_update_release_options(endpoint, user) if can_view_technical else [],
         'trusted_release_keys_bundle': _trust_bundle_payload(latest_trust_bundle),
         'monitoring': monitoring_summary(endpoint) if can_view_technical else None,
         'live_monitoring_allowed': bool(can_view_technical and user and user.has_perm('agents.view_agentmachine') and user.has_perm('agents.view_endpointperformancesample')),
@@ -3376,19 +3328,21 @@ def endpoint_detail(request, pk):
         'related_tickets': related_tickets,
     }
     printer_user = request.user
+    from config.authz import has_homologated_operations_access
+    central_operator = has_homologated_operations_access(printer_user)
     context['can_view_printer_inventory'] = bool(
         printer_user.is_authenticated and printer_user.is_active
-        and is_nightowl_technical_user(printer_user)
-        and printer_user.has_perm('agents.view_agentmachine')
-        and printer_user.has_perm('agents.view_agentjob')
+        and (central_operator or (is_nightowl_technical_user(printer_user)
+            and printer_user.has_perm('agents.view_agentmachine')
+            and printer_user.has_perm('agents.view_agentjob')))
     )
     context['can_request_printer_inventory'] = bool(
-        context['can_view_printer_inventory'] and printer_user.has_perm('agents.add_agentjob')
+        context['can_view_printer_inventory'] and (central_operator or printer_user.has_perm('agents.add_agentjob'))
     )
     context['can_manage_printer_operations'] = bool(
-        context['can_view_printer_inventory'] and printer_user.has_perm('agents.add_agentjob')
-        and printer_user.has_perm('agents.change_agentmachine')
-        and printer_user.has_perm('agents.view_printerprofile')
+        context['can_view_printer_inventory'] and (central_operator or (
+            printer_user.has_perm('agents.add_agentjob') and printer_user.has_perm('agents.change_agentmachine')
+            and printer_user.has_perm('agents.view_printerprofile')))
     )
     context['printer_inventory'] = None
     context['printer_inventory_collected_at'] = None
@@ -3457,21 +3411,15 @@ def endpoint_detail(request, pk):
     from agents.terminal_sessions import LIFETIME_SECONDS, mode_availability
     context['terminal_available'] = False
     context['terminal_session_limit_minutes'] = max(1, (LIFETIME_SECONDS + 59) // 60)
-    context['terminal_conpty_inline_authorization'] = False
     context['terminal_admin_auth_available'] = False
-    context['terminal_admin_inline_authorization'] = False
     context['terminal_unavailable_reason'] = ''
     context['terminal_admin_auth_unavailable_reason'] = ''
     context['terminal_conpty_unavailable_reason'] = ''
-    context['terminal_grant_management_available'] = any(
-        _terminal_grant_management_access(request.user, endpoint))
     admin_auth = mode_availability(request.user, endpoint, 'admin_auth')
     conpty = mode_availability(request.user, endpoint, 'conpty')
     context['terminal_admin_auth_available'] = admin_auth['available']
-    context['terminal_admin_inline_authorization'] = admin_auth['inline_authorization']
     context['terminal_admin_auth_unavailable_reason'] = admin_auth['reason']
     context['terminal_available'] = conpty['available']
-    context['terminal_conpty_inline_authorization'] = conpty['inline_authorization']
     context['terminal_conpty_unavailable_reason'] = conpty['reason']
     if context['terminal_admin_auth_available'] and context['can_view_physical_assets']:
         from agents.asset_registry import registered_responsible
@@ -3535,7 +3483,8 @@ def endpoint_detail(request, pk):
 
 
 def endpoint_detail_data(request, pk):
-    if not is_nightowl_technical_user(request.user):
+    from config.authz import is_nightowl_operator
+    if not is_nightowl_operator(request.user):
         return JsonResponse({'error': 'forbidden'}, status=403)
 
     endpoint = resolve_agent_endpoint(pk)
@@ -3937,7 +3886,8 @@ def endpoint_uninstall_cancel(request, pk, request_id):
 @require_POST
 @transaction.atomic
 def endpoint_job_create(request, pk, *, noc_alert=None, noc_job_type=None):
-    if not is_nightowl_technical_user(request.user):
+    from config.authz import has_homologated_operations_access
+    if noc_alert is None and not has_homologated_operations_access(request.user):
         return JsonResponse({'error': 'forbidden', 'detail': 'Sem permissao para criar jobs tecnicos.'}, status=403)
 
     endpoint = resolve_agent_endpoint(pk)
@@ -3964,6 +3914,9 @@ def endpoint_job_create(request, pk, *, noc_alert=None, noc_job_type=None):
         'configure_telemetry': AgentJob.TYPE_CONFIGURE_TELEMETRY,
     }
     selected_type = noc_job_type or action_map.get(action) or action_map.get(job_type) or job_type
+    if selected_type == AgentJob.TYPE_UPDATE_AGENT and not has_homologated_operations_access(request.user):
+        return JsonResponse({'error': 'manual_update_forbidden',
+                             'detail': 'A autorização RBAC permanente para atualização manual é necessária.'}, status=403)
     allowed_types = {choice[0] for choice in AgentJob.TYPE_CHOICES} - {
         'collect_services', 'collect_printers', 'install_software', 'operational_action'
     }
@@ -4073,6 +4026,9 @@ def endpoint_job_create(request, pk, *, noc_alert=None, noc_job_type=None):
                     },
                     status=409,
                 )
+        if selected_type == AgentJob.TYPE_UPDATE_AGENT and selected_release is None:
+            return JsonResponse({'error': 'explicit_release_required',
+                                 'detail': 'Selecione explicitamente a release assinada para atualização manual.'}, status=400)
         pending_update = endpoint.jobs.filter(
             job_type=AgentJob.TYPE_UPDATE_AGENT,
             status__in=[AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING],
@@ -4097,6 +4053,8 @@ def endpoint_job_create(request, pk, *, noc_alert=None, noc_job_type=None):
             manual=selected_release is not None,
             explicit_release=selected_release,
             allow_downgrade=force_update,
+            manual_operator_authorized=bool(selected_release and
+                has_homologated_operations_access(request.user)),
         )
         create_audit_event(
             event_type='agent.update_policy_evaluated',
@@ -4332,7 +4290,8 @@ def endpoint_job_create(request, pk, *, noc_alert=None, noc_job_type=None):
         agent_release=payload.get('release_id') and AgentRelease.objects.filter(pk=payload.get('release_id')).first(),
         job_type=selected_type,
         created_by=request.user.get_username(),
-        payload=payload,
+        payload=({**payload, '_operator_permission': 'agents.use_homologated_operations'}
+                 if noc_alert is None else payload),
         correlation_id=noc_correlation or str(uuid.uuid4()),
         attempt=1,
         timeout_seconds=(native_definition.timeout_seconds if native_definition else
