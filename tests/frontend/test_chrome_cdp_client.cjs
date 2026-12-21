@@ -1,5 +1,11 @@
 const assert=require('node:assert/strict');
-const {CDP}=require('./chrome_test_launcher.cjs');
+const {CDP,parseDevToolsActivePort}=require('./chrome_test_launcher.cjs');
+
+assert.equal(parseDevToolsActivePort('9222\n'),null,'partial active-port file must be retried');
+assert.equal(parseDevToolsActivePort('9222\nnot-a-devtools-endpoint\n'),null);
+assert.deepEqual(parseDevToolsActivePort('9222\n/devtools/browser/0123abcd-4567-890a-bcde-f0123456789a\n'),{
+    port:'9222',endpoint:'/devtools/browser/0123abcd-4567-890a-bcde-f0123456789a',
+});
 
 class FakeSocket {
     constructor(){this.readyState=WebSocket.OPEN;this.bufferedAmount=0;this.listeners={};this.sent=[];}

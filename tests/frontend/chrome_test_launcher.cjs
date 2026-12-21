@@ -1,6 +1,11 @@
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {spawn,execFileSync}=require('node:child_process');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function parseDevToolsActivePort(contents) {
+    const rows=String(contents).trim().split(/\r?\n/);
+    if(rows.length<2||!/^\d+$/.test(rows[0])||!/^\/devtools\/browser\/[a-z0-9-]+$/i.test(rows[1]))return null;
+    return {port:rows[0],endpoint:rows[1]};
+}
 class CDP {
     constructor(ws,{commandTimeoutMs=20000}={}) {
         this.ws=ws;this.id=0;this.pending=new Map();this.timedOut=new Map();this.commandTimeoutMs=commandTimeoutMs;this.received=0;this.malformed=0;this.recent=[];
@@ -92,11 +97,28 @@ async function launchChrome({missing=false}={}) {
         chrome.stderr.on('data',data=>{const s=data.toString();if(/access is denied|access_denied/i.test(s))categories.add('access_denied');if(/sandbox/i.test(s))categories.add('sandbox');if(/profile|user.data/i.test(s))categories.add('profile');if(/failed|error/i.test(s))categories.add('other_error');});
         chrome.on('exit',code=>{exitCode=code;});chrome.on('error',error=>{spawnError=error.code||'spawn_failed';});
         const portFile=path.join(profile,'DevToolsActivePort');
-        for(let i=0;i<100 && !fs.existsSync(portFile) && !spawnError && exitCode===null;i++) await sleep(100);
+        const portDeadline=Date.now()+10000;
+        let portInfo=null,portFileSeen=false,portReadRetries=0,portIncompleteRetries=0,portReadError='';
+        while(Date.now()<portDeadline && !spawnError && exitCode===null) {
+            if(fs.existsSync(portFile)) {
+                portFileSeen=true;
+                try {
+                    portInfo=parseDevToolsActivePort(fs.readFileSync(portFile,'utf8'));
+                    if(portInfo)break;
+                    portIncompleteRetries++;
+                } catch(error) {
+                    portReadRetries++;
+                    const code=String(error?.code||'');
+                    portReadError=['ENOENT','EACCES','EBUSY','EPERM'].includes(code)?code:'other';
+                }
+            }
+            await sleep(100);
+        }
         result.elapsed_ms=Math.round(performance.now()-started);result.process_running=!!chrome.pid && exitCode===null;result.exit_code=exitCode;result.categories=[...categories];
-        if(!fs.existsSync(portFile)) throw new Error(spawnError?'spawn_failed':'port_unavailable');
-        const [port,endpoint]=fs.readFileSync(portFile,'utf8').trim().split(/\r?\n/);
-        if(!/^\d+$/.test(port)||!/^\/devtools\/browser\/[a-z0-9-]+$/i.test(endpoint)) throw new Error('cdp_endpoint_invalid');
+        result.port_file_seen=portFileSeen;result.port_read_retries=portReadRetries;result.port_incomplete_retries=portIncompleteRetries;
+        if(portReadError)result.port_read_error=portReadError;
+        if(!portInfo) throw new Error(spawnError?'spawn_failed':exitCode!==null?'chrome_exited_before_cdp':portFileSeen?'cdp_endpoint_invalid':'port_unavailable');
+        const {port,endpoint}=portInfo;
         result.phase='cdp_connect';const ws=new WebSocket(`ws://127.0.0.1:${port}${endpoint}`);
         await new Promise((resolve,reject)=>{ws.addEventListener('open',resolve,{once:true});ws.addEventListener('error',()=>reject(new Error('cdp_connect_failed')),{once:true});});
         cdp=new CDP(ws);
@@ -109,9 +131,12 @@ async function launchChrome({missing=false}={}) {
     } catch(error) {
         const allowed=['chrome_not_configured','chrome_not_found','spawn_failed','port_unavailable','cdp_endpoint_invalid','cdp_connect_failed','cdp_process_mismatch','cdp_version_invalid','cdp_timeout','cdp_command_failed'];
         result.error=allowed.includes(error.message)?error.message:'launch_failed';
+        result.error_stage=result.phase;
+        result.error_type=error?.name==='Error'?'Error':'other';
+        if(['ENOENT','EACCES','EBUSY','EPERM','ETIMEDOUT'].includes(String(error?.code||'')))result.system_error_code=error.code;
         if(error.method) result.method=error.method;
         console.log('CHROME_CDP_LAUNCH='+JSON.stringify(result));
         await cleanup();throw new Error(result.error);
     }
 }
-module.exports={CDP,launchChrome,sleep};
+module.exports={CDP,launchChrome,parseDevToolsActivePort,sleep};
