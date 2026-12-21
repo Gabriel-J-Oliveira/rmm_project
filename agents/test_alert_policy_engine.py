@@ -258,6 +258,25 @@ class AlertPolicyEngineTests(TestCase):
         self.assertEqual(optimized_firing, expected_firing)
         self.assertEqual(optimized_current, expected_current)
 
+    def test_latest_inventory_projection_limits_candidate_ids_before_jsonb_fields(self):
+        rule = AlertPolicy.objects.get(pk='disk-critical')
+        rule.max_age_minutes = 30
+        rule.duration_minutes = 0
+        rule.save(update_fields=['max_age_minutes', 'duration_minutes'])
+        self.snapshot(free=5)
+
+        with CaptureQueriesContext(connection) as queries:
+            rows = _projected_inventory_rows(self.endpoint, [rule], latest=None, now=self.now)
+
+        self.assertEqual(len(rows), 1)
+        inventory_queries = [query['sql'] for query in queries if 'agents_inventorysnapshot' in query['sql']]
+        self.assertEqual(len(inventory_queries), 1)
+        sql = inventory_queries[0].lower()
+        self.assertIn(' in (select ', sql)
+        self.assertIn('limit 1', sql)
+        candidate_subquery = sql[sql.index(' in (select '):]
+        self.assertNotIn('raw_payload', candidate_subquery)
+
     def test_projection_preserves_truthy_unprojected_heartbeat_without_snapshot_source(self):
         rule = AlertPolicy.objects.get(pk='disk-critical')
         rule.max_age_minutes = 60
@@ -390,7 +409,11 @@ class AlertPolicyEngineTests(TestCase):
             result = evaluate_all_alerts(options, dry_run=True)
         self.assertEqual(result.endpoints_evaluated, 21)
         snapshot_reads = [query for query in queries if 'FROM "agents_inventorysnapshot"' in query['sql']]
-        self.assertEqual(len(snapshot_reads), 1)
+        self.assertEqual(len(snapshot_reads), 2)
+        latest_id_lookup, selected_model_hydration = snapshot_reads
+        self.assertIn('LIMIT 1', latest_id_lookup['sql'].upper())
+        self.assertNotIn('ROW_NUMBER', latest_id_lookup['sql'].upper())
+        self.assertIn(' IN ', selected_model_hydration['sql'].upper())
 
 
 class NocFragmentTests(TestCase):

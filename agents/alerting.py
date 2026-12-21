@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from django.utils import timezone
 from django.conf import settings
-from django.db.models import Prefetch
+from django.db.models import OuterRef, Subquery
 
 from agents.audit import create_audit_event
 from agents.software_catalog import (
@@ -467,41 +467,64 @@ def evaluate_all_alerts(options, dry_run=False):
     from .alert_policy_engine import evaluate_policies
 
     result = AlertEvaluationResult()
-    # Use one time boundary for the prefetched snapshots and every subsequent
+    # Use one time boundary for snapshot selection and every subsequent
     # policy/history query. This prevents a snapshot arriving mid-run from
     # being combined with a preloaded scope snapshot from an earlier point.
     evaluated_at = timezone.now()
     policies = list(AlertPolicy.objects.prefetch_related('endpoints'))
-    prefetches = [
-        Prefetch(
-            'inventory_snapshots',
-            queryset=InventorySnapshot.objects.filter(received_at__lte=evaluated_at).order_by('-received_at')[:1],
-            to_attr='_alert_latest_received_snapshot',
-        ),
-    ]
-    if any(rule.scope in (
+    needs_collected_snapshot = any(rule.scope in (
         AlertPolicy.Scope.SERVERS, AlertPolicy.Scope.DESKTOPS,
-    ) for rule in policies):
-        prefetches.append(Prefetch(
-            'inventory_snapshots',
-            queryset=InventorySnapshot.objects.filter(collected_at__lte=evaluated_at).order_by(
-                '-collected_at', '-received_at')[:1],
-            to_attr='_alert_latest_collected_snapshot',
-        ))
-    endpoints = AgentMachine.objects.filter(is_active=True).prefetch_related(*prefetches)
-    for endpoint in endpoints.iterator(chunk_size=100):
+    ) for rule in policies)
+
+    # Resolve only candidate primary keys in correlated, ordered index lookups.
+    # A sliced Prefetch becomes a ROW_NUMBER window over full snapshot rows;
+    # PostgreSQL scans and carries wide rows through the window before
+    # retaining one row per machine. The two scalar subqueries below keep that scan to
+    # one index probe per active endpoint. Hydrate the selected models in one
+    # bounded second query so the existing evaluators still receive real rows.
+    latest_received_id = InventorySnapshot.objects.filter(
+        machine_id=OuterRef('pk'), received_at__lte=evaluated_at,
+    ).order_by('-received_at').values('pk')[:1]
+    endpoints_query = AgentMachine.objects.filter(is_active=True).annotate(
+        _alert_latest_received_id=Subquery(latest_received_id),
+    )
+    if needs_collected_snapshot:
+        latest_collected_id = InventorySnapshot.objects.filter(
+            machine_id=OuterRef('pk'), collected_at__lte=evaluated_at,
+        ).order_by('-collected_at', '-received_at').values('pk')[:1]
+        endpoints_query = endpoints_query.annotate(
+            _alert_latest_collected_id=Subquery(latest_collected_id),
+        )
+
+    endpoints = list(endpoints_query)
+    selected_ids = {
+        snapshot_id
+        for endpoint in endpoints
+        for snapshot_id in (
+            endpoint._alert_latest_received_id,
+            getattr(endpoint, '_alert_latest_collected_id', None),
+        )
+        if snapshot_id is not None
+    }
+    snapshots_by_id = {
+        row.pk: row for row in InventorySnapshot.objects.filter(pk__in=selected_ids)
+    } if selected_ids else {}
+
+    for endpoint in endpoints:
         result.endpoints_evaluated += 1
         unknown_keys = set()
-        latest_received = getattr(endpoint, '_alert_latest_received_snapshot', [])
-        latest_collected = getattr(endpoint, '_alert_latest_collected_snapshot', [])
+        latest_received_row = snapshots_by_id.get(endpoint._alert_latest_received_id)
+        latest_collected_row = snapshots_by_id.get(
+            getattr(endpoint, '_alert_latest_collected_id', None)
+        )
         desired = evaluate_endpoint(
             endpoint, options, unknown_keys=unknown_keys,
-            snapshot=latest_received[0] if latest_received else None,
+            snapshot=latest_received_row,
             evaluated_at=evaluated_at,
         )
         managed, counts, actions = evaluate_policies(
             endpoint, policies, dry_run=dry_run,
-            latest_snapshot=latest_collected[0] if latest_collected else None,
+            latest_snapshot=latest_collected_row,
             evaluated_at=evaluated_at,
         )
         desired = [item for item in desired if item['dedupe_key'] not in managed]

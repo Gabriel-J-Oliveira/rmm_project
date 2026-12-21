@@ -6,11 +6,12 @@ from types import SimpleNamespace
 from typing import NamedTuple
 
 from django.db import transaction
+from django.db.models import Subquery
 from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from .models import AgentJob, AgentMachine, AlertEvent, AlertPolicy, EndpointAlert
+from .models import AgentJob, AgentMachine, AlertEvent, AlertPolicy, EndpointAlert, InventorySnapshot
 
 SOURCE = 'alert_policy'
 TYPES = {'cpu': 'cpu_pressure', 'ram': 'memory_pressure', 'disk': 'disk_low',
@@ -243,21 +244,8 @@ def _inventory_history_complete(rule, snapshots, now):
     return len(snapshots) >= HISTORY_LIMIT
 
 
-def _projected_inventory_rows(endpoint, metrics, *, latest, now):
-    """Read only alert evidence columns and the provenance paths they consume."""
-    if not metrics:
-        return []
-
-    fresh_rules = None
-    relevant_metrics = {rule.metric for rule in metrics}
-    if latest is not None:
-        fresh_rules = [(rule, _inventory_timestamp(rule, latest)) for rule in metrics]
-        fresh_rules = [(rule, at) for rule, at in fresh_rules if _fresh(at, now, rule.max_age_minutes)]
-        if not fresh_rules:
-            return []
-        if not any(rule.duration_minutes > 0 for rule, _ in fresh_rules):
-            return [latest]
-
+def _inventory_projection_expressions(relevant_metrics):
+    """Build the evidence-only JSONB projection shared by runtime and benchmarks."""
     # The query streams in small batches and stops as soon as every fresh rule
     # has enough timestamp coverage. This avoids assuming that projected or
     # inherited observation time is identical to the snapshot row timestamp.
@@ -296,10 +284,35 @@ def _projected_inventory_rows(endpoint, metrics, *, latest, now):
         fields.append('disks')
     if 'antivirus' in relevant_metrics:
         fields.extend(('defender_status', 'installed_software'))
-    row_limit = HISTORY_LIMIT if any(rule.duration_minutes > 0 for rule in metrics) else 1
-    queryset = endpoint.inventory_snapshots.filter(collected_at__lte=now).annotate(
-        **annotations,
-    ).order_by('-collected_at', '-received_at')[:row_limit].values(*fields, *annotations.keys())
+    return annotations, fields
+
+
+def _projected_inventory_rows(endpoint, metrics, *, latest, now):
+    """Read only alert evidence columns and the provenance paths they consume."""
+    if not metrics:
+        return []
+
+    relevant_metrics = {rule.metric for rule in metrics}
+    fresh_rules = None
+    if latest is not None:
+        fresh_rules = [(rule, _inventory_timestamp(rule, latest)) for rule in metrics]
+        fresh_rules = [(rule, at) for rule, at in fresh_rules if _fresh(at, now, rule.max_age_minutes)]
+        if not fresh_rules:
+            return []
+        if not any(rule.duration_minutes > 0 for rule, _ in fresh_rules):
+            return [latest]
+
+    annotations, fields = _inventory_projection_expressions(relevant_metrics)
+
+    def queryset_for_limit(limit):
+        # Keep the candidate sort narrow. PostgreSQL otherwise evaluates every
+        # JSONB annotation (and repeatedly detoasts raw_payload) in the bitmap
+        # heap scan before applying LIMIT.
+        candidate_ids = endpoint.inventory_snapshots.filter(collected_at__lte=now).order_by(
+            '-collected_at', '-received_at').values('pk')[:limit]
+        return InventorySnapshot.objects.filter(pk__in=Subquery(candidate_ids)).annotate(
+            **annotations,
+        ).order_by('-collected_at', '-received_at')[:limit].values(*fields, *annotations.keys())
 
     def project(row):
         raw = {'snapshot_source': row.get('alert_snapshot_source')}
@@ -351,17 +364,23 @@ def _projected_inventory_rows(endpoint, metrics, *, latest, now):
             installed_software=row.get('installed_software') or [], raw_payload=raw,
         )
 
+    if fresh_rules is None:
+        latest_row = next(iter(queryset_for_limit(1).iterator(chunk_size=1)), None)
+        if latest_row is None:
+            return []
+        latest = project(latest_row)
+        fresh_rules = [(rule, _inventory_timestamp(rule, latest)) for rule in metrics]
+        fresh_rules = [(rule, at) for rule, at in fresh_rules if _fresh(at, now, rule.max_age_minutes)]
+        if not fresh_rules:
+            return []
+        if not any(rule.duration_minutes > 0 for rule, _ in fresh_rules):
+            return [latest]
+
+    row_limit = HISTORY_LIMIT if any(rule.duration_minutes > 0 for rule, _ in fresh_rules) else 1
+    queryset = queryset_for_limit(row_limit)
     projected = []
     for row in queryset.iterator(chunk_size=min(HISTORY_FETCH_CHUNK, row_limit)):
         projected.append(project(row))
-        if fresh_rules is None:
-            latest_row = projected[0]
-            fresh_rules = [(rule, _inventory_timestamp(rule, latest_row)) for rule in metrics]
-            fresh_rules = [(rule, at) for rule, at in fresh_rules if _fresh(at, now, rule.max_age_minutes)]
-            if not fresh_rules:
-                return []
-            if not any(rule.duration_minutes > 0 for rule, _ in fresh_rules):
-                return projected[:1]
         if len(projected) % HISTORY_FETCH_CHUNK == 0 and all(
             _inventory_history_complete(rule, projected, now) for rule, _ in fresh_rules
         ):

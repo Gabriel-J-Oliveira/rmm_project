@@ -11,11 +11,13 @@ from unittest import skipUnless
 from unittest.mock import patch
 
 from django.db import connection
+from django.db.models import Subquery
 from django.test import TestCase
 from django.utils import timezone
 
 from agents.alert_policy_engine import (
-    HISTORY_LIMIT, TYPES, _breach, _decisions, _evidence, _projected_inventory_rows,
+    HISTORY_LIMIT, TYPES, _breach, _decisions, _evidence, _inventory_projection_expressions,
+    _projected_inventory_rows,
 )
 from agents.alerting import evaluate_all_alerts
 from agents.models import AgentMachine, AlertPolicy, EndpointAlert, InventorySnapshot
@@ -453,3 +455,90 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                 'optimized': optimized_summary,
                 'decision_equivalence': True,
             }, sort_keys=True))
+
+    def test_production_skewed_latest_projection_avoids_jsonb_toast_before_limit(self):
+        """Reproduce the production heavy-tail endpoint and compare its SQL plan."""
+        if connection.vendor != 'postgresql':
+            self.skipTest('Benchmark requires PostgreSQL; SQLite is not a substitute.')
+
+        now = timezone.now().replace(second=0, microsecond=0)
+        snapshot_count = 32_000
+        generator = random.Random(20261221)
+        padding = ''.join(generator.choices('abcdef0123456789', k=23_800))
+        endpoint = AgentMachine.objects.create(
+            hostname='alert-production-skew-32000',
+            agent_token_hash=hashlib.sha256(b'alert-production-skew-32000').hexdigest(),
+            status=AgentMachine.STATUS_ONLINE,
+            last_seen_at=now,
+        )
+        snapshots = []
+        for age in range(snapshot_count):
+            at = now - timedelta(minutes=age)
+            snapshots.append(InventorySnapshot(
+                machine=endpoint,
+                hostname=endpoint.hostname,
+                collected_at=at,
+                received_at=at,
+                uptime_seconds=age * 60,
+                disks=[{'name': 'C:', 'size_bytes': 100, 'free_bytes': 5}],
+                raw_payload={
+                    'snapshot_source': 'collection',
+                    'collections': {
+                        'disk': {'collected_at': at.isoformat()},
+                        'system': {'collected_at': at.isoformat()},
+                    },
+                    'inventory_observations': {
+                        'disk': {'status': 'available'},
+                        'system': {'status': 'available'},
+                    },
+                    'synthetic_payload_padding': padding,
+                },
+            ))
+            if len(snapshots) == 500:
+                InventorySnapshot.objects.bulk_create(snapshots, batch_size=500)
+                snapshots.clear()
+        if snapshots:
+            InventorySnapshot.objects.bulk_create(snapshots, batch_size=500)
+
+        annotations, fields = _inventory_projection_expressions({'disk', 'uptime'})
+        direct_candidates = endpoint.inventory_snapshots.filter(collected_at__lte=now)
+        baseline_query = direct_candidates.annotate(**annotations).order_by(
+            '-collected_at', '-received_at')[:1].values(*fields, *annotations.keys())
+        candidate_ids = direct_candidates.order_by('-collected_at', '-received_at').values('pk')[:1]
+        optimized_query = InventorySnapshot.objects.filter(pk__in=Subquery(candidate_ids)).annotate(
+            **annotations,
+        ).order_by('-collected_at', '-received_at')[:1].values(*fields, *annotations.keys())
+
+        samples = {'baseline': [], 'optimized': []}
+
+        def measure(queryset):
+            counter = QueryCounter()
+            started = time.perf_counter()
+            with connection.execute_wrapper(counter):
+                rows = list(queryset.all())
+            return {'seconds': time.perf_counter() - started, 'queries': counter.count, 'rows': rows}
+
+        for order in (('baseline', 'optimized'), ('optimized', 'baseline')):
+            for name in order:
+                measured = measure(baseline_query if name == 'baseline' else optimized_query)
+                samples[name].append(measured)
+        self.assertEqual(samples['baseline'][0]['rows'], samples['optimized'][0]['rows'])
+        self.assertEqual(samples['baseline'][1]['rows'], samples['optimized'][1]['rows'])
+
+        baseline_plan = baseline_query.explain(analyze=True, buffers=True)
+        optimized_plan = optimized_query.explain(analyze=True, buffers=True)
+        print('ALERT_POLICY_PRODUCTION_SKEW_BENCHMARK=' + json.dumps({
+            'database': connection.vendor,
+            'snapshots_for_one_endpoint': snapshot_count,
+            'logical_payload_bytes_per_snapshot': len(json.dumps(
+                {'synthetic_payload_padding': padding}, separators=(',', ':'),
+            )),
+            'execution_orders': [['baseline', 'optimized'], ['optimized', 'baseline']],
+            'baseline_seconds': round(median(item['seconds'] for item in samples['baseline']), 3),
+            'optimized_seconds': round(median(item['seconds'] for item in samples['optimized']), 3),
+            'baseline_queries': int(median(item['queries'] for item in samples['baseline'])),
+            'optimized_queries': int(median(item['queries'] for item in samples['optimized'])),
+            'decision_equivalence': True,
+            'baseline_explain_analyze_buffers': baseline_plan,
+            'optimized_explain_analyze_buffers': optimized_plan,
+        }, sort_keys=True))
