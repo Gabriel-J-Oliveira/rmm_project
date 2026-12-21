@@ -75,10 +75,10 @@ let phase='launch';
         await until(`document.querySelector('[data-terminal-shell]').hidden && document.querySelector('[data-terminal-state]').textContent==='Conectado'`);
         await sleep(3500); // Allow the command to finish while the xterm DOM is hidden.
         phase='continuity_restore_after_command';
-        assert(await evaluate(`document.querySelector('[data-terminal-shell]').hidden && !document.querySelector('[data-terminal-dock]').hidden`));
-        assert.equal(await evaluate(`document.querySelector('[data-terminal-state]').textContent`),'Conectado');
-        await evaluate(`document.querySelector('[data-terminal-dock]').click()`);
         try {
+            assert(await evaluate(`document.querySelector('[data-terminal-shell]').hidden && !document.querySelector('[data-terminal-dock]').hidden`));
+            assert.equal(await evaluate(`document.querySelector('[data-terminal-state]').textContent`),'Conectado');
+            await evaluate(`document.querySelector('[data-terminal-dock]').click()`);
             await until(`!document.querySelector('[data-terminal-shell]').hidden && document.querySelector('[data-terminal-dock]').hidden && (${text}).includes('CONT_LATE')`);
         } catch(error) {
             const state=await evaluate(`(()=>({shell_hidden:document.querySelector('[data-terminal-shell]').hidden,dock_hidden:document.querySelector('[data-terminal-dock]').hidden,connected:document.querySelector('[data-terminal-state]').textContent==='Conectado',start_marker:(${text}).includes('CONT_START'),late_marker:(${text}).includes('CONT_LATE'),render_samples:window.__terminalMetrics.filter(m=>m.stage==='receive_to_render').length,session_id_matches:window.__terminalMetrics.find(m=>m.stage==='request_to_authorized')?.session_id===${JSON.stringify(sessionBeforeMinimize)}}))()`);
