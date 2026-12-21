@@ -1,5 +1,7 @@
 # NightOwl — Handoff Codex 2 (27/11/2026)
 
+> **Registro histórico.** Consulte o [estado operacional vigente](estado-operacional.md) para decisões e prioridades atuais.
+
 > Fonte central: [rc49-handoff-contexto-20261127.md](rc49-handoff-contexto-20261127.md). Consulte [deploy-RC49](deploy-RC49.md), [visão do produto](nightowl-visao-produto-roadmap-rc49.md) e os documentos [03A](rc49-03a-central-software.md), [03B](rc49-03b-upload-gerenciamento-instaladores.md), [03C-A](rc49-03c-a-perfis-execucao.md) e [03C-B1](rc49-03c-b1-software-operations.md). A referência de código é main `97a5f61518edf9d686f21dc84a23488f7dcb4770`.
 
 ## 1. Responsabilidade atual

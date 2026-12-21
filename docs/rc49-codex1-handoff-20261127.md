@@ -1,5 +1,7 @@
 # NightOwl — Handoff Codex 1 (27/11/2026)
 
+> **Registro histórico.** Consulte o [estado operacional vigente](estado-operacional.md) para decisões e prioridades atuais.
+
 > Contexto central: [rc49-handoff-contexto-20261127.md](rc49-handoff-contexto-20261127.md). Ler também [Stable 07](rc49-07-stable-desktop-rollout.md) e [deploy-RC49](deploy-RC49.md). Conferir GitHub ao retomar. A referência de código é main `97a5f61518edf9d686f21dc84a23488f7dcb4770` após #83.
 
 ## 1. Missão e responsabilidades
