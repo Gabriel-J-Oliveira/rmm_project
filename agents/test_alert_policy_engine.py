@@ -240,7 +240,10 @@ class AlertPolicyEngineTests(TestCase):
                 self.endpoint, [rule], latest=latest, now=self.now,
             )
         self.assertEqual(len(projected_rows), 31)
-        self.assertEqual(projected_rows, short_history_rows)
+        self.assertEqual(
+            _inventory(rule, projected_rows, self.now),
+            _inventory(rule, short_history_rows, self.now),
+        )
         self.assertNotIn('padding', projected_rows[0].raw_payload)
         with CaptureQueriesContext(connection) as queries:
             _projected_inventory_rows(self.endpoint, [rule], latest=latest, now=self.now)

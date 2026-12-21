@@ -430,8 +430,8 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
             self.assertTrue(all(
                 firing for firing, _current in baseline_samples[0]['decisions'].values()
             ))
-            self.assertLess(optimized_samples[0]['rows'], baseline_samples[0]['rows'])
-            self.assertLess(
+            self.assertEqual(optimized_samples[0]['rows'], baseline_samples[0]['rows'])
+            self.assertEqual(
                 optimized_samples[0]['logical_payload_bytes'],
                 baseline_samples[0]['logical_payload_bytes'],
             )
@@ -452,7 +452,7 @@ class AlertPolicyPerformancePostgreSQLTests(TestCase):
                 'snapshots_per_endpoint': 48,
                 'duration_minutes': rule.duration_minutes,
                 'max_age_minutes': rule.max_age_minutes,
-                'projection_plan': 'direct_bounded_rows_for_histories_at_or_below_64',
+                'projection_plan': 'full_rows_for_histories_at_or_below_64',
                 'repetitions': 3,
                 'reported_statistic': 'median',
                 'execution_orders': execution_orders,

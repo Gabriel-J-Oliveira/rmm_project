@@ -23,9 +23,9 @@ SEVERITY = {'critical': 0, 'warning': 1, 'info': 2}
 HISTORY_LIMIT = 1441
 HISTORY_FETCH_CHUNK = 32
 # The correlated PK-first plan avoids repeatedly extracting large JSONB/TOAST
-# values when an endpoint has a long history. For short histories its extra
-# index probes cost more than projecting the bounded rows directly. This is a
-# query-plan choice only; both paths return the same ordered evidence.
+# values when an endpoint has a long history. Short histories are cheaper to
+# materialize as full rows than to pay for PK-first probes and JSON projection.
+# This is a query-plan choice only; every path returns the same ordered evidence.
 CANDIDATE_FIRST_MIN_SNAPSHOTS = 64
 INVENTORY_METRICS = {'disk': ('disks', 'disk'), 'uptime': ('uptime_seconds', 'system'),
                      'antivirus': ('defender_status', 'security')}
@@ -307,15 +307,25 @@ def _projected_inventory_rows(endpoint, metrics, *, latest, now):
         if not any(rule.duration_minutes > 0 for rule, _ in fresh_rules):
             return [latest]
 
-    annotations, fields = _inventory_projection_expressions(relevant_metrics)
     snapshot_count = getattr(endpoint, '_alert_snapshot_count', None)
-    use_candidate_first = snapshot_count is None or snapshot_count > CANDIDATE_FIRST_MIN_SNAPSHOTS
+    if snapshot_count is not None and snapshot_count <= CANDIDATE_FIRST_MIN_SNAPSHOTS:
+        short_limit = HISTORY_LIMIT if any(rule.duration_minutes > 0 for rule in metrics) else 1
+        rows = list(endpoint.inventory_snapshots.filter(collected_at__lte=now).order_by(
+            '-collected_at', '-received_at')[:short_limit])
+        if not rows:
+            return []
+        latest = latest or rows[0]
+        fresh_rules = [(rule, _inventory_timestamp(rule, latest)) for rule in metrics]
+        fresh_rules = [(rule, at) for rule, at in fresh_rules if _fresh(at, now, rule.max_age_minutes)]
+        if not fresh_rules:
+            return []
+        if not any(rule.duration_minutes > 0 for rule, _ in fresh_rules):
+            return [latest]
+        return rows
+
+    annotations, fields = _inventory_projection_expressions(relevant_metrics)
 
     def queryset_for_limit(limit):
-        if not use_candidate_first:
-            return endpoint.inventory_snapshots.filter(collected_at__lte=now).annotate(
-                **annotations,
-            ).order_by('-collected_at', '-received_at')[:limit].values(*fields, *annotations.keys())
         # Keep the candidate sort narrow. PostgreSQL otherwise evaluates every
         # JSONB annotation (and repeatedly detoasts raw_payload) in the bitmap
         # heap scan before applying LIMIT.
