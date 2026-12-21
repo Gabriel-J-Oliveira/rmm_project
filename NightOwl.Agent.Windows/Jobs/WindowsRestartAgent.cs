@@ -159,8 +159,10 @@ public sealed class WindowsRestartAgent : IWindowsRestartAction
 
             string restartMessage = $"Reinicialização NightOwl autorizada: {ReadString(parameters, "reason")}.";
             DateTimeOffset requestedAt = now;
-            DateTimeOffset baselineBoot = DateTimeOffset.TryParse(current.GetValueOrDefault("last_boot_time")?.ToString(),
-                CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsedBoot) ? parsedBoot
+            object? bootValue = current.GetValueOrDefault("last_boot_time");
+            DateTimeOffset baselineBoot = bootValue is DateTimeOffset exactBoot ? exactBoot
+                : DateTimeOffset.TryParse(bootValue?.ToString(), CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind, out DateTimeOffset parsedBoot) ? parsedBoot
                 : throw new InvalidOperationException("restart_boot_baseline_unconfirmed");
             RestartOperationGuard.EnsureNewIntent(_journalPath, config.MachineId,
                 ReadInt(current, "uptime_seconds"), job.Id);

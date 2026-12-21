@@ -31,8 +31,10 @@ TICKET_SECONDS = 30
 
 
 def enabled():
-    return (getattr(settings, 'NIGHTOWL_TERMINAL_ENABLED', False) and
-            getattr(settings, 'NIGHTOWL_TERMINAL_SINGLE_PROCESS', False))
+    # The relay is process-local, so single-process deployment remains an
+    # architectural safety requirement. Per-mode rollout flags are obsolete:
+    # RBAC plus the endpoint's real heartbeat capabilities govern access.
+    return getattr(settings, 'NIGHTOWL_TERMINAL_SINGLE_PROCESS', False)
 
 
 def loopback_allowed(address):
@@ -117,11 +119,9 @@ def validate_mode(operator, endpoint, mode, *, inline_authorization=False, sessi
     if not has_homologated_operations_access(operator):
         raise PermissionError('terminal_execution_not_authorized')
     if mode == 'admin_auth':
-        if (not getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False) or
-                not internal_capability(endpoint, 'remote_terminal_admin_auth:1')):
+        if not internal_capability(endpoint, 'remote_terminal_admin_auth:1'):
             raise PermissionError('terminal_execution_not_authorized')
-    if mode == 'conpty' and (not getattr(settings, 'NIGHTOWL_TERMINAL_CONPTY_ENABLED', False) or
-            not internal_capability(endpoint, 'remote_terminal_conpty:1')):
+    if mode == 'conpty' and not internal_capability(endpoint, 'remote_terminal_conpty:1'):
         raise PermissionError('terminal_execution_not_authorized')
 
 
@@ -132,15 +132,8 @@ def _mode_availability(available=False, code='', reason='', inline=False):
 
 def _mode_configuration_block(endpoint, mode):
     if not enabled():
-        return _mode_availability(code='terminal_disabled',
-            reason='Terminal remoto ou modo de processo único está desativado no backend.')
-    if mode == 'conpty' and not getattr(settings, 'NIGHTOWL_TERMINAL_BROWSER_ENABLED', False):
-        return _mode_availability(code='terminal_browser_disabled',
-            reason='A interface de terminal no navegador está desativada no backend.')
-    if mode == 'conpty' and not getattr(settings, 'NIGHTOWL_TERMINAL_CONPTY_ENABLED', False):
-        return _mode_availability(code='conpty_disabled', reason='Terminal ConPTY está desativado no backend.')
-    if mode == 'admin_auth' and not getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False):
-        return _mode_availability(code='admin_auth_disabled', reason='Terminal administrativo está desativado no backend.')
+        return _mode_availability(code='terminal_relay_unavailable',
+            reason='O relay do terminal exige execução em processo único.')
     if not endpoint.is_active or endpoint.has_terminal_lifecycle:
         return _mode_availability(code='endpoint_unavailable',
             reason='Endpoint inativo ou em ciclo de vida terminal.')

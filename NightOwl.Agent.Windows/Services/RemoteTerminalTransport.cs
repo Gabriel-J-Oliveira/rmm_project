@@ -23,6 +23,7 @@ public sealed class RemoteTerminalTransport(AgentApiClient api, JsonlLogger logg
         if (!config.RemoteTerminalTransportEnabled || !config.HasValidToken) return;
         int failures = 0;
         Guid? consentSession = null;
+        TerminalTokenFacts? consentIdentity = null;
         while (!ct.IsCancellationRequested)
         {
             try
@@ -34,9 +35,11 @@ public sealed class RemoteTerminalTransport(AgentApiClient api, JsonlLogger logg
                 {
                     consentSession = Guid.Parse(proposal.GetProperty("session_id").GetString()!);
                     await LogConsentAsync("terminal.consent.proposal_received", consentSession, config, "received", null, ct);
-                    if (!await new TerminalConsentCoordinator(api, logger).RequestAsync(config, proposal, ct)) consentSession = null;
+                    consentIdentity = await new TerminalConsentCoordinator(api, logger).RequestAsync(config, proposal, ct);
+                    if (consentIdentity is null) consentSession = null;
                     else
                     {
+                        TerminalConsentCoordinator.Clear(consentSession);
                         using var opening = CancellationTokenSource.CreateLinkedTokenSource(ct);
                         opening.CancelAfter(TimeSpan.FromSeconds(5));
                         response = await api.TerminalPollAsync(config, opening.Token);
@@ -45,8 +48,8 @@ public sealed class RemoteTerminalTransport(AgentApiClient api, JsonlLogger logg
                 }
                 if (response.GetProperty("session").ValueKind != JsonValueKind.Null)
                 {
-                    try { await ConnectAsync(config, response.GetProperty("session"), ct); }
-                    finally { TerminalConsentCoordinator.Clear(consentSession); consentSession = null; }
+                    try { await ConnectAsync(config, response.GetProperty("session"), ct, consentIdentity); }
+                    finally { TerminalConsentCoordinator.Clear(consentSession); consentSession = null; consentIdentity = null; }
                 }
                 failures = 0;
             }
@@ -60,7 +63,7 @@ public sealed class RemoteTerminalTransport(AgentApiClient api, JsonlLogger logg
                     await LogConsentAsync("terminal.consent.transport_failure", failedSession, config,
                         "failed", category, ct);
                 try { ObserveFailure?.Invoke(category); } catch (Exception) { }
-                TerminalConsentCoordinator.Clear(consentSession); consentSession = null;
+                TerminalConsentCoordinator.Clear(consentSession); consentSession = null; consentIdentity = null;
                 failures = Math.Min(4, failures + 1);
                 // Never log URLs, credentials, native output, or exception bodies.
                 try { await logger.LogAsync("terminal.transport.unavailable", "Synthetic transport unavailable.",
@@ -104,7 +107,8 @@ public sealed class RemoteTerminalTransport(AgentApiClient api, JsonlLogger logg
         await ConnectAsync(config, session, ct);
     }
 
-    public async Task ConnectAsync(AgentConfig config, JsonElement session, CancellationToken ct)
+    public async Task ConnectAsync(AgentConfig config, JsonElement session, CancellationToken ct,
+        TerminalTokenFacts? approvedIdentity = null)
     {
         Uri uri = ValidateConnection(config, session);
         Guid correlationId = Guid.Parse(session.GetProperty("session_id").GetString()!);
@@ -197,7 +201,8 @@ public sealed class RemoteTerminalTransport(AgentApiClient api, JsonlLogger logg
                     {
                         var authorization = new TerminalAuthorization(Guid.Parse(session.GetProperty("session_id").GetString()!), config.MachineId,
                             session.GetProperty("operator_id").GetString()!, expires);
-                        terminal = await ConPtyTerminal.StartAsync(config, authorization, 80, 24, lifetime.Token);
+                        if (approvedIdentity is null) throw new InvalidOperationException("terminal_local_consent_required");
+                        terminal = await ConPtyTerminal.StartAsync(config, authorization, approvedIdentity, 80, 24, lifetime.Token);
                     }
                     catch (Exception ex)
                     {

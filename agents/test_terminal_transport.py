@@ -63,12 +63,13 @@ class TerminalControlTests(TestCase):
             with self.assertRaises(PermissionError):
                 sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
 
-    def test_feature_default_disabled_single_process_and_tls_required(self):
-        for config in ({'NIGHTOWL_TERMINAL_ENABLED': False}, {'NIGHTOWL_TERMINAL_SINGLE_PROCESS': False}):
-            with override_settings(**config):
-                self.assertEqual(self.request().status_code, 409)
+    def test_legacy_feature_flag_is_ignored_but_single_process_and_tls_are_required(self):
+        with override_settings(NIGHTOWL_TERMINAL_ENABLED=False):
+            self.assertEqual(self.request().status_code, 201)
+        with override_settings(NIGHTOWL_TERMINAL_SINGLE_PROCESS=False):
+            self.assertEqual(self.request().status_code, 409)
         self.assertEqual(self.client.post(self.url, {'type': 'request', 'protocol': 1}, content_type='application/json').status_code, 403)
-        self.assertFalse(TerminalSession.objects.exists())
+        self.assertEqual(TerminalSession.objects.count(), 1)
 
     def test_auth_csrf_permission_and_endpoint_scope(self):
         self.assertEqual(Client().post(self.url, {}, secure=True).status_code, 403)

@@ -87,9 +87,10 @@ class OperationalActionTests(TestCase):
         self.client.force_login(user)
         self.assertEqual(self.create(payload('flush_dns')).status_code, 201)
 
-    def test_default_disabled_missing_stale_or_wrong_version_capability(self):
+    def test_manual_operation_uses_central_permission_and_requires_fresh_exact_capability(self):
         with override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=False):
-            self.assertEqual(self.create().status_code, 400)
+            self.assertEqual(self.create().status_code, 201)
+        AgentJob.objects.all().delete()
         InventorySnapshot.objects.filter(pk=self.snapshot.pk).update(received_at=timezone.now() - timedelta(minutes=16))
         self.assertEqual(self.create().status_code, 400)
         self.snapshot.delete()
@@ -134,7 +135,7 @@ class OperationalActionTests(TestCase):
         self.pull()
         with override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=False):
             response = self.agent.post(reverse('agent-jobs-started', args=[job.pk]), {'machine_id': self.machine.machine_id}, content_type='application/json')
-        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.status_code, 200)
 
     def test_manual_unregistered_or_unbounded_jobs_never_delivered(self):
         for field, value in [('payload', payload('unknown')), ('timeout_seconds', 999), ('created_by', 'missing')]:

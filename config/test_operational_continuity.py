@@ -17,7 +17,7 @@ class ContinuityChecks(SimpleTestCase):
             call_command('check_operational_continuity', settings_only=True, stdout=output)
             baseline.write_text(output.getvalue(), encoding='utf-8')
             call_command('check_operational_continuity', compare=baseline, settings_only=True, stdout=io.StringIO())
-            self.assertIsInstance(json.loads(output.getvalue())['values']['NIGHTOWL_ADMIN_ACTIONS_ENABLED'], str)
-            with override_settings(NIGHTOWL_ADMIN_ACTIONS_ENABLED=not settings.NIGHTOWL_ADMIN_ACTIONS_ENABLED):
-                with self.assertRaisesRegex(CommandError, 'changed: NIGHTOWL_ADMIN_ACTIONS_ENABLED'):
+            self.assertIsInstance(json.loads(output.getvalue())['values']['NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED'], str)
+            with override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=not settings.NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED):
+                with self.assertRaisesRegex(CommandError, 'changed: NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED'):
                     call_command('check_operational_continuity', compare=baseline, settings_only=True)

@@ -108,9 +108,6 @@ def validate_preview_binding(endpoint, parameters, *, actor_name=''):
         if (not observed or observed['revision'] != selected['revision']
                 or observed['category'] != selected['category']):
             raise ValueError('windows_update_selection_changed')
-    if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
-            or not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)):
-        raise ValueError('windows_update_install_disabled')
 
 
 def validate_policy_parameters(parameters):
@@ -292,9 +289,7 @@ class WindowsUpdateView(APIView):
         from .models import AgentJob
         if not job_id:
             return Response({'endpoint_id': str(endpoint.pk), 'machine_id': endpoint.machine_id,
-                'install_enabled': bool(getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
-                    and getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)
-                    and has_homologated_operations_access(request.user)),
+                'install_enabled': has_homologated_operations_access(request.user),
                 'install_capability': __import__('agents.internal_jobs', fromlist=['internal_capability'])
                     .internal_capability(endpoint, 'windows_update_install:1')})
         job = AgentJob.objects.filter(pk=job_id, endpoint=endpoint,
@@ -368,8 +363,6 @@ class WindowsUpdateView(APIView):
                 return Response({'job_id': str(job.pk), 'status': job.status}, status=202)
 
             if (set(body) != {'action', 'request_id', 'preview_job_id', 'preview_sha256', 'selected_updates', 'confirm_install'}
-                    or not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
-                    or not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)
                     or not has_homologated_operations_access(request.user)):
                 return Response({'error': 'windows_update_install_disabled'}, status=409)
             params = validate_install_parameters({'preview_job_id': body['preview_job_id'],

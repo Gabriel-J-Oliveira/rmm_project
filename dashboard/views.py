@@ -2734,9 +2734,6 @@ def operational_action_availability(endpoint, user):
                     if action.available and action.display_in_quick_actions)
     result = {action.action_id: {**serialize_action(action), 'enabled': False, 'services': [], 'reason': ''}
               for action in actions}
-    if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
-        for entry in result.values(): entry['reason'] = 'Ações operacionais desativadas no backend.'
-        return result
     if not endpoint.is_active or endpoint.status != AgentMachine.STATUS_ONLINE or endpoint.has_terminal_lifecycle:
         for entry in result.values(): entry['reason'] = 'Agente não está online.'
         return result
@@ -2756,10 +2753,6 @@ def operational_action_availability(endpoint, user):
             if not internal_capability(endpoint, f'operational_action:{name}:1'):
                 result[name]['reason'] = 'Capacidade do agente não confirmada em heartbeat recente.'
                 continue
-            if name in admin.PERMISSIONS:
-                if not getattr(settings, 'NIGHTOWL_ADMIN_ACTIONS_ENABLED', False):
-                    result[name]['reason'] = 'Ações administrativas desativadas no backend.'
-                    continue
             result[name]['enabled'] = True
         except PermissionError:
             result[name]['reason'] = 'Operação não autorizada para este usuário ou endpoint.'
@@ -3425,13 +3418,10 @@ def endpoint_detail(request, pk):
         from agents.asset_registry import registered_responsible
         context['terminal_registered_user'] = registered_responsible(endpoint)
     if not context['terminal_admin_auth_available'] and not context['terminal_available']:
-        if getattr(settings, 'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', False):
-            context['terminal_unavailable_reason'] = (
-                context['terminal_admin_auth_unavailable_reason'] or
-                context['terminal_conpty_unavailable_reason']
-            )
-        else:
-            context['terminal_unavailable_reason'] = context['terminal_conpty_unavailable_reason']
+        context['terminal_unavailable_reason'] = (
+            context['terminal_admin_auth_unavailable_reason'] or
+            context['terminal_conpty_unavailable_reason']
+        )
     # Page-only eligibility hints; dispatch repeats every authorization check.
     from agents.script_library import CATALOG as approved_script_catalog
     from agents.operational_actions import validate_dispatch as validate_operational_dispatch

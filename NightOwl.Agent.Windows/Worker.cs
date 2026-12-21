@@ -599,8 +599,8 @@ public sealed class Worker : BackgroundService
                 ? new[] { "collect_printer_inventory:1" } : Array.Empty<string>())
             .Concat(config.RemoteTerminalTransportEnabled ? new[] { "remote_terminal_transport:1" } : Array.Empty<string>())
             .Concat(config.RemoteTerminalTransportEnabled && config.TerminalAdministrativeAuthenticationEnabled ? new[] { "remote_terminal_admin_auth:1" } : Array.Empty<string>())
-            .Concat(config.RemoteTerminalTransportEnabled && config.TerminalConPtyEnabled && TerminalIdentity.ServiceGateOpen(config) && !string.IsNullOrEmpty(config.TerminalAuthorizedUserSid) &&
-                config.TerminalWindowsSessionId > 0 ? new[] { "remote_terminal_conpty:1" } : Array.Empty<string>())
+            .Concat(config.RemoteTerminalTransportEnabled && config.TerminalConPtyEnabled
+                ? new[] { "remote_terminal_conpty:1" } : Array.Empty<string>())
             .Append("jobs_protocol_v2").Append("job_protocol_v2").ToArray();
         payload.Agent["software_publisher_policy"] = SoftwarePublisherPolicyStore.HeartbeatState(config);
         TelemetrySettings? effectiveTelemetry = _telemetryRuntime.Effective;

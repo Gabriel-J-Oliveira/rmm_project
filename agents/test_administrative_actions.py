@@ -58,15 +58,15 @@ class AdministrativeActionTests(TestCase):
         user.save()
         self.assertEqual(self.create().status_code, 403)
 
-    def test_authentication_csrf_default_flags_and_capability(self):
+    def test_authentication_csrf_central_permission_and_capability(self):
         self.assertEqual(Client().post(self.url, payload(), content_type='application/json').status_code, 403)
         csrf = Client(enforce_csrf_checks=True)
         csrf.force_login(self.operator)
         self.assertEqual(csrf.post(self.url, payload(), content_type='application/json').status_code, 403)
-        for overrides in ({'NIGHTOWL_ADMIN_ACTIONS_ENABLED': False}, {'NIGHTOWL_SERVICE_CONTROL_ENABLED': False}):
-            with override_settings(**overrides):
-                self.assertIn(self.create().status_code, (400, 403))
-            AgentJob.objects.all().delete()
+        with override_settings(NIGHTOWL_ADMIN_ACTIONS_ENABLED=False, NIGHTOWL_SERVICE_CONTROL_ENABLED=False,
+                NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=False):
+            self.assertEqual(self.create().status_code, 201)
+        AgentJob.objects.all().delete()
         with override_settings(NIGHTOWL_ADMIN_ACTION_SCOPES={}):
             self.assertEqual(self.create().status_code, 201)
         AgentJob.objects.all().delete()

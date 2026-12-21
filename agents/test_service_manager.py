@@ -103,8 +103,9 @@ class ServiceManagerApiTests(TestCase):
 
     def test_disabled_flag_old_agent_identity_ambiguity_and_common_user_are_blocked(self):
         with override_settings(NIGHTOWL_SERVICE_COLLECTION_ENABLED=False):
-            self.assertEqual(self.client.get(self.availability_url).json()['reason_code'], 'collection_disabled')
-            self.assertEqual(self.begin().status_code, 409)
+            self.assertTrue(self.client.get(self.availability_url).json()['available'])
+            self.assertEqual(self.begin().status_code, 202)
+        AgentJob.objects.all().delete()
         self.heartbeat(['collect_services'])
         self.assertEqual(self.client.get(self.availability_url).json()['available'], False)
         self.heartbeat()
