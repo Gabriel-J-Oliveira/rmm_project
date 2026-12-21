@@ -272,7 +272,7 @@ jobs:
           name: intelligent-execution-policy-desktop-mobile
           path: ${{ runner.temp }}/nightowl-execution-policies/*.png
           if-no-files-found: warn
-      - name: Run real browser and ConPTY on a clean runner
+      - name: Run real browser UI and isolated Chrome/CDP probes
         run: ./scripts/Invoke-WindowsE2E.ps1 -BrowserOnly
       - name: Upload NOC desktop and mobile screenshots
         if: always()
