@@ -1,4 +1,5 @@
 import copy
+from datetime import timedelta
 from django.test import tag
 import json
 import os
@@ -83,7 +84,7 @@ class ScriptLibraryTests(TestCase):
             self.assertEqual(self.create(body).status_code, 400, field)
         self.assertFalse(AgentJob.objects.exists())
 
-    def test_permissions_csrf_catalog_and_default_disabled(self):
+    def test_permissions_csrf_catalog_and_manual_access_uses_central_permission(self):
         self.client.logout()
         self.assertEqual(self.create().status_code, 403)
         self.assertEqual(self.agent.get(reverse('approved-script-catalog')).status_code, 403)
@@ -101,28 +102,44 @@ class ScriptLibraryTests(TestCase):
         self.assertEqual(catalog.json()['scripts'][0]['sha256'], DEMO.sha256)
         self.assertFalse(catalog.json()['scripts'][0]['parameter_schema']['additionalProperties'])
         with override_settings(NIGHTOWL_APPROVED_SCRIPTS_ENABLED=False):
-            self.assertEqual(self.create().status_code, 400)
-        self.assertEqual(self.create().status_code, 201)
+            self.assertEqual(self.create().status_code, 201)
 
-    def test_revocation_and_permission_change_at_delivery_and_start(self):
-        job = create_action_job(self.operator, self.machine.pk, payload())
-        with override_settings(NIGHTOWL_REVOKED_SCRIPT_VERSIONS=['environment_diagnostic:1']):
-            self.assertEqual(self.pull().json()['jobs'], [])
-        job.refresh_from_db()
-        self.assertEqual(job.status, 'cancelled')
+    def test_manual_script_start_ignores_automation_flag_but_respects_revocation_and_rbac(self):
         job = create_action_job(self.operator, self.machine.pk, payload())
         self.pull()
-        for enabled, revoked in [(False, []), (True, ['environment_diagnostic:1'])]:
-            with override_settings(NIGHTOWL_APPROVED_SCRIPTS_ENABLED=enabled, NIGHTOWL_REVOKED_SCRIPT_VERSIONS=revoked):
-                response = self.agent.post(reverse('agent-jobs-started', args=[job.pk]),
-                    {'machine_id': self.machine.machine_id}, content_type='application/json')
-                self.assertEqual(response.status_code, 409)
+        with override_settings(NIGHTOWL_APPROVED_SCRIPTS_ENABLED=False):
+            response = self.agent.post(reverse('agent-jobs-started', args=[job.pk]),
+                {'machine_id': self.machine.machine_id}, content_type='application/json')
+        self.assertEqual(response.status_code, 200)
+        job.status = 'completed'
+        job.save(update_fields=['status'])
+
+        revoked_before_dispatch = create_action_job(self.operator, self.machine.pk, payload())
+        with override_settings(NIGHTOWL_REVOKED_SCRIPT_VERSIONS=['environment_diagnostic:1']):
+            self.assertEqual(self.pull().json()['jobs'], [])
+        revoked_before_dispatch.refresh_from_db()
+        self.assertEqual(revoked_before_dispatch.status, 'cancelled')
+
+        revoked_job = create_action_job(self.operator, self.machine.pk, payload())
+        self.pull()
+        with override_settings(NIGHTOWL_REVOKED_SCRIPT_VERSIONS=['environment_diagnostic:1']):
+            response = self.agent.post(reverse('agent-jobs-started', args=[revoked_job.pk]),
+                {'machine_id': self.machine.machine_id}, content_type='application/json')
+            self.assertEqual(response.status_code, 409)
+        revoked_job.refresh_from_db()
+        self.assertEqual(revoked_job.status, 'sent')
+        self.assertIsNone(revoked_job.started_at)
+        revoked_job.status = 'cancelled'
+        revoked_job.save(update_fields=['status'])
+
+        denied_job = create_action_job(self.operator, self.machine.pk, payload())
+        self.pull()
         self.operator.is_active = False
         self.operator.save()
-        self.assertEqual(self.agent.post(reverse('agent-jobs-started', args=[job.pk]),
+        self.assertEqual(self.agent.post(reverse('agent-jobs-started', args=[denied_job.pk]),
             {'machine_id': self.machine.machine_id}, content_type='application/json').status_code, 409)
-        job.refresh_from_db()
-        self.assertIsNone(job.started_at)
+        denied_job.refresh_from_db()
+        self.assertIsNone(denied_job.started_at)
 
     def test_quarantine_duplicate_identity_capability_legacy_and_conflicts(self):
         for hostname in ('CS-CVEL-0029', 'CS-CVEL-0059', 'CS-CVEL-0133', 'CS-CVEL-0262'):
@@ -281,7 +298,8 @@ class ScriptLibraryTests(TestCase):
         ordered = sorted((self.machine, second), key=lambda endpoint: str(endpoint.pk))
         invalid_endpoint = ordered[-1]
         InventorySnapshot.objects.create(machine=invalid_endpoint, hostname=invalid_endpoint.hostname,
-            collected_at=timezone.now(), raw_payload={'snapshot_source': 'heartbeat',
+            collected_at=timezone.now(), received_at=timezone.now() + timedelta(seconds=1),
+            raw_payload={'snapshot_source': 'heartbeat',
                 'machine_id': invalid_endpoint.machine_id, 'agent_version': invalid_endpoint.agent_version,
                 'agent': {'capabilities': ['jobs_protocol_v2']}})
         response = self.client.post(reverse('approved-script-batch-execute'), {

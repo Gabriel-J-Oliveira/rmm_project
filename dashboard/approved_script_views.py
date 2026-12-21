@@ -1,9 +1,8 @@
 from django.contrib.auth.decorators import login_required
-from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.shortcuts import render
 
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access, is_nightowl_technical_user
 from agents.models import ApprovedScriptVersion
 from agents.script_library import CATALOG, _record, _serialize
 
@@ -19,6 +18,5 @@ def approved_script_library(request):
         'approved_scripts': [_serialize(script, records.get(key)) for key, script in CATALOG.items()],
         'can_approve_scripts': user.has_perm('agents.approve_approvedscriptversion'),
         'can_revoke_scripts': user.has_perm('agents.revoke_approvedscriptversion'),
-        'can_execute_scripts': (user.has_perm('agents.execute_approvedscriptversion')
-                                and getattr(settings, 'NIGHTOWL_APPROVED_SCRIPTS_ENABLED', False)),
+        'can_execute_scripts': has_homologated_operations_access(user),
     })
