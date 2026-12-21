@@ -760,12 +760,12 @@ class AdminAuthIntegrationTests(TransactionTestCase):
                         self.assertIn(close_code, ('peer_closed', 'session_expired_or_revoked'))
                         rejected_session = await sync_to_async(TerminalSession.objects.get)(pk=info['session_id'])
                         self.assertEqual(rejected_session.status, 'cancelled')
-                        self.assertEqual(rejected_session.reason, 'credentials_rejected')
+                        self.assertEqual(rejected_session.reason, auth_result['reason'])
                         self.assertEqual(rejected_session.admin_auth_attempt_status, 'rejected')
-                        rejection_audit = await sync_to_async(AuditEvent.objects.filter(
+                        rejection_audit = await sync_to_async(lambda: AuditEvent.objects.filter(
                             event_type='terminal.admin_authentication_failed',
-                            metadata__session_id=str(info['session_id'])).exists)()
-                        self.assertTrue(rejection_audit)
+                            metadata__session_id=str(info['session_id'])).values('metadata').get())()
+                        self.assertEqual(rejection_audit['metadata']['reason'], auth_result['reason'])
                         await browser.close()
                     output, error = await asyncio.wait_for(process.communicate(), 15)
                     self.assertEqual(process.returncode, 0, error.decode(errors='replace'))
