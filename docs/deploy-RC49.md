@@ -8,6 +8,14 @@
 
 **Referências:** [deploy-RC48.md](deploy-RC48.md), [RC46 — automações](rc46-04b-automations.md), [RC47 — serviços fase B](rc47-windows-service-manager-phase-b.md), [autenticação/inventário AD](ad_auth_inventory.md).
 
+## Modelo vigente de autorização operacional (supersede gates de piloto)
+
+A autorização manual permanente é a permissão Django `agents.use_homologated_operations`, atribuível diretamente ou por grupo. UUIDs de piloto, grants temporários de endpoint e allowlists individuais não são requisitos de autorização para operações manuais. As tabelas e registros históricos de grants continuam preservados para auditoria e compatibilidade.
+
+A permissão central não configura nem substitui os controles locais do agente: versões RC49.x ainda podem exigir flags locais, tipos de job permitidos, listas de operações de serviço e capabilities efetivamente anunciadas. Verificar a compatibilidade real do endpoint antes de declarar uma função disponível; não fabricar capabilities nem remover validações locais.
+
+Autenticação Windows administrativa, consentimento do Tray no modo assistido, identidade, assinatura, revogação, RBAC, auditoria e limites de sessão permanecem obrigatórios. As flags globais de funcionalidade continuam como kill switches. Atualização manual exige seleção explícita de release válida e compatível, mas não altera nem herda a política de rollout automático. Ver [autorização operacional permanente](rc49-permanent-operator-authorization.md).
+
 ## 1. Visão e filosofia da RC49
 
 Transformar o NightOwl de monitoramento e execução manual de jobs em uma plataforma prática para administração e **manutenção automatizada de desktops Windows**, reutilizando o backend Django, o protocolo de jobs v2/ACK, a fila persistida, os agendamentos e a identidade dos endpoints.
@@ -27,9 +35,9 @@ Upgrade, downgrade, atualização do backend, reinicialização ou reinstalaçã
 - Tratar `.env` e demais configurações persistentes como estado operacional: promoção de código não as substitui, normaliza nem redefine para defaults. Não copiar `.env` de um checkout/release, gerar configuração nova por default, nem habilitar permissões por fallback.
 - Antes/depois de cada promoção ou restart, comparar os valores efetivos do Django e o estado das unidades systemd com o inventário de capacidades aprovadas. Validar escopo por UUID, operador, ação e capability; não basta comparar variáveis textuais.
 - Preservar o estado de inicialização de serviços separadamente do estado de execução temporária. O relay assistido pode ser parado após uma sessão de homologação sem ser habilitado permanentemente; não converter isso em autorização para iniciar automaticamente um serviço que estava intencionalmente desabilitado.
-- Nunca transformar continuidade em ampliação de privilégios: `admin_auth`, grants, permissões RBAC, allowlists e scopes permanecem sujeitos às autorizações próprias. Um grant expirado/revogado não é renovado automaticamente. A feature continua instalada e configurada, mas indisponível até autorização válida.
+- Nunca transformar continuidade em ampliação de privilégios. No modelo vigente, a permissão Django permanente autoriza operações manuais dentro dos controles de identidade, endpoint, capability e função; grants legados não são pré-requisito para novas sessões. Policies/campanhas mantêm autorização própria. Seções e snapshots históricos abaixo que descrevem allowlists de piloto são registros do desenho anterior, não configuração vigente.
 - Quando a compatibilidade do agente impedir uma função, reportar a capability/motivo exatos. Não declarar suporte no heartbeat, relaxar RBAC, criar grants, ativar flags administrativas ou alterar a política para ocultar incompatibilidade.
-- O checklist de deploy deve registrar o estado anterior e posterior sem segredos: flags aprovadas, escopos, grants (modo/expiração, não credenciais), capabilities recentes, unidades e estado enabled/active, além de uma comparação que falhe se houver regressão não explicada. Mudanças intencionais de segurança exigem aprovação e registro separados.
+- O checklist de deploy deve registrar o estado anterior e posterior sem segredos: permissão/grupo do operador, flags globais, configuração local/capabilities recentes, unidades e estado enabled/active, além de uma comparação que falhe se houver regressão não explicada. Mudanças intencionais de segurança exigem aprovação e registro separados.
 
 **Gate de continuidade:** NO-GO se uma função homologada deixar de estar disponível por diferença de configuração, permissão, grant, serviço ou capability não explicada. Corrigir a causa persistente, adicionar um teste de regressão ao componente responsável e repetir o gate antes de promover. Não aceitar “reativar manualmente após cada RC” como procedimento operacional.
 

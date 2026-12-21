@@ -928,11 +928,14 @@ def _updater_version(endpoint):
 
 def evaluate_agent_update_eligibility(endpoint, *, now=None, manual=False, for_agent=False,
                                       explicit_release=None, allow_downgrade=False,
+                                      manual_operator_authorized=False,
                                       automatic_rollout=False, campaign_selection=False,
                                       freshness_seconds=900, context=None, exclude_job_id=None):
     """Read-only decision. The rollout contract is stricter than legacy delivery."""
-    if automatic_rollout and (manual or allow_downgrade or freshness_seconds <= 0):
+    if automatic_rollout and (manual or allow_downgrade or manual_operator_authorized or freshness_seconds <= 0):
         raise ValueError('Automatic rollout cannot use manual overrides')
+    if manual_operator_authorized and (not manual or explicit_release is None):
+        raise ValueError('Permanent operator authorization requires an explicit manual release')
     if campaign_selection and (not automatic_rollout or explicit_release is None):
         raise ValueError('Campaign selection requires automatic rollout and an explicit release')
     now = now or timezone.now()
@@ -1013,12 +1016,13 @@ def evaluate_agent_update_eligibility(endpoint, *, now=None, manual=False, for_a
     if release is None:
         return decision(False, UPDATE_POLICY_REASON_CHANNEL_NO_RELEASE, None)
 
-    if explicit_release is not None and explicit_release.channel != channel:
+    if (explicit_release is not None and explicit_release.channel != channel
+            and not manual_operator_authorized):
         return decision(False, UPDATE_POLICY_REASON_CHANNEL_NO_RELEASE, release)
     if automatic_rollout and endpoint.pinned_agent_version and endpoint.pinned_agent_version != release.version:
         return decision(False, 'pinned_release_mismatch', release)
 
-    if release.channel == AgentRelease.CHANNEL_PILOT:
+    if release.channel == AgentRelease.CHANNEL_PILOT and not manual_operator_authorized:
         pilot_member = 'pilot' in context['slugs'][endpoint.pk] if context is not None else endpoint.rollout_groups.filter(slug='pilot').exists()
         if not pilot_member:
             return decision(False, UPDATE_POLICY_REASON_GROUP_NOT_ALLOWED, release)
@@ -1031,16 +1035,18 @@ def evaluate_agent_update_eligibility(endpoint, *, now=None, manual=False, for_a
             AgentRelease.STATUS_PUBLISHED, AgentRelease.STATUS_PAUSED}:
         return decision(False, UPDATE_POLICY_REASON_RELEASE_NOT_AVAILABLE, release)
     manual_explicit_release = manual and explicit_release is not None
-    if (release.rollout_paused or release.status == AgentRelease.STATUS_PAUSED) and (
-            manual_explicit_release or not campaign_selection):
+    if ((release.rollout_paused or release.status == AgentRelease.STATUS_PAUSED)
+            and not manual_operator_authorized and (manual_explicit_release or not campaign_selection)):
         return decision(False, UPDATE_POLICY_REASON_RELEASE_PAUSED, release)
-    if release.status not in AGENT_RELEASE_AVAILABLE_STATUSES and not campaign_selection:
+    manually_selectable_statuses = (set(AGENT_RELEASE_AVAILABLE_STATUSES) | {AgentRelease.STATUS_PAUSED})
+    if (release.status not in (manually_selectable_statuses if manual_operator_authorized
+                               else AGENT_RELEASE_AVAILABLE_STATUSES) and not campaign_selection):
         return decision(False, UPDATE_POLICY_REASON_RELEASE_NOT_AVAILABLE, release)
     if not release.package_url or not release.sha256:
         return decision(False, UPDATE_POLICY_REASON_RELEASE_NOT_AVAILABLE, release)
     if not _release_domain_allowed(release.package_url):
         return decision(False, UPDATE_POLICY_REASON_RELEASE_NOT_AVAILABLE, release)
-    if automatic_rollout and release.legacy_unsigned:
+    if (automatic_rollout or manual_operator_authorized) and release.legacy_unsigned:
         return decision(False, UPDATE_POLICY_REASON_SIGNATURE_INVALID, release)
     try:
         ensure_release_signature_policy(release, now=now, key_context=context['keys'] if context is not None else None)
@@ -1071,7 +1077,9 @@ def evaluate_agent_update_eligibility(endpoint, *, now=None, manual=False, for_a
         if updater_comparison is None or updater_comparison < 0:
             return decision(False, UPDATE_POLICY_REASON_MINIMUM_UPDATER_INCOMPATIBLE, release)
 
-    group_allowed = (not context['allowed'] or bool(context['allowed'] & context['groups'][endpoint.pk])) if context is not None else _release_group_allowed(endpoint, release)
+    group_allowed = (manual_operator_authorized or
+                     ((not context['allowed'] or bool(context['allowed'] & context['groups'][endpoint.pk]))
+                      if context is not None else _release_group_allowed(endpoint, release)))
     if not group_allowed:
         return decision(False, UPDATE_POLICY_REASON_GROUP_NOT_ALLOWED, release)
 

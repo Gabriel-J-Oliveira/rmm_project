@@ -105,12 +105,12 @@ class JobControlTests(TestCase):
         AgentJob.objects.filter(pk=self.job.pk).update(status='completed')
         with override_settings(NIGHTOWL_SERVICE_COLLECTION_ENABLED=True,
                                NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS=[]):
-            with self.assertRaisesMessage(ValueError, 'service_collection_endpoint_not_allowed'):
+            with self.assertRaisesMessage(ValueError, 'capability_unconfirmed'):
                 create_internal_job(admin,self.machine.pk,'collect_services',{'names':['EventLog'],'limit':1})
         with self.assertRaises(ValueError): create_internal_job(admin,self.machine.pk,'collect_services',{})
         InventorySnapshot.objects.create(machine=self.machine,hostname=self.machine.hostname,collected_at=timezone.now(),
             raw_payload={'snapshot_source':'heartbeat','machine_id':self.machine.machine_id,'agent_version':self.machine.agent_version,
-                         'agent':{'capabilities':['collect_services']}})
+                         'agent':{'capabilities':['jobs_protocol_v2', 'collect_services', 'collect_services_paged:3']}})
         with override_settings(NIGHTOWL_SERVICE_COLLECTION_ENABLED=True,
                                NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS=[str(self.machine.pk)]):
             job=create_internal_job(admin,self.machine.pk,'collect_services',{'names':['EventLog'],'limit':1})

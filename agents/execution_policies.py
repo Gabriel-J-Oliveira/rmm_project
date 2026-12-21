@@ -209,32 +209,14 @@ def _policy_action_reason(user, endpoint, action):
                 or not getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ENABLED', False)
                 or not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)):
             return 'printer_policy_campaigns_disabled'
-        allowed = getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS', ())
-        try:
-            allowed_ids = {str(UUID(str(value))) for value in allowed}
-        except (ValueError, TypeError, AttributeError):
-            return 'printer_operations_configuration_invalid'
-        if not allowed_ids or str(endpoint.pk) not in allowed_ids:
-            return 'endpoint_not_allowed'
-        from .operational_actions import authorize_scope
-        try:
-            authorize_scope(user, endpoint, 'printer_profile_operation', {'operation': 'campaign'})
-        except (PermissionError, ValueError):
-            return 'action_scope_forbidden'
     if action.action_id == 'windows_update_install':
         if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
                 or not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)):
             return 'windows_update_install_disabled'
-        allowed = {str(item) for item in getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS', ())}
-        if str(endpoint.pk) not in allowed:
-            return 'endpoint_not_allowed'
     elif action.action_id == 'disk_cleanup':
         if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
                 or not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False)):
             return 'disk_cleanup_disabled'
-        allowed = {str(item) for item in getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS', ())}
-        if str(endpoint.pk) not in allowed:
-            return 'endpoint_not_allowed'
         if not user.has_perm('agents.change_agentmachine'):
             return 'action_permission_required'
     for permission in action.required_permissions:

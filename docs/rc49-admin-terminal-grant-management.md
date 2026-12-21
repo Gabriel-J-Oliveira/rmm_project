@@ -1,5 +1,7 @@
 # Grants do terminal administrativo
 
+> **Procedimento histórico/superado:** a autorização operacional atual é a permissão persistente do operador; grants temporários por endpoint não são necessários no fluxo normal. Consulte [Autorização permanente do operador RC49](rc49-permanent-operator-authorization.md). Este documento permanece como referência histórica.
+
 `NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY` é verdadeiro por padrão. Depois da homologação, fora do modo piloto, a gestão registra um vínculo persistente entre operador e endpoint, associado à identidade verificada pelo backend. Motivo e auditoria são exigidos na concessão e revogação, não a cada sessão. O acesso pode ser revogado e a sessão segue temporária, com autenticação Windows obrigatória. Voltar ao modo piloto bloqueia os vínculos persistentes sem apagá-los.
 
 O piloto é vinculado ao UUID e Machine ID registrados no procedimento de ConPTY. O gestor recebe explicitamente `agents.manage_admin_terminal_grant`; o beneficiário recebe `agents.open_terminalsession` e explicitamente `agents.open_admin_terminalsession`. Não há autoconcessão nem atribuição automática, inclusive para superusuários.

@@ -72,17 +72,18 @@ class OperationalActionTests(TestCase):
         self.assertEqual(self.agent.post(self.url, payload(), content_type='application/json').status_code, 403)
         self.assertFalse(AgentJob.objects.exists())
 
-    def test_staff_alone_and_read_permission_cannot_flush_dns(self):
+    def test_staff_without_central_permission_cannot_create_actions(self):
         user = get_user_model().objects.create_user('reader', is_staff=True)
         self.client.force_login(user)
         self.assertEqual(self.create().status_code, 403)
         user.user_permissions.add(*Permission.objects.filter(content_type__app_label='agents', codename__in=['add_agentjob', 'view_agentmachine']))
         self.assertEqual(self.create(payload('flush_dns')).status_code, 403)
-        self.assertEqual(self.create().status_code, 201)
+        self.assertEqual(self.create().status_code, 403)
 
-    def test_explicit_mutation_permission_allows_flush(self):
+    def test_central_permission_allows_approved_actions_without_per_action_grants(self):
         user = get_user_model().objects.create_user('administrator', is_staff=True)
-        user.user_permissions.add(*Permission.objects.filter(content_type__app_label='agents', codename__in=['add_agentjob', 'change_agentmachine']))
+        user.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+            codename='use_homologated_operations'))
         self.client.force_login(user)
         self.assertEqual(self.create(payload('flush_dns')).status_code, 201)
 
@@ -168,9 +169,10 @@ class OperationalActionTests(TestCase):
         job.refresh_from_db()
         self.assertEqual(job.status, 'timed_out')
 
-    def test_permission_revoked_after_delivery_cannot_start(self):
+    def test_central_permission_revoked_after_delivery_cannot_start(self):
         user = get_user_model().objects.create_user('revoked-reader', is_staff=True)
-        user.user_permissions.add(*Permission.objects.filter(content_type__app_label='agents', codename__in=['add_agentjob', 'view_agentmachine']))
+        user.user_permissions.add(*Permission.objects.filter(content_type__app_label='agents',
+            codename__in=['use_homologated_operations', 'view_agentmachine']))
         job = create_action_job(user, self.machine.pk, payload())
         self.pull()
         user.user_permissions.clear()
