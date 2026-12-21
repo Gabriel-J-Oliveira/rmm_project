@@ -118,7 +118,7 @@ class BrowserConsentControlTests(TestCase):
         self.assertContains(response,'vendor/xterm/xterm.js')
         self.assertNotContains(response,'https://unpkg.com/lucide')
         with override_settings(NIGHTOWL_TERMINAL_BROWSER_ENABLED=False):
-            self.assertNotContains(self.client.get(url),'data-terminal-panel')
+            self.assertContains(self.client.get(url),'data-terminal-panel')
 
 
 @override_settings(NIGHTOWL_TERMINAL_ENABLED=True,NIGHTOWL_TERMINAL_SINGLE_PROCESS=True,NIGHTOWL_TERMINAL_CONPTY_ENABLED=True,
@@ -167,6 +167,9 @@ class TerminalBrowserSmokeTests(TransactionTestCase):
                     self.assertEqual(agent.returncode,0,'Native agent smoke failed; process content withheld')
                     sessions=await sync_to_async(lambda:list(TerminalSession.objects.filter(endpoint=machine)))()
                     self.assertEqual(len(sessions),2)
+                    self.assertEqual(len({session.pk for session in sessions}), 2)
+                    self.assertTrue(all(session.consent_at and session.operator_ticket_used and session.agent_ticket_used
+                        for session in sessions), 'Both fresh terminal sessions must complete consent and consume both tickets.')
                     self.assertTrue(all(session.status in ('closed','cancelled') for session in sessions))
                     event=await sync_to_async(lambda:AuditEvent.objects.filter(event_type='terminal.ready',endpoint=machine).latest('created_at'))()
                     self.assertIn('consent_to_ready_ms',event.metadata)

@@ -53,13 +53,12 @@ class RestartManagementTests(TestCase):
             request_id or str(uuid.uuid4()))
 
     @patch('agents.restart_management.internal_capability', return_value=True)
-    def test_disabled_and_empty_allowlist_fail_closed(self, _capability):
+    def test_manual_restart_ignores_legacy_feature_and_endpoint_allowlist_gates(self, _capability):
         with override_settings(NIGHTOWL_WINDOWS_RESTART_ENABLED=False):
-            with self.assertRaisesRegex(ValueError, 'restart_disabled'):
-                self.create()
-        with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
             intent, _ = self.create()
             self.assertEqual(intent.status, EndpointRestartIntent.STATUS_QUEUED)
+            from .restart_management import endpoint_allowed
+            self.assertEqual(endpoint_allowed(self.endpoint, manual=False), (False, 'restart_disabled'))
 
     @patch('agents.restart_management.internal_capability', return_value=True)
     def test_request_is_idempotent_and_binds_full_parameters(self, _capability):
@@ -340,13 +339,14 @@ class RestartManagementTests(TestCase):
                 self.create()
 
     @patch('agents.restart_management.internal_capability', return_value=True)
-    def test_catalog_keeps_restart_gated_in_manual_and_automation_modes(self, _capability):
+    def test_catalog_uses_central_manual_access_and_keeps_automation_gate(self, _capability):
         self.assertIn('windows_restart', OPERATIONAL_ACTIONS)
         action = CURRENT_ACTIONS['windows_restart']
         with override_settings(NIGHTOWL_WINDOWS_RESTART_ENABLED=False):
-            for mode in ('manual', 'automation'):
-                result = NativeActionCatalogView._availability(self.user, self.endpoint, action, mode)
-                self.assertEqual(result, {'enabled': False, 'reason': 'restart_disabled'})
+            manual = NativeActionCatalogView._availability(self.user, self.endpoint, action, 'manual')
+            automation = NativeActionCatalogView._availability(self.user, self.endpoint, action, 'automation')
+            self.assertTrue(manual['enabled'])
+            self.assertEqual(automation, {'enabled': False, 'reason': 'restart_disabled'})
         with override_settings(NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS=[str(self.endpoint.pk)]):
             result = NativeActionCatalogView._availability(self.user, self.endpoint, action, 'automation')
             self.assertTrue(result['enabled'])

@@ -43,16 +43,17 @@ class ServiceControlApiTests(TestCase):
     def pull(self):
         return self.agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
 
-    def test_global_flag_parameters_and_permanent_permission_are_required(self):
-        with override_settings(NIGHTOWL_SERVICE_CONTROL_ENABLED=False):
+    def test_manual_controls_use_central_permission_and_preserve_critical_service_checks(self):
+        with override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=False,
+                NIGHTOWL_ADMIN_ACTIONS_ENABLED=False, NIGHTOWL_SERVICE_CONTROL_ENABLED=False):
             response = self.post()
-            self.assertEqual(response.status_code, 409)
-            self.assertEqual(response.json()['error'], 'service_control_disabled')
+            self.assertEqual(response.status_code, 202)
+        AgentJob.objects.all().delete()
         with override_settings(NIGHTOWL_ADMIN_ACTION_SCOPES={}):
             self.assertEqual(self.post(request_id=str(uuid.uuid4())).status_code, 202)
         AgentJob.objects.all().delete()
-        # Per-endpoint service-operation allowlists were removed. The agent
-        # still validates its local allowedServiceOperations before execution.
+        # The central operator permission is authoritative; the backend and
+        # agent still deny protected/invalid service names independently.
         self.assertEqual(self.post(service='NotProtectedService', request_id=str(uuid.uuid4())).status_code, 202)
         AgentJob.objects.all().delete()
 

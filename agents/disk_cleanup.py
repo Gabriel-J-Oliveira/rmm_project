@@ -139,10 +139,8 @@ def validate_preview_binding(job):
 
 def validate_dispatch(job, *, creating=False):
     params = normalize_parameters(job.payload.get('parameters') if isinstance(job.payload, dict) else None)
-    if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
-        raise ValueError('operational_actions_disabled')
-    if not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False):
-        raise ValueError('disk_cleanup_disabled')
+    if params['mode'] == 'policy':
+        validate_policy_parameters(params)
     if not internal_capability(job.endpoint, 'disk_cleanup:1'):
         raise ValueError('action_capability_unconfirmed')
     context = job.payload.get('policy_context') if isinstance(job.payload, dict) else None
@@ -423,11 +421,7 @@ class DiskCleanupView(APIView):
             return denied
         if not job_id:
             reason = ''
-            if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
-                reason = 'operational_actions_disabled'
-            elif not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False):
-                reason = 'disk_cleanup_disabled'
-            elif not internal_capability(endpoint, 'disk_cleanup:1'):
+            if not internal_capability(endpoint, 'disk_cleanup:1'):
                 reason = 'action_capability_unconfirmed'
             enabled = not reason
             can_preview = enabled and has_homologated_operations_access(request.user)
@@ -506,9 +500,6 @@ class DiskCleanupView(APIView):
             endpoint_identity(endpoint)
             if not known_v2(endpoint):
                 return Response({'error': 'jobs_v2_capability_unconfirmed'}, status=409)
-            if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
-                    or not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False)):
-                return Response({'error': 'disk_cleanup_disabled'}, status=409)
             if not internal_capability(endpoint, 'disk_cleanup:1'):
                 return Response({'error': 'action_capability_unconfirmed'}, status=409)
             if body['action'] == 'preview':

@@ -243,12 +243,12 @@ def validate_reference(value):
 
 def validate_dispatch(job, value):
     script = resolve(value['script_id'], value['script_version'])
-    if not getattr(settings, 'NIGHTOWL_APPROVED_SCRIPTS_ENABLED', False):
-        raise ValueError('approved_scripts_disabled')
     try:
         occurrence = job.automation_occurrence
     except ObjectDoesNotExist:
         occurrence = None
+    if occurrence is not None and not getattr(settings, 'NIGHTOWL_APPROVED_SCRIPTS_ENABLED', False):
+        raise ValueError('approved_scripts_disabled')
     if occurrence is not None and not script.automation_approved:
         raise ValueError('script_automation_not_approved')
     from .automation import endpoint_identity

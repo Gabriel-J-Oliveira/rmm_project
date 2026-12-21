@@ -147,11 +147,14 @@ internal static class OperationalActionTests
                 && printerScript.Contains("session_effectiveness", StringComparison.Ordinal),
                 "UNC printer state does not distinguish machine registration from user-session effectiveness");
             config.AllowedJobTypes.Add("operational_action");
-            Check(!policy.Prepare(config, Job()).ShouldExecute, "Disabled catalog accepted");
+            Check(policy.Prepare(config, Job()).ShouldExecute,
+                "Manual action was blocked by the legacy local operations enablement flag");
             config.OperationalActionsEnabled = true;
-            Check(!policy.Prepare(config, Job()).ShouldExecute, "Unapproved action accepted");
+            Check(!policy.Prepare(config, Job("unknown_action")).ShouldExecute, "Unknown action accepted");
             config.AllowedOperationalActions.AddRange(new[] { "flush_dns", "query_service" });
-            Check(OperationalActions.Capabilities(config).Count() == 2, "Versioned capabilities missing");
+            var manualCapabilities = OperationalActions.Capabilities(config).ToHashSet(StringComparer.Ordinal);
+            Check(manualCapabilities.Contains("operational_action:flush_dns:1")
+                && manualCapabilities.Contains("operational_action:query_service:1"), "Versioned manual capabilities missing");
             var windowsUpdate = Job("windows_update_install", new {
                 preview_job_id = Guid.NewGuid().ToString(), selected_updates = new[] {
                     new { update_id = Guid.NewGuid().ToString(), revision = 1, category = "security" } },

@@ -1785,7 +1785,7 @@ class AgentJobsPullView(APIView):
                   or (job.job_type == 'install_software'
                       and not (isinstance(job.payload, dict) and job.payload.get('schema_version') == 2))):
                 from .internal_jobs import validate_internal_payload, internal_capability, required_internal_capability
-                flag = ({'collect_services': 'NIGHTOWL_SERVICE_COLLECTION_ENABLED',
+                flag = ({'collect_services': None,
                          AgentJob.TYPE_COLLECT_PRINTERS: 'NIGHTOWL_PRINTER_INVENTORY_ENABLED'}
                         .get(job.job_type, 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED'))
                 if job.job_type == AgentJob.TYPE_COLLECT_PRINTERS:
@@ -1815,7 +1815,7 @@ class AgentJobsPullView(APIView):
                     actor = get_user_model().objects.filter(username=job.created_by, is_active=True).first()
                     identity_unique = bool(machine.machine_id) and AgentMachine.objects.filter(
                         machine_id__iexact=machine.machine_id).count() == 1
-                    if (not has_homologated_operations_access(actor) or not getattr(settings, flag, False)
+                    if (not has_homologated_operations_access(actor) or (flag and not getattr(settings, flag, False))
                             or not identity_unique
                             or machine.has_terminal_lifecycle):
                         job.status = AgentJob.STATUS_CANCELLED
@@ -1830,7 +1830,7 @@ class AgentJobsPullView(APIView):
                                       'reason_code': 'service_collection_authorization_revoked'})
                         continue
                 try:
-                    if (not getattr(settings,flag,False) or
+                    if ((flag and not getattr(settings, flag, False)) or
                             not internal_capability(machine,required_internal_capability(job.job_type,job.payload))):
                         raise ValueError('internal_job_disabled')
                     from .lifecycle_jobs import job_contract_parameters

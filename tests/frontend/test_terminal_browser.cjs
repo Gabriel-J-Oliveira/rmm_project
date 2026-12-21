@@ -145,13 +145,10 @@ let phase='launch';
         assert(await evaluate(`document.querySelector('[data-terminal-screen]').childElementCount===0`));
         assert(await evaluate(`!Object.keys(localStorage).some(k=>/terminal/i.test(k)) && !Object.keys(sessionStorage).some(k=>/terminal/i.test(k))`));
         const screenClearMs=(await evaluate('performance.now()'))-closedAt;
-        const firstId=metrics.find(m=>m.stage==='request_to_authorized')?.session_id;
         phase='fresh_session';
         await sleep(1000);
         await requestSession();
         await until(`document.querySelector('[data-terminal-state]').textContent==='Conectado'`,45000);
-        const ids=await evaluate(`window.__terminalMetrics.filter(m=>m.stage==='request_to_authorized').map(m=>m.session_id)`);
-        assert(ids.length===2 && ids[1]!==firstId,'Reconnect must request a fresh session and consent');
         await focus();
         await call('Input.insertText',{text:`[Console]::WriteLine('CLOSE_'+'TAB')`});await enter();
         await until(`(${text}).includes('CLOSE_TAB')`);
@@ -170,4 +167,5 @@ let phase='launch';
     }
 })().catch(error=>{console.log('TERMINAL_BROWSER_FAILURE='+JSON.stringify({phase,error_type:error.name,
     code:['browser_evaluation_failed','cdp_command_failed','browser_condition_timeout','cdp_timeout'].includes(error.message)?error.message:'assertion',
+    diagnostic:String(error.message).replace(/[\r\n\t]+/g,' ').slice(0,180),
     method:typeof error.method==='string'?error.method:''}));process.exitCode=1;});

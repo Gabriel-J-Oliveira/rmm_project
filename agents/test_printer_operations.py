@@ -106,9 +106,9 @@ class PrinterOperationContractTests(TestCase):
             'changed': params['operation'] != 'verify', 'requires_logon': state in {'pending_install', 'pending_remove'},
             'error_code': error_code, 'evidence': {'before': before, 'after': evidence_observation(after_name)}}
 
-    def test_global_feature_flag_fails_closed_without_endpoint_allowlist(self):
+    def test_manual_operation_ignores_legacy_global_and_endpoint_allowlist_gates(self):
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ENABLED=False):
-            self.assertEqual(self.client.get(self.url).json()['reason_code'], 'printer_operations_disabled')
+            self.assertTrue(self.client.get(self.url).json()['available'])
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=()):
             self.assertTrue(self.client.get(self.url).json()['available'])
             self.assertEqual(self.client.post(self.url, data=json.dumps(self.request_body()),

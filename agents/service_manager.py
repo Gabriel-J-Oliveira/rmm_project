@@ -3,7 +3,6 @@ import re
 import uuid
 from datetime import timedelta
 
-from django.conf import settings
 from django.core import signing
 from django.db import transaction
 from django.utils import timezone
@@ -45,8 +44,6 @@ def _can_collect_services(user):
 
 
 def _availability(endpoint):
-    if not getattr(settings, 'NIGHTOWL_SERVICE_COLLECTION_ENABLED', False):
-        return False, 'collection_disabled', 'A consulta de serviços está desativada no backend.'
     if not endpoint.is_active:
         return False, 'endpoint_inactive', 'O endpoint não está ativo para novas solicitações.'
     if endpoint.status != AgentMachine.STATUS_ONLINE:
@@ -99,12 +96,6 @@ def service_control_availability(endpoint, user):
         failure = None
         if not has_homologated_operations_access(user):
             failure = 'action_forbidden'
-        elif not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
-            failure = 'operational_actions_disabled'
-        elif not getattr(settings, 'NIGHTOWL_ADMIN_ACTIONS_ENABLED', False):
-            failure = 'administrative_actions_disabled'
-        elif not getattr(settings, 'NIGHTOWL_SERVICE_CONTROL_ENABLED', False):
-            failure = 'service_control_disabled'
         elif not endpoint.is_active or endpoint.status != AgentMachine.STATUS_ONLINE or endpoint.has_terminal_lifecycle:
             failure = 'service_endpoint_ineligible'
         elif not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1:

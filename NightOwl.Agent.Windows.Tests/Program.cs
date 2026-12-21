@@ -134,6 +134,7 @@ try
         Console.WriteLine("Repair runner functional tests passed.");
         return;
     }
+    if (args.Contains("--config-migrations-only", StringComparer.Ordinal)) { ConfigurationConsolidationTests.Run(); return; }
     if (args.Contains("--configuration-consolidation-only", StringComparer.Ordinal)) { ConfigurationConsolidationTests.Run(); await TrayProjectionTests.RunAsync(); return; }
     if (args.Contains("--software-publisher-policy-only", StringComparer.Ordinal)) { await SoftwarePublisherPolicyTests.RunAsync(); return; }
     if (args.Contains("--heartbeat-contract", StringComparer.Ordinal)) { await LightweightHeartbeatTests.EmitHeartbeatContractAsync(); return; }

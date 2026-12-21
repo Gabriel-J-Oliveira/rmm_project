@@ -172,24 +172,24 @@ class NativeActionCatalogApiTests(TestCase):
             with self.subTest(action=action_id):
                 self.assertTrue(actions[action_id]['availability']['enabled'])
 
-    def test_approved_script_availability_uses_its_feature_and_versioned_capability(self):
+    def test_approved_script_manual_availability_uses_versioned_capability_not_automation_flag(self):
         from .script_library import DEMO, capability
         url = reverse('native-action-catalog-endpoint', args=[self.endpoint.pk])
         with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True, NIGHTOWL_APPROVED_SCRIPTS_ENABLED=False):
             action = next(item for item in self.client.get(url).json()['actions'] if item['id'] == 'run_approved_script')
             self.assertFalse(action['availability']['enabled'])
-            self.assertEqual(action['availability']['reason'], 'approved_scripts_disabled')
+            self.assertEqual(action['availability']['reason'], 'script_capability_unconfirmed')
         InventorySnapshot.objects.create(machine=self.endpoint, hostname=self.endpoint.hostname,
             collected_at=timezone.now(), raw_payload={'snapshot_source': 'heartbeat',
                 'machine_id': self.endpoint.machine_id, 'agent_version': self.endpoint.agent_version,
                 'agent': {'capabilities': ['jobs_protocol_v2', capability(DEMO)]}})
-        with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True, NIGHTOWL_APPROVED_SCRIPTS_ENABLED=True):
+        with self.settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=False, NIGHTOWL_APPROVED_SCRIPTS_ENABLED=False):
             action = next(item for item in self.client.get(url).json()['actions'] if item['id'] == 'run_approved_script')
             self.assertTrue(action['availability']['enabled'])
             self.assertEqual(action['availability']['available_scripts'], [DEMO.script_id])
             automation = next(item for item in self.client.get(reverse('native-action-catalog-endpoint',
                 args=[self.endpoint.pk]) + '?mode=automation').json()['actions'] if item['id'] == 'run_approved_script')
-            self.assertTrue(automation['availability']['enabled'])
+            self.assertFalse(automation['availability']['enabled'])
 
     def test_manual_job_parameters_are_validated_and_audited_from_the_catalog(self):
         url = reverse('api-endpoint-job-create', args=[self.endpoint.pk])

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using NightOwl.Agent.Shared;
+using NightOwl.Agent.Windows.Services;
 using System.Security.AccessControl;
 using System.Security.Principal;
 
@@ -102,6 +103,26 @@ internal static class TerminalConsentTests
                 TerminalUserIdentity.RevokeCurrentUser(policy, auth.SessionId);
                 Check(!identity.ConsentStillValid());
             }
+            var dynamicPolicy = policy with { TerminalAuthorizedUserSid = "", TerminalWindowsSessionId = null };
+            var dynamicAuth = auth with { SessionId = Guid.NewGuid() };
+            TerminalUserIdentity.ValidateFacts(facts, dynamicPolicy);
+            string dynamicRequestPath = TerminalConsentRequest.PathFor(paths);
+            (proposal with { Policy = dynamicPolicy, Authorization = dynamicAuth }).Write(paths);
+            TerminalUserIdentity.ApproveCurrentUser(dynamicPolicy, dynamicAuth, true);
+            TerminalConsentCoordinator.Clear(dynamicAuth.SessionId, paths);
+            var dynamicDecision = TerminalUserIdentity.ReadDecision(dynamicPolicy, dynamicAuth);
+            Check(dynamicDecision.Decision == "approved" && dynamicDecision.Identity == facts);
+            using (var identity = TerminalUserIdentity.Acquire(dynamicPolicy, dynamicAuth, dynamicDecision.Identity))
+                Check(identity.ConsentStillValid());
+            try
+            {
+                TerminalUserIdentity.Acquire(dynamicPolicy, dynamicAuth, facts with { LogonId = facts.LogonId + 1 }).Dispose();
+                throw new Exception("A replaced Windows logon was accepted for dynamic consent.");
+            }
+            catch (InvalidOperationException) { }
+            TerminalUserIdentity.RevokeCurrentUser(dynamicPolicy, dynamicAuth.SessionId);
+            File.Delete(dynamicRequestPath);
+            proposal.Write(paths);
             string path = TerminalConsentRequest.PathFor(paths);
             var decoded = JsonSerializer.Deserialize<TerminalConsentRequest>(File.ReadAllBytes(path))!;
             File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(decoded with { OperatorName = "Forged operator" }));

@@ -134,7 +134,9 @@ def validate_dispatch(job, *, creating=False):
     payload = validate_payload(job_contract_parameters(job))
     operator = get_user_model().objects.filter(username=job.created_by).first()
     authorize(operator, payload['action_id'], policy_context='policy_context' in job.payload)
-    if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
+    # Manual requests use the central homologated-operations permission. Keep
+    # the deployment switch only for scheduled policy execution.
+    if 'policy_context' in job.payload and not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
         raise ValueError('operational_actions_disabled')
     authorize_scope(operator, job.endpoint, payload['action_id'], payload['parameters'],
                     policy_context='policy_context' in job.payload)

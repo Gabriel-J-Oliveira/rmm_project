@@ -437,9 +437,10 @@ class NativeActionCatalogView(APIView):
         if mode not in {'manual', 'automation'}:
             return Response({'error': 'invalid_mode'}, status=400)
         try:
-            if not has_homologated_operations_access(request.user):
-                authorize(request.user, 'add_agentjob')
-            if mode == 'automation':
+            if mode == 'manual':
+                if not has_homologated_operations_access(request.user):
+                    raise PermissionError
+            else:
                 authorize(request.user, 'add_automationdefinition')
         except PermissionError:
             return Response({'error': 'forbidden'}, status=403)
@@ -454,8 +455,8 @@ class NativeActionCatalogView(APIView):
 
         entries = [action for action in CURRENT_ACTIONS.values()
                    if mode in action.execution_modes and
-                   (has_homologated_operations_access(request.user) or
-                    all(request.user.has_perm(permission) for permission in action.required_permissions))]
+                   (mode == 'manual' or all(request.user.has_perm(permission)
+                                            for permission in action.required_permissions))]
         if mode == 'automation':
             entries = [action for action in entries if 'automation' in action.execution_modes]
         serialized = []
@@ -476,11 +477,10 @@ class NativeActionCatalogView(APIView):
             from .automation import endpoint_identity, known_v2
             from .internal_jobs import internal_capability
             from .script_library import CATALOG, resolve, capability
-            if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
-                return {'enabled': False, 'reason': 'operational_actions_disabled'}
-            if not getattr(settings, 'NIGHTOWL_APPROVED_SCRIPTS_ENABLED', False):
-                return {'enabled': False, 'reason': 'approved_scripts_disabled'}
             if mode == 'automation':
+                if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
+                        or not getattr(settings, 'NIGHTOWL_APPROVED_SCRIPTS_ENABLED', False)):
+                    return {'enabled': False, 'reason': 'approved_scripts_disabled'}
                 try:
                     endpoint_identity(endpoint)
                 except ValueError as error:
@@ -500,14 +500,17 @@ class NativeActionCatalogView(APIView):
                     'available_scripts': available}
         if action.action_id == 'windows_restart':
             from .restart_management import endpoint_allowed
-            allowed, reason = endpoint_allowed(endpoint)
+            allowed, reason = endpoint_allowed(endpoint, manual=mode == 'manual')
             if not allowed:
                 return {'enabled': False, 'reason': reason}
-            from config.authz import has_homologated_operations_access
-            if not (has_homologated_operations_access(user) or user.has_perm('agents.request_endpoint_restart')):
-                return {'enabled': False, 'reason': 'action_forbidden'}
-            if mode == 'automation' and not user.has_perm('agents.execute_policy'):
-                return {'enabled': False, 'reason': 'policy_execution_forbidden'}
+            if mode == 'manual':
+                from config.authz import has_homologated_operations_access
+                if not has_homologated_operations_access(user):
+                    return {'enabled': False, 'reason': 'action_forbidden'}
+            else:
+                from config.authz import has_policy_execution_access
+                if not has_policy_execution_access(user, action.required_permissions):
+                    return {'enabled': False, 'reason': 'policy_execution_forbidden'}
         elif mode == 'automation':
             from .automation import endpoint_identity, known_v2
             try:
@@ -519,18 +522,13 @@ class NativeActionCatalogView(APIView):
             if action.action_id == 'disk_cleanup':
                 from django.conf import settings
                 from .internal_jobs import internal_capability
-                if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
-                        or not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False)):
+                if not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False):
                     return {'enabled': False, 'reason': 'disk_cleanup_disabled'}
                 if not internal_capability(endpoint, 'disk_cleanup:1'):
                     return {'enabled': False, 'reason': 'action_capability_unconfirmed'}
         elif action.action_id == 'disk_cleanup':
             from django.conf import settings
             from .internal_jobs import internal_capability
-            if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
-                return {'enabled': False, 'reason': 'operational_actions_disabled'}
-            if not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False):
-                return {'enabled': False, 'reason': 'disk_cleanup_disabled'}
             if not internal_capability(endpoint, 'disk_cleanup:1'):
                 return {'enabled': False, 'reason': 'action_capability_unconfirmed'}
             from config.authz import has_homologated_operations_access
@@ -542,10 +540,7 @@ class NativeActionCatalogView(APIView):
             return {'enabled': bool(current.get('enabled')), 'reason': current.get('reason', ''),
                     'allowed_values': list(current.get('services') or [])}
         elif action.action_id == 'collect_services':
-            from django.conf import settings
             from .internal_jobs import internal_capability
-            if not getattr(settings, 'NIGHTOWL_SERVICE_COLLECTION_ENABLED', False):
-                return {'enabled': False, 'reason': 'service_collection_disabled'}
             if not (internal_capability(endpoint, 'collect_services_paged:2')
                     or internal_capability(endpoint, 'collect_services_paged:3')):
                 return {'enabled': False, 'reason': 'service_collection_capability_unconfirmed'}
@@ -553,18 +548,16 @@ class NativeActionCatalogView(APIView):
         elif action.action_id == 'windows_update_install':
             from django.conf import settings
             from .internal_jobs import internal_capability
-            if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
-                return {'enabled': False, 'reason': 'operational_actions_disabled'}
-            if not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False):
+            if mode == 'automation' and (
+                    not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
+                    or not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)):
                 return {'enabled': False, 'reason': 'windows_update_install_disabled'}
             if not internal_capability(endpoint, 'windows_update_install:1'):
                 return {'enabled': False, 'reason': 'action_capability_unconfirmed'}
         elif action.action_id == 'printer_profile_operation':
             from django.conf import settings
             from .printer_operations import _endpoint_allowed, unreconciled_printer_operation
-            if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
-                return {'enabled': False, 'reason': 'operational_actions_disabled'}
-            allowed, reason = _endpoint_allowed(endpoint)
+            allowed, reason = _endpoint_allowed(endpoint, manual=mode == 'manual')
             if not allowed:
                 return {'enabled': False, 'reason': reason}
             if unreconciled_printer_operation(endpoint):

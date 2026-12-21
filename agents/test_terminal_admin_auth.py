@@ -309,13 +309,12 @@ class AdminAuthControlTests(TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertFalse(TerminalSession.objects.exists())
 
-    def test_admin_flag_capability_and_one_use_tickets(self):
+    def test_admin_capability_and_one_use_tickets_ignore_homologation_flag(self):
         machine, _, operator = fixture('admin-auth-control')
         with self.assertRaises(PermissionError): sessions.create_session(operator, machine.pk, 'admin_auth')
         enable_admin(machine, operator)
         with override_settings(NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=False):
-            with self.assertRaises(PermissionError): sessions.create_session(operator, machine.pk, 'admin_auth')
-        info = sessions.create_session(operator, machine.pk, 'admin_auth')
+            info = sessions.create_session(operator, machine.pk, 'admin_auth')
         self.assertTrue(info['execution'])
         sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
         with self.assertRaises(PermissionError): sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
@@ -536,8 +535,7 @@ class InlineTerminalAuthorizationTests(TestCase):
         with self.assertRaises(PermissionError): sessions.create_session(operator, machine.pk, 'admin_auth')
         enable_admin(machine, operator)
         with override_settings(NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=False):
-            with self.assertRaises(PermissionError): sessions.create_session(operator, machine.pk, 'admin_auth')
-        info = sessions.create_session(operator, machine.pk, 'admin_auth')
+            info = sessions.create_session(operator, machine.pk, 'admin_auth')
         self.assertTrue(info['execution'])
         sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
         with self.assertRaises(PermissionError): sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)

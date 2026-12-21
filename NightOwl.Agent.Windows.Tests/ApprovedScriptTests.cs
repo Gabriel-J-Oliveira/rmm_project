@@ -31,10 +31,12 @@ internal static class ApprovedScriptTests
             config.AllowedJobTypes.Add("operational_action");
             config.AllowedOperationalActions.Add("run_approved_script");
             JobExecutionPolicy policy = new(new JobStore(config.JobsPath));
-            Check(!policy.Prepare(config, Job()).ShouldExecute && !OperationalActions.Capabilities(config).Any(), "Default script gate open");
-            config.ApprovedScriptsEnabled = true;
-            Check(!policy.Prepare(config, Job()).ShouldExecute, "Unapproved local version ran");
-            config.AllowedScriptVersions.Add("environment_diagnostic:1");
+            Check(!policy.Prepare(config, Job()).ShouldExecute
+                && !OperationalActions.Capabilities(config).Contains(ApprovedScripts.Capability),
+                "Default script gate open");
+            ConfigService.ApplyConfigMigrations(config);
+            Check(config.ApprovedScriptsEnabled && config.AllowedScriptVersions.Contains("environment_diagnostic:1"),
+                "RC49 configuration migration did not provision the approved script catalog");
             Check(OperationalActions.Capabilities(config).Contains(ApprovedScripts.Capability), "Pinned capability missing");
             var timedJob = Job();
             timedJob.TimeoutSeconds = 60;
@@ -103,7 +105,8 @@ internal static class ApprovedScriptTests
             }
             ValidateDiagnosticContracts();
             config.AllowedScriptVersions.Clear();
-            Check(!policy.Prepare(config, Job()).ShouldExecute && !OperationalActions.Capabilities(config).Any(), "Local revocation ignored");
+            Check(!policy.Prepare(config, Job()).ShouldExecute
+                && !OperationalActions.Capabilities(config).Contains(ApprovedScripts.Capability), "Local revocation ignored");
             Console.WriteLine("PASS approved scripts: embedded v1/v2 diagnostics executed in Windows PowerShell 5.1; pinned bytes, result certainty, gates/schema, persistence/duplicate, revocation, cancellation/timeout, bounded output and child denial.");
         }
         finally { Directory.Delete(root, true); }

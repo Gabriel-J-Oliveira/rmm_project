@@ -65,8 +65,8 @@ def normalize_parameters(value, *, policy=False):
     return params
 
 
-def endpoint_allowed(endpoint, *, require_capability=True):
-    if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
+def endpoint_allowed(endpoint, *, require_capability=True, manual=False):
+    if not manual and (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
             or not getattr(settings, 'NIGHTOWL_WINDOWS_RESTART_ENABLED', False)):
         return False, 'restart_disabled'
     if (not endpoint.is_active or endpoint.has_terminal_lifecycle or not endpoint.machine_id
@@ -199,7 +199,7 @@ def _make_job(intent, phase, actor, *, now=None):
     now = now or timezone.now()
     if intent.machine_id_snapshot != intent.endpoint.machine_id:
         raise ValueError('identity_unavailable')
-    allowed, reason = endpoint_allowed(intent.endpoint)
+    allowed, reason = endpoint_allowed(intent.endpoint, manual=not bool(intent.policy_context))
     if not allowed:
         raise ValueError(reason)
     actor = actor or _actor_for(intent)
@@ -403,7 +403,7 @@ def create_restart_intent(user, endpoint_id, value, request_id, *, policy_contex
         if (not user.has_perm('agents.add_automationdefinition')
                 or not user.has_perm('agents.execute_policy')):
             raise PermissionError('restart_policy_authorization_changed')
-    allowed, reason = endpoint_allowed(endpoint)
+    allowed, reason = endpoint_allowed(endpoint, manual=not bool(policy_context))
     if not allowed:
         raise ValueError(reason)
     existing = EndpointRestartIntent.objects.filter(endpoint=endpoint,
@@ -468,7 +468,7 @@ def validate_job_dispatch(job, *, creating=False):
     actor = _actor_for(intent)
     if not actor:
         raise ValueError('restart_actor_not_authorized')
-    allowed, reason = endpoint_allowed(job.endpoint)
+    allowed, reason = endpoint_allowed(job.endpoint, manual=not bool(job.payload.get('policy_context')))
     if not allowed:
         raise ValueError(reason)
     if context['phase'] == 'execute':
@@ -975,7 +975,7 @@ def approve_restart_intent(user, intent_id, reason):
         raise EndpointRestartIntent.DoesNotExist
     if intent.status != EndpointRestartIntent.STATUS_PENDING_APPROVAL or intent.expires_at <= timezone.now():
         raise ValueError('restart_approval_not_available')
-    allowed, error = endpoint_allowed(intent.endpoint)
+    allowed, error = endpoint_allowed(intent.endpoint, manual=not bool(intent.policy_context))
     if not allowed:
         raise ValueError(error)
     intent.approved_by = user

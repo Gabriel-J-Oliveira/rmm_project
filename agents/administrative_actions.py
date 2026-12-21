@@ -2,7 +2,6 @@
 import re
 import uuid
 
-from django.conf import settings
 from config.authz import has_homologated_operations_access, has_policy_execution_access
 
 from .automation import endpoint_identity
@@ -63,8 +62,6 @@ def binding(job, operator):
 
 def validate_dispatch(job, operator, creating=False):
     action = job.payload['action_id']
-    if not getattr(settings, 'NIGHTOWL_ADMIN_ACTIONS_ENABLED', False):
-        raise ValueError('administrative_actions_disabled')
     if action in ACCOUNTS:
         # No credential is issued, queued, resolved or executed until these gates exist.
         raise ValueError('local_account_isolation_unavailable' if action == 'set_local_user_enabled'
@@ -78,8 +75,6 @@ def validate_dispatch(job, operator, creating=False):
         raise PermissionError('administrative_operation_forbidden')
     if action in SERVICES:
         endpoint = job.endpoint
-        if not getattr(settings, 'NIGHTOWL_SERVICE_CONTROL_ENABLED', False):
-            raise ValueError('service_control_disabled')
         if not endpoint.is_active or endpoint.has_terminal_lifecycle:
             raise ValueError('endpoint_inactive')
         if endpoint.status != endpoint.STATUS_ONLINE:

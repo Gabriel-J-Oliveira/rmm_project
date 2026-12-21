@@ -348,9 +348,12 @@ def validate_internal_completion(job,result):
 def create_internal_job(operator, endpoint_id, kind, payload, *, request_id=''):
     if not has_homologated_operations_access(operator):
         raise PermissionError('job_creation_forbidden')
-    flag = {'collect_services': 'NIGHTOWL_SERVICE_COLLECTION_ENABLED',
-            'collect_printers': 'NIGHTOWL_PRINTER_INVENTORY_ENABLED'}.get(kind, 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED')
-    if not getattr(settings,flag,False):
+    # Service inventory is a read-only manual operation governed by central
+    # operator RBAC and the real agent capability. Keep separate deployment
+    # switches for printer/software operations, which have other contracts.
+    flag = {'collect_printers': 'NIGHTOWL_PRINTER_INVENTORY_ENABLED'}.get(
+        kind, None if kind == 'collect_services' else 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED')
+    if flag and not getattr(settings, flag, False):
         raise ValueError('internal_job_disabled')
     endpoint=AgentMachine.objects.select_for_update().get(pk=endpoint_id)
     if (endpoint.has_terminal_lifecycle or not endpoint.machine_id or
