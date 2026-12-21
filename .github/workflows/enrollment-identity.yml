@@ -66,6 +66,7 @@ jobs:
       - name: Manual update channel UI contract
         run: |
           node --check static/js/endpoint_detail.js
+          node tests/frontend/test_chrome_cdp_client.cjs
           node tests/frontend/test_endpoint_detail_jobs_static.js
           node --check static/js/install_batch_client.js
           node tests/frontend/test_endpoint_detail_update_modal.js
@@ -143,6 +144,8 @@ jobs:
         run: npm install --no-save --no-package-lock --ignore-scripts playwright@1.63.0
       - name: Terminal history and administrative PiP browser regression
         run: node tests/frontend/test_terminal_history_pip.cjs
+      - name: CDP client correlation and lifecycle contract
+        run: node tests/frontend/test_chrome_cdp_client.cjs
       - name: Build the Windows agent test executable
         run: dotnet build NightOwl.Agent.Windows.Tests/NightOwl.Agent.Windows.Tests.csproj -c Release
       - name: Verify real administrative logon in LocalSystem context
@@ -260,6 +263,8 @@ jobs:
         run: >-
           python manage.py test agents.test_execution_policies_browser
           --settings=config.settings_test_browser --noinput --verbosity 2
+      - name: CDP client correlation and lifecycle contract
+        run: node tests/frontend/test_chrome_cdp_client.cjs
       - name: Upload intelligent execution policy screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -267,7 +272,7 @@ jobs:
           name: intelligent-execution-policy-desktop-mobile
           path: ${{ runner.temp }}/nightowl-execution-policies/*.png
           if-no-files-found: warn
-      - name: Run real browser and ConPTY on a clean runner
+      - name: Run real browser UI and isolated Chrome/CDP probes
         run: ./scripts/Invoke-WindowsE2E.ps1 -BrowserOnly
       - name: Upload NOC desktop and mobile screenshots
         if: always()

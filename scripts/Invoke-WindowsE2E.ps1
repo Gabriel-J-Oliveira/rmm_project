@@ -71,9 +71,9 @@ try {
     New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA, $env:TEMP -Force | Out-Null
     if ($BrowserOnly) {
         $env:NIGHTOWL_TEST_BROWSER_E2E = '1'
-        # Run the Software Center browser contract before the unrelated terminal
-        # smoke. A ConPTY/CDP failure must not skip desktop/mobile coverage for
-        # software profiles; both checks remain required by this gate.
+        # Keep browser visual contracts in this isolated comparison job. The
+        # real ConPTY/terminal browser contract runs in the dedicated full
+        # Windows E2E job, so this job does not execute it a second time.
         $softwareCenterWork = Join-Path $work 'software-center-artifacts'
         $env:NIGHTOWL_E2E_ARTIFACT_DIR = $softwareCenterWork
         $softwareCenterArguments = @('manage.py', 'test',
@@ -110,17 +110,18 @@ try {
         if ($printerOperationsImagesFound.Count -ne 2) { throw 'Printer operations browser E2E did not produce both desktop/mobile screenshots' }
         Copy-Item -LiteralPath $printerOperationsImagesFound.FullName -Destination $printerOperationsTarget -Force
 
-        $arguments = @('manage.py', 'test', 'agents.test_terminal_browser.TerminalBrowserSmokeTests.test_real_browser_real_pty_simulated_local_consent_click',
-            '--testrunner', 'agents.ci_runner.WindowsBrowserE2ERunner', '--noinput', '--verbosity', '2')
+        $e2eExitCode = 0
     } else {
         $arguments = @('manage.py', 'test', 'agents', '--tag', 'windows_e2e', '--testrunner',
             'agents.ci_runner.WindowsE2ERunner', '--noinput', '--verbosity', '2')
     }
-    $process = Start-Process -FilePath $python -ArgumentList $arguments -Credential $credential -LoadUserProfile `
-        -WorkingDirectory $env:GITHUB_WORKSPACE -RedirectStandardOutput $out -RedirectStandardError $err -Wait -PassThru
-    Get-Content $out
-    Get-Content $err
-    $e2eExitCode = $process.ExitCode
+    if (-not $BrowserOnly) {
+        $process = Start-Process -FilePath $python -ArgumentList $arguments -Credential $credential -LoadUserProfile `
+            -WorkingDirectory $env:GITHUB_WORKSPACE -RedirectStandardOutput $out -RedirectStandardError $err -Wait -PassThru
+        Get-Content $out
+        Get-Content $err
+        $e2eExitCode = $process.ExitCode
+    }
     if (-not $BrowserOnly -and $e2eExitCode -eq 0) {
         # Administrative CreateProcessAsUser must be exercised from the same
         # LocalSystem context as the installed agent, against this loopback relay.
