@@ -2768,7 +2768,7 @@ def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention
     user = getattr(request, 'user', None)
     can_view_admin = bool(user and getattr(user, 'is_authenticated', False) and (getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False)))
     operational_actions = operational_action_availability(endpoint, user)
-    from agents.native_actions import CURRENT_ACTIONS, serialize_action
+    from agents.native_actions import CURRENT_ACTIONS, NativeActionCatalogView, serialize_action
     native_actions = []
     for action in CURRENT_ACTIONS.values():
         if 'manual' not in action.execution_modes or not action.display_in_quick_actions:
@@ -2777,11 +2777,10 @@ def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention
         if action.action_id in operational_actions:
             availability = operational_actions[action.action_id]
         else:
-            permitted = bool(has_homologated_operations_access(user) or (
-                user and user.is_active and is_nightowl_technical_user(user)
-                and user.has_perm('agents.add_agentjob')
-                and all(user.has_perm(permission) for permission in action.required_permissions)))
-            availability = {'enabled': permitted, 'reason': '' if permitted else 'Ação não autorizada para esta conta.'}
+            if not has_homologated_operations_access(user):
+                availability = {'enabled': False, 'reason': 'Ação não autorizada para esta conta.'}
+            else:
+                availability = NativeActionCatalogView._availability(user, endpoint, action, 'manual')
         item['availability'] = availability
         native_actions.append(item)
     diagnostic = _endpoint_diagnostic(endpoint)

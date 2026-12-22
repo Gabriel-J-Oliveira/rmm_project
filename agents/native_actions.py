@@ -534,6 +534,22 @@ class NativeActionCatalogView(APIView):
             from config.authz import has_homologated_operations_access
             return {'enabled': True, 'reason': '',
                     'can_execute': has_homologated_operations_access(user) or user.has_perm('agents.change_agentmachine')}
+        elif action.action_id == 'windows_update_install':
+            from django.conf import settings
+            from .internal_jobs import internal_capability
+            if mode == 'automation' and (
+                    not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
+                    or not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)):
+                return {'enabled': False, 'reason': 'windows_update_install_disabled'}
+            if not internal_capability(endpoint, 'windows_update_install:1'):
+                return {'enabled': False, 'reason': 'action_capability_unconfirmed'}
+        elif action.action_id == 'printer_profile_operation':
+            from .printer_operations import _endpoint_allowed, unreconciled_printer_operation
+            allowed, reason = _endpoint_allowed(endpoint, manual=mode == 'manual')
+            if not allowed:
+                return {'enabled': False, 'reason': reason}
+            if unreconciled_printer_operation(endpoint):
+                return {'enabled': False, 'reason': 'printer_operation_reconciliation_required'}
         elif action.action_id in OPERATIONAL_ACTIONS:
             from dashboard.views import operational_action_availability
             current = operational_action_availability(endpoint, user).get(action.action_id, {})
@@ -545,23 +561,6 @@ class NativeActionCatalogView(APIView):
                     or internal_capability(endpoint, 'collect_services_paged:3')):
                 return {'enabled': False, 'reason': 'service_collection_capability_unconfirmed'}
             return {'enabled': True, 'reason': ''}
-        elif action.action_id == 'windows_update_install':
-            from django.conf import settings
-            from .internal_jobs import internal_capability
-            if mode == 'automation' and (
-                    not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
-                    or not getattr(settings, 'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', False)):
-                return {'enabled': False, 'reason': 'windows_update_install_disabled'}
-            if not internal_capability(endpoint, 'windows_update_install:1'):
-                return {'enabled': False, 'reason': 'action_capability_unconfirmed'}
-        elif action.action_id == 'printer_profile_operation':
-            from django.conf import settings
-            from .printer_operations import _endpoint_allowed, unreconciled_printer_operation
-            allowed, reason = _endpoint_allowed(endpoint, manual=mode == 'manual')
-            if not allowed:
-                return {'enabled': False, 'reason': reason}
-            if unreconciled_printer_operation(endpoint):
-                return {'enabled': False, 'reason': 'printer_operation_reconciliation_required'}
         elif action.dynamic_capability:
             return {'enabled': False, 'reason': 'action_parameters_required_for_capability'}
         elif action.required_capabilities or action.capability_any_of:

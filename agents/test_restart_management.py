@@ -41,6 +41,13 @@ class RestartManagementTests(TestCase):
         self.endpoint.agent_version = 'synthetic-1'
         self.endpoint.save(update_fields=['agent_version'])
 
+    @patch('agents.restart_management.internal_capability', return_value=True)
+    def test_endpoint_allowed_recognizes_vendor_prefixed_windows_os_name(self, _capability):
+        self.endpoint.os_name = 'Microsoft Windows 11 Pro'
+        self.endpoint.save(update_fields=['os_name'])
+        allowed, reason = endpoint_allowed(self.endpoint)
+        self.assertTrue(allowed, reason)
+
     def parameters(self, **changes):
         return {'mode': 'inform', 'reason': 'Synthetic restart evidence check',
             'maintenance_authorized': False, 'notice_minutes': 15, 'defer_minutes': 30,
