@@ -14,13 +14,44 @@ $sourcePaths = @(
     (Join-Path $PSScriptRoot 'Recover-NightOwlAgent.ps1')
 )
 
-$cert = @(
-    Get-ChildItem Cert:\LocalMachine\My, Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
-        Where-Object { $_.Thumbprint -ieq $CertificateThumbprint -and $_.HasPrivateKey -and
-            $_.NotBefore -le (Get-Date) -and $_.NotAfter -gt (Get-Date) -and
-            @($_.EnhancedKeyUsageList | Where-Object { $_.ObjectId.Value -eq '1.3.6.1.5.5.7.3.3' }).Count -gt 0 }
-) | Select-Object -First 1
-if (-not $cert) { throw 'RECOVERY_CODESIGN_CERTIFICATE_NOT_FOUND_OR_INVALID' }
+function Get-ValidatedRecoverySigningCertificate {
+    param(
+        [Parameter(Mandatory = $true)] [object[]]$Certificates,
+        [Parameter(Mandatory = $true)] [string]$Thumbprint,
+        [datetime]$Now = (Get-Date)
+    )
+
+    $matches = @($Certificates | Where-Object { $_.Thumbprint -ieq $Thumbprint })
+    if (-not $matches.Count) { throw 'RECOVERY_CODESIGN_CERTIFICATE_NOT_FOUND' }
+    $candidate = $matches | Select-Object -First 1
+    if (-not $candidate.HasPrivateKey) { throw 'RECOVERY_CODESIGN_PRIVATE_KEY_MISSING' }
+    if ($candidate.NotBefore -gt $Now) { throw 'RECOVERY_CODESIGN_CERTIFICATE_NOT_YET_VALID' }
+    if ($candidate.NotAfter -le $Now) { throw 'RECOVERY_CODESIGN_CERTIFICATE_EXPIRED' }
+
+    $codeSigningOid = '1.3.6.1.5.5.7.3.3'
+    $hasCodeSigningEku = @($candidate.EnhancedKeyUsageList | Where-Object {
+        $entry = $_
+        $objectIdProperty = $entry.PSObject.Properties['ObjectId']
+        if ($objectIdProperty) {
+            $objectId = $objectIdProperty.Value
+            if ($objectId -eq $codeSigningOid) { return $true }
+            if ($objectId -is [System.Security.Cryptography.Oid] -and $objectId.Value -eq $codeSigningOid) {
+                return $true
+            }
+            if ($objectId -and $objectId.PSObject.Properties['Value'] -and
+                [string]$objectId.Value -eq $codeSigningOid) { return $true }
+        }
+        $valueProperty = $entry.PSObject.Properties['Value']
+        return ($valueProperty -and [string]$valueProperty.Value -eq $codeSigningOid)
+    }).Count -gt 0
+    if (-not $hasCodeSigningEku) { throw 'RECOVERY_CODESIGN_EKU_MISSING' }
+    return $candidate
+}
+
+$availableCertificates = @(
+    Get-ChildItem Cert:\LocalMachine\My, Cert:\CurrentUser\My -ErrorAction SilentlyContinue
+)
+$cert = Get-ValidatedRecoverySigningCertificate -Certificates $availableCertificates -Thumbprint $CertificateThumbprint
 if (-not (Test-Path -LiteralPath $resolvedOutput)) {
     New-Item -ItemType Directory -Path $resolvedOutput -Force | Out-Null
 } elseif (-not $Force) {
@@ -38,8 +69,9 @@ try {
     foreach ($name in @('Invoke-NightOwlRecoveryBootstrap.ps1', 'Recover-NightOwlAgent.ps1')) {
         $path = Join-Path $stage $name
         $signature = Set-AuthenticodeSignature -FilePath $path -Certificate $cert -HashAlgorithm SHA256
-        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ine $CertificateThumbprint) {
-            throw 'RECOVERY_PACKAGE_SIGNATURE_FAILED'
+        if ($signature.Status -ne 'Valid') { throw 'RECOVERY_PACKAGE_SIGNATURE_INVALID' }
+        if (-not $signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ine $CertificateThumbprint) {
+            throw 'RECOVERY_PACKAGE_SIGNER_MISMATCH'
         }
         $files += @{ name=$name; sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
     }
