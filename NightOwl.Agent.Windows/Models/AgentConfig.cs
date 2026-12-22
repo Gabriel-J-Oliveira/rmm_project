@@ -17,17 +17,18 @@ public sealed class AgentConfig
     [JsonPropertyName("softwareCatalogSha256")]
     public string SoftwareCatalogSha256 { get; set; } = "";
 
-    // Versioned MSI operations are independent of the legacy catalog gate and remain off by default.
+    // Versioned software operations are available to compatible agents by default. Actual execution
+    // still requires server authorization, an approved package/profile and trusted publisher policy.
     [JsonPropertyName("softwareMsiOperationsEnabled")]
-    public bool SoftwareMsiOperationsEnabled { get; set; }
+    public bool SoftwareMsiOperationsEnabled { get; set; } = true;
     [JsonPropertyName("softwareMsiTrustedPublisherSha256")]
     public List<string> SoftwareMsiTrustedPublisherSha256 { get; set; } = new();
     [JsonPropertyName("softwareMsiMaxArtifactBytes")]
     public long SoftwareMsiMaxArtifactBytes { get; set; } = 1024L * 1024 * 1024;
 
-    // EXE execution is separately opt-in; publisher pins are shared with MSI policy.
+    // EXE uses the same approved publisher policy and independent operation capabilities as MSI.
     [JsonPropertyName("softwareExeOperationsEnabled")]
-    public bool SoftwareExeOperationsEnabled { get; set; }
+    public bool SoftwareExeOperationsEnabled { get; set; } = true;
 
     [JsonPropertyName("machineId")]
     public string MachineId { get; set; } = "";
@@ -115,6 +116,7 @@ public sealed class AgentConfig
         "windows_update_scan",
         "force_inventory",
         "update_agent",
+        "install_software",
         "update_trusted_release_keys",
         "sync_software_publisher_policy",
         "repair_agent",

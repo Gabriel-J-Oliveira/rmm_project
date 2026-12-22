@@ -4,7 +4,7 @@
 
 Este incremento estende o contrato de operações de software v2 para executar perfis EXE aprovados. Ele reutiliza o `install_software` AgentJob, a autenticação e o transporte privado de perfil/artefato da 03C-B1, além do journal e do coordenador de processos do agente. O fluxo MSI v2 e o protocolo legado v1 permanecem separados e compatíveis.
 
-Nenhuma operação é despachada ou executada durante o desenvolvimento. O backend continua com `NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=False` por padrão, e o agente mantém `softwareExeOperationsEnabled=false` quando a opção não está explicitamente configurada.
+Nenhuma operação é despachada ou executada durante o desenvolvimento. O backend continua com `NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=False` por padrão. A configuração local v10 habilita o executor EXE para agentes compatíveis sem opt-in por computador, mas autorização do operador, confiança do publisher e a flag de despacho do backend continuam obrigatórias.
 
 ## Perfil e vínculo de aprovação
 
@@ -16,7 +16,7 @@ O servidor vincula autorização e despacho ao pacote, tipo, UUID do endpoint, `
 
 ## Segurança no agente
 
-As capabilities independentes `software_exe_install:1`, `software_exe_update:1` e `software_exe_uninstall:1` são anunciadas somente quando o executor local está habilitado, o `install_software` está permitido e há tamanho máximo e pins Authenticode válidos. O agente valida cadeia Authenticode e o hash SHA-256 do certificado do publisher contra a política local já compartilhada com MSI.
+As capabilities independentes `software_exe_install:1`, `software_exe_update:1` e `software_exe_uninstall:1` são anunciadas somente quando a configuração local v10 habilita o executor, o `install_software` está permitido e há tamanho máximo e confiança Authenticode válida. O agente valida cadeia Authenticode e o hash SHA-256 do certificado do publisher contra a política de confiança compartilhada com MSI.
 
 Artefatos são baixados em streaming para staging por job, limitados a 1 GiB, conferidos por tamanho e SHA-256 e executados sem shell, com argumentos estruturados. A desinstalação usa apenas o executável explicitamente configurado, verifica seu publisher e executa uma cópia no staging protegido. O processo recebe ambiente Windows isolado, com `PATH` de sistema fixo, sem herdar variáveis sensíveis do processo pai; o diretório temporário possui ACL restrita e é exclusivo por execução.
 
