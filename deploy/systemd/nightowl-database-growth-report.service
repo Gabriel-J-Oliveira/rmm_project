@@ -1,0 +1,16 @@
+[Unit]
+Description=Emit a read-only daily NightOwl PostgreSQL growth sample
+After=network.target
+
+[Service]
+Type=oneshot
+User=nightowl
+Group=nightowl
+WorkingDirectory=/opt/nightowl
+ExecStart=/opt/nightowl/.venv/bin/python3.13 manage.py report_database_growth --hours 24 --statement-timeout-ms 5000
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=true
+UMask=0077
