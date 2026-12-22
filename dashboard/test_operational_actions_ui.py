@@ -1,6 +1,10 @@
-from django.test import override_settings
+from types import SimpleNamespace
 from unittest.mock import patch
-from dashboard.views import operational_action_availability
+
+from django.contrib.auth import get_user_model
+from django.test import override_settings
+
+from dashboard.views import operational_action_availability, build_endpoint_detail_payload
 from agents.test_administrative_actions import AdministrativeActionTests
 
 
@@ -27,3 +31,27 @@ class ActionAvailabilityTests(AdministrativeActionTests):
         self.assertFalse(item['enabled'])
         self.assertEqual(item['reason_code'], 'action_capability_unconfirmed')
         self.assertIn('operational_action:start_service:1', item['reason'])
+
+    def test_endpoint_detail_requires_central_auth_for_standard_actions(self):
+        self.machine.status = 'offline'
+        self.machine.save(update_fields=['status'])
+        with patch('dashboard.views.evaluate_agent_update_policy') as policy:
+            policy.return_value.target_version = ''
+            data = build_endpoint_detail_payload(
+                self.machine, None, {'score': 0}, [], '', 'workstation', [], [], [],
+                request=SimpleNamespace(user=self.operator))
+        actions = {item['id']: item['availability'] for item in data['native_actions']}
+        self.assertTrue(actions['force_inventory']['enabled'])
+
+        self.operator.user_permissions.clear()
+        self.operator = get_user_model().objects.get(pk=self.operator.pk)
+        self.machine.status = 'online'
+        self.machine.save(update_fields=['status'])
+        with patch('dashboard.views.evaluate_agent_update_policy') as policy:
+            policy.return_value.target_version = ''
+            data = build_endpoint_detail_payload(
+                self.machine, None, {'score': 0}, [], '', 'workstation', [], [], [],
+                request=SimpleNamespace(user=self.operator))
+        actions = {item['id']: item['availability'] for item in data['native_actions']}
+        self.assertFalse(actions['force_inventory']['enabled'])
+        self.assertIn('não autorizada', actions['force_inventory']['reason'])
