@@ -24,10 +24,12 @@ from agents.software_operation_contract import (
     SoftwareOperationBlocked, create_software_operation_job,
     prepare_software_operation_snapshot,
 )
+from agents.software_package_storage import _encode_msi_table_stream_name
 from agents.software_execution_profiles import package_profile_binding_matches
 
 
 def msi_bytes(size=512):
+    """Small OLE-like MSI fixture with the encoded CFB directory stream names."""
     data = bytearray(max(size, 512))
     data[:8] = bytes.fromhex('D0CF11E0A1B11AE1')
     data[26:28] = (3).to_bytes(2, 'little')
@@ -36,7 +38,7 @@ def msi_bytes(size=512):
     data[32:34] = (6).to_bytes(2, 'little')
     offset = 64
     for name in ('_Tables', '_Columns', '_StringPool', '_StringData'):
-        encoded = name.encode('utf-16le')
+        encoded = _encode_msi_table_stream_name(name)
         data[offset:offset + len(encoded)] = encoded
         offset += len(encoded) + 1
     return bytes(data)
@@ -143,6 +145,13 @@ class SoftwarePackageApiTests(TransactionTestCase):
         self.assertIn('attachment', download['Content-Disposition'])
         self.assertEqual(b''.join(download.streaming_content), msi_bytes())
         download.close()
+
+    def test_recognizes_msi_stream_names_in_windows_installer_encoded_form(self):
+        response = self.upload(filename='winscp.msi', content=msi_bytes())
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()['item']['package_type'], 'msi')
+        package = SoftwarePackageRecord.objects.get(pk=response.json()['item']['id'])
+        self.assertEqual(package.metadata['detected_format'], 'ole_msi_directory')
 
     def test_requires_file_and_rejects_fake_or_mismatched_binary_type(self):
         no_file = self.client.post(reverse('software-package-create'), {'friendly_name': 'No binary'})

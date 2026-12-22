@@ -3,6 +3,29 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {chromium} = require('playwright');
 
+function encodeMsiTableStreamName(name) {
+    const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._';
+    const units = [0x4840];
+    for (let index = 0; index < name.length;) {
+        const first = alphabet.indexOf(name[index]);
+        assert.notEqual(first, -1, 'MSI fixture stream names use the CFB encoding alphabet');
+        if (index + 1 < name.length) {
+            const second = alphabet.indexOf(name[index + 1]);
+            assert.notEqual(second, -1, 'MSI fixture stream names use the CFB encoding alphabet');
+            units.push(0x3800 + first + (second << 6));
+            index += 2;
+        } else {
+            units.push(0x4800 + first);
+            index += 1;
+        }
+    }
+    return Buffer.concat(units.map(unit => {
+        const encoded = Buffer.alloc(2);
+        encoded.writeUInt16LE(unit);
+        return encoded;
+    }));
+}
+
 (async () => {
     const server = process.env.NIGHTOWL_E2E_SERVER;
     assert.match(server || '', /^http:\/\/(localhost|127\.0\.0\.1):\d+$/);
@@ -92,8 +115,9 @@ const {chromium} = require('playwright');
         msi.writeUInt16LE(6, 32);
         let msiOffset = 64;
         for (const entry of ['_Tables', '_Columns', '_StringPool', '_StringData']) {
-            Buffer.from(entry, 'utf16le').copy(msi, msiOffset);
-            msiOffset += Buffer.byteLength(entry, 'utf16le') + 1;
+            const encoded = encodeMsiTableStreamName(entry);
+            encoded.copy(msi, msiOffset);
+            msiOffset += encoded.length + 1;
         }
         await drawer.locator('input[name="friendly_name"]').fill('E2E Package MSI');
         await drawer.locator('input[type="file"]').setInputFiles({name: 'e2e-package.msi', mimeType: 'application/octet-stream', buffer: msi});

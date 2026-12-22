@@ -20,8 +20,35 @@ from django.core.exceptions import ImproperlyConfigured
 MAX_INITIAL_UPLOAD_BYTES = 1024 * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 MAX_PE_HEADER_OFFSET = 1024 * 1024
+_MSI_STREAM_NAME_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._'
+_MSI_TABLE_STREAM_PREFIX = 0x4840
+
+
+def _encode_msi_table_stream_name(name: str) -> bytes:
+    """Encode a logical MSI table stream name as stored in the CFB directory.
+
+    Windows Installer packs pairs of the 64 supported ASCII characters into a
+    private Unicode range and prefixes table streams with U+4840. Searching an
+    MSI for the human-readable UTF-16 name is therefore incorrect: real MSI
+    files do not contain those names in that representation.
+    """
+    units = [_MSI_TABLE_STREAM_PREFIX]
+    index = 0
+    while index < len(name):
+        first = _MSI_STREAM_NAME_ALPHABET.index(name[index])
+        if index + 1 < len(name):
+            second = _MSI_STREAM_NAME_ALPHABET.index(name[index + 1])
+            units.append(0x3800 + first + (second << 6))
+            index += 2
+        else:
+            units.append(0x4800 + first)
+            index += 1
+    return b''.join(unit.to_bytes(2, 'little') for unit in units)
+
+
 MSI_REQUIRED_DIRECTORY_ENTRIES = tuple(
-    name.encode('utf-16le') for name in ('_Tables', '_Columns', '_StringPool', '_StringData')
+    _encode_msi_table_stream_name(name)
+    for name in ('_Tables', '_Columns', '_StringPool', '_StringData')
 )
 
 
