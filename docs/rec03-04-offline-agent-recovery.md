@@ -15,7 +15,7 @@ Não se adicionam grants por endpoint. A autorização é governada por RBAC par
 
 ## REC-03 — Recuperação fora de banda por WinRM
 
-REC-03 deve operacionalizar o mecanismo existente, sem introduzir outro transporte ou executor:
+REC-03 operacionaliza o mecanismo existente, sem introduzir outro transporte ou executor:
 
 1. O painel cria uma operação de diagnóstico/reparo auditada. O worker usa WinRM HTTPS com verificação normal de TLS e credenciais fornecidas em memória; nunca grava senha.
 2. Antes de mutação, correlaciona endpoint NightOwl, Machine ID, identidade local e identidade de domínio disponíveis. Divergências bloqueiam reparo e preservam os arquivos.
@@ -23,51 +23,59 @@ REC-03 deve operacionalizar o mecanismo existente, sem introduzir outro transpor
 4. Reparo limitado requer evidência específica e hash do arquivo; move apenas o estado comprovadamente corrompido para quarentena e preserva a identidade/configuração e os resultados pendentes. A execução é idempotente.
 5. A operação não é marcada como recuperada por “comando executado” ou serviço `Running`: exige heartbeat autenticado correlacionado ao mesmo UUID/Machine ID. Timeout é inconclusivo, não autorização para repetir reparo.
 
+O acompanhamento do painel consulta agora o `operation_id` retornado, sempre limitado ao endpoint e aos tipos de operação permitidos. Um diagnóstico/reparo mais novo não substitui o job que o operador está acompanhando. O POST continua criando uma única operação; o polling não reexecuta comando nem carrega credenciais.
+
 Quando WinRM não alcança a máquina, REC-03 não deve insistir, fazer redispatch ou converter a falha de rede em diagnóstico da estação. Nesse caso, REC-04 é a rota independente.
 
 ## REC-04 — Bootstrap local por GPO
 
-Usar uma GPO de computadores já administrada pela Controlsul para executar um bootstrap assinado como SYSTEM, independente do serviço NightOwl. O bootstrap deve ser pequeno, idempotente e executar o healthcheck/reparo suportado localmente. A recuperação não fica condicionada a job NightOwl, grant individual, canal ou heartbeat prévio.
+REC-04 implementa `scripts/Invoke-NightOwlRecoveryBootstrap.ps1` como bootstrap local e reutiliza `scripts/Recover-NightOwlAgent.ps1` para diagnóstico/reparo. Executado por GPO de computador como SYSTEM, ele funciona independentemente do serviço NightOwl. A recuperação não depende de job NightOwl, grant individual, canal ou heartbeat prévio. O bootstrap tem modos `Diagnose` e `Repair`; não instala nem atualiza uma release.
 
-### Sequência proposta
+### Procedimento de implantação
 
-1. Distribuir script e dependências imutáveis em local corporativo autenticado, com ACL de leitura para computadores alvo e escrita restrita a administradores de deployment. Validar assinatura Authenticode e hash antes da execução; falha de confiança encerra sem mutação.
-2. Aplicar por OU/coorte corporativa definida pelo dono de AD, excluindo explicitamente servidores e grupos de laboratório conforme a política de endpoints. Não usar UUID/Machine ID fixos no script nem allowlist de pilotos.
-3. Em cada boot e por periodicidade limitada, o bootstrap verifica a instalação local, binding de serviço, estado/locks, identidade e configuração. Pode chamar o healthcheck REC-02 e coletar diagnóstico sanitizado.
-4. Reparos automáticos ficam limitados a estados determinísticos e não destrutivos. Corrupção de arquivo exige preservação/quarentena e validação de identidade. Identidade divergente, estado irrecuperável, binário sem proveniência ou necessidade de reenrollment ficam em estado de intervenção, sem sobrescrita.
-5. O primeiro heartbeat NightOwl autenticado reconcilia o resultado local com o endpoint existente. Até essa prova, a execução local é “bootstrap executado”, não “agente recuperado”.
-6. Depois do heartbeat, atualização para RC49.7 ou posterior ocorre pelo publisher, release assinada e fluxo manual/automático normal já autorizado. GPO não baixa nem contorna a política de releases.
+1. `Build-NightOwlRecoveryGpoPackage.ps1` exige certificado válido com EKU Code Signing e chave privada, assina os dois scripts via Authenticode SHA-256, valida status/assinante, gera manifesto SHA-256 e ZIP. Não inclui certificado ou chave privada.
+   Executar após receber o thumbprint aprovado: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-NightOwlRecoveryGpoPackage.ps1 -CertificateThumbprint <40-hex-thumbprint>`. Saída esperada: `artifacts\rec04-gpo\NightOwl-REC-04-GPO.zip` e manifesto correspondente.
+2. O pacote assinado fica em local corporativo autenticado, leitura para computadores alvo e escrita restrita a administradores de deployment. Usar o mesmo thumbprint no valor de política `SignerThumbprint`; assinatura/trust inválidos encerram antes de mutação.
+3. A GPO cria `HKLM\SOFTWARE\Policies\NightOwl\Recovery` com `Enabled` (DWORD 1), `PolicyId` (GUID) e `SignerThumbprint` (40 hex). Aplicar por OU/coorte definida pelo responsável de AD; não há UUID/Machine ID fixos, grupo piloto ou allowlist individual.
+4. Configurar um startup script de computador, executado como SYSTEM, em PowerShell 5.1 com `AllSigned`, por exemplo: `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy AllSigned -File "\\<dominio>\SYSVOL\<dominio>\scripts\NightOwl\Invoke-NightOwlRecoveryBootstrap.ps1" -Mode Repair`. Os dois `.ps1` permanecem juntos no diretório autenticado.
+5. O bootstrap verifica SYSTEM, policy ID, assinatura/assinante Authenticode dos scripts, domínio, configuração/identidade com o mesmo Machine ID, token presente (sem expor seu valor), binding/caminho do serviço e estado local. Registra JSON sanitizado em `ProgramData\NightOwl\Diagnostics\REC-04\last-run.json`.
+6. `Repair` pode iniciar uma vez o serviço parado quando identidade, estado e instalação forem válidos e não houver update ativo; não altera startup type. Para corrupção local, só chama REC-01 quando evento .NET confirma `JsonException`, `0x00`, `StateService.Load`, arquivo e SHA ainda correspondem e serviço está parado. A origem da autorização fica em manifesto `REC-04-recovery-<PolicyId>.json`; o original vai byte a byte para quarentena. Outros estados bloqueiam sem alterar arquivos.
+7. O primeiro heartbeat autenticado, correlacionado ao UUID/Machine ID existente, confirma a recuperação remota. Até lá, GPO significa apenas “bootstrap executado”. Depois do heartbeat, atualização para RC49.7 ou posterior permanece no publisher/Updater e na política normal autorizada; GPO não baixa pacote nem contorna a política de releases.
 
 ### Segurança, repetição e observabilidade
 
 - Sem senha/token em argumentos, arquivos, transcript ou logs. O bootstrap não injeta credenciais NightOwl nem cria token.
 - Sem alteração de Machine ID, token, configuração v9, trust roots ou resultados pendentes; sem reinstalação/re-enrollment automático.
-- Lock local único impede instâncias concorrentes. Estado de execução registra versão/hash do bootstrap, horário, categoria, código sanitizado e resultado; não registra conteúdo sensível.
-- Backoff limita execução repetida em boot/refresh. Falhas transitórias e permanentes são distintas; nunca repetir uma mutação de resultado desconhecido sem reconciliar o estado.
+- Mutex local impede instâncias concorrentes. Estado de execução registra política, endpoint, horário, código sanitizado e resultado; não registra token nem conteúdo de comandos.
+- A GPO é preparada como startup script, sem tarefa periódica adicional nesta entrega. Repetição de uma aplicação de política é idempotente; corrupção em estado desconhecido ou reparo interrompido não é repetido às cegas.
 - Uma falha do SYSVOL/AD deixa o endpoint sem ação e não é tratada como sucesso. Máquinas desligadas ou fora da rede do domínio só serão alcançadas quando retornarem e processarem a política.
 - Desinstalação/rollback remove somente a política/artefatos NightOwl administrados, preservando tarefas e componentes de terceiros.
+
+### Estado dos artefatos e assinatura
+
+O código de geração existe, mas este host não possui certificado válido com EKU Code Signing e chave privada. Os certificados locais encontrados eram para usos diferentes e não foram usados como substituto. O builder falha com `RECOVERY_CODESIGN_CERTIFICATE_NOT_FOUND_OR_INVALID` antes de criar/substituir artefatos. O administrador de PKI/deployment deve executar o builder num Windows autorizado com o thumbprint do certificado aprovado e configurar o mesmo thumbprint na GPO. Nenhum ZIP falsamente assinado, chave privada ou bypass de validação foi criado.
 
 ## Limites físicos
 
 Não há solução remota capaz de alcançar um computador desligado ou sem qualquer caminho de rede. GPO cobre a máquina quando ela volta à rede e alcança um controlador de domínio; WinRM cobre quando o listener e o caminho administrativo estão disponíveis. Equipamento sem acesso ao domínio/rede requer recuperação de conectividade/energia pela infraestrutura antes de qualquer canal NightOwl.
 
-## Lacunas a confirmar antes do primeiro rollout REC-04
+## Requisitos antes de configurar a GPO REC-04
 
 Estas são dependências de infraestrutura, não novos gates individuais de endpoint:
 
 - OU/coorte de computadores e exclusões administradas pelo dono do AD, incluindo confirmação de que a GPO não alcança servidores/laboratórios fora do escopo.
-- Local corporativo de distribuição, ACLs e replicação; autoridade de assinatura/certificado confiável nos Windows alvo e procedimento de atualização/revogação do bootstrap.
-- Política de execução (startup vs. tarefa agendada), frequência/backoff e retenção dos diagnósticos.
+- Certificado corporativo Code Signing com chave privada disponível apenas no ambiente autorizado de assinatura, cadeia confiável nos Windows alvo e processo de rotação/revogação. Este é o impedimento atual para o pacote assinado.
+- OU/coorte e exclusões confirmadas pelo dono do AD; SYSVOL/share autenticado, ACLs e replicação.
+- A implementação usa startup script via GPO; não registra tarefa/scheduler adicional. A reaplicação ocorre em boot/refresh de política.
 - Canal para transportar resultado sanitizado até o NightOwl, ou confirmação de que a reconciliação será feita pelo heartbeat existente mais consulta local via GPO. Não adicionar um endpoint de ingestão novo sem necessidade comprovada.
 - Prova em OU de teste com estação sintética/descartável, cobrindo boot, estação fora da rede, retorno à rede, idempotência, v9, identidade e heartbeat. Isso valida a política/coorte; não cria autorização individual por endpoint.
 
-## Entrega incremental recomendada
+## Estado da implementação
 
-1. **REC-03:** finalizar a operação WinRM existente e os estados assíncronos; corrigir apenas defeitos reproduzíveis e manter auditoria/identidade. Sem exigir que o agente esteja online.
-2. **REC-04a:** empacotar bootstrap assinado que chama o healthcheck REC-02 e faz diagnóstico local sanitizado; sem reparos automáticos além do comportamento determinístico já coberto.
-3. **REC-04b:** habilitar reparo conservador de estado comprovadamente corrompido, com quarentena, lock, idempotência e reconciliação de heartbeat; expandir somente após evidência de coorte.
-4. **REC-04c:** usar o fluxo de atualização existente para levar instalações recuperadas a uma RC aprovada. Não instalar por GPO nem habilitar distribuição Stable como parte de recuperação.
+1. **REC-03:** painel/WinRM preservado e polling correlacionado pelo ID exato da operação. Testes cobrem operação concorrente mais recente, escopo endpoint e ID inválido.
+2. **REC-04:** bootstrap e builder implementados para Windows PowerShell 5.1. Testes cobrem sintaxe, negação fora de SYSTEM e guardas do caminho REC-01; caminho positivo sob SYSTEM/GPO/certificado requer homologação Windows/AD.
+3. **Regularização:** após heartbeat comprovado, atualização de agentes antigos permanece no fluxo de release assinada e seleção/rollout autorizado. Nenhuma instalação por GPO foi implementada ou habilitada.
 
 ## Estado desta proposta
 
-Este documento prepara a implementação e separa o que já existe do que ainda depende de contrato de infraestrutura. Não altera GPO, endpoint, release, configuração operacional ou código do agente. O backend RC49.7 e a release assinada estão disponíveis conforme `rec02-autonomous-updater-healthcheck.md`; a versão não foi aplicada a endpoints nesta etapa.
+Esta implementação não altera GPO, endpoint, produção, configuração operacional ou agente. Nenhum endpoint recebeu a RC49.7 nesta entrega. O pacote final assinado e o teste positivo sob SYSTEM permanecem pendentes do certificado corporativo e de uma OU de teste; não foi criada assinatura de desenvolvimento como substituto.

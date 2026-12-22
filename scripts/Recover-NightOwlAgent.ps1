@@ -15,12 +15,26 @@ param(
     [string]$ConfirmedExceptionSite,
     [string]$CancelledJobId,
     [string]$BackendAuditEventId,
+    [string]$GpoPolicyId,
     [ValidateRange(30, 600)]
     [int]$WaitSeconds = 120
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+function Test-GpoRecoveryAuthorization([string]$PolicyId) {
+    if (-not $LocalExecution -or $PolicyId -notmatch '^(?i)[a-f0-9-]{36}$') { return $false }
+    try {
+        $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $policy = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\NightOwl\Recovery' -ErrorAction Stop
+        return ($sid -eq 'S-1-5-18' -and [int]$policy.Enabled -eq 1 -and
+            [string]$policy.PolicyId -ieq $PolicyId -and
+            [string]$policy.SignerThumbprint -match '^(?i)[a-f0-9]{40}$')
+    } catch { return $false }
+}
+
+$gpoPolicyAuthorized = Test-GpoRecoveryAuthorization $GpoPolicyId
 
 function Write-JsonResult($Value, [int]$ExitCode = 0) {
     $Value | ConvertTo-Json -Depth 9 -Compress
@@ -58,14 +72,16 @@ if ($Mode -eq 'Repair') {
         $ConfirmedExceptionSite -ne 'StateService.Load') {
         Write-JsonResult @{ status='BLOCKED'; stage='REPAIR_GUARD'; code='EXACT_CORRUPT_STATE_AND_STACK_CONFIRMATION_REQUIRED' } 2
     }
-    if ($CancelledJobId -notmatch '^(?i)[a-f0-9-]{36}$' -or $BackendAuditEventId -notmatch '^(?i)[a-f0-9-]{36}$') {
+    if (-not $gpoPolicyAuthorized -and
+        ($CancelledJobId -notmatch '^(?i)[a-f0-9-]{36}$' -or $BackendAuditEventId -notmatch '^(?i)[a-f0-9-]{36}$')) {
         Write-JsonResult @{ status='BLOCKED'; stage='REPAIR_GUARD'; code='AUDITED_JOB_CANCELLATION_REFERENCE_REQUIRED' } 2
     }
 }
 
 $remote = {
     param($Mode, $ExpectedHostname, $ExpectedDomain, $ExpectedMachineId, $CorruptFilePath,
-        $ExpectedSha256, $ConfirmedExceptionSite, $CancelledJobId, $BackendAuditEventId, $WaitSeconds)
+        $ExpectedSha256, $ConfirmedExceptionSite, $CancelledJobId, $BackendAuditEventId, $WaitSeconds,
+        $GpoPolicyId, $GpoPolicyAuthorized)
 
     $ErrorActionPreference = 'Stop'
     $root = Join-Path $env:ProgramData 'NightOwl'
@@ -74,8 +90,16 @@ $remote = {
     $stateDir = Join-Path $root 'State'
     $statePath = Join-Path $stateDir 'agent.state.json'
     $pendingDir = Join-Path $stateDir 'pending-results'
-    $quarantineRoot = Join-Path $root 'Diagnostics\REC-01\quarantine'
+    $quarantineRoot = if ($GpoPolicyAuthorized) {
+        Join-Path $root 'Diagnostics\REC-04\quarantine'
+    } else {
+        Join-Path $root 'Diagnostics\REC-01\quarantine'
+    }
     $serviceName = 'NightOwlAgentDotNet'
+    if ($GpoPolicyAuthorized -and (-not $LocalExecution -or
+        -not (Test-GpoRecoveryAuthorization $GpoPolicyId))) {
+        return @{ status='BLOCKED'; stage='GPO_AUTHORIZATION'; code='GPO_POLICY_AUTHORIZATION_INVALID' }
+    }
 
     function Get-Sha256([string]$Path) {
         $stream = [System.IO.File]::OpenRead($Path)
@@ -242,12 +266,18 @@ $remote = {
     if ($currentState.valid) {
         $stateId = [string]$currentState.value.machine_id
         if (-not $stateId) { $stateId = [string]$currentState.value.machineId }
-        $marker = Join-Path $quarantineRoot 'REC-01-recovery.json'
+        $markerName = if ($GpoPolicyAuthorized) { 'REC-04-recovery-' + $GpoPolicyId + '.json' } else { 'REC-01-recovery.json' }
+        $marker = Join-Path $quarantineRoot $markerName
         $markerRecord = Read-SafeJson $marker
+        $markerAuthorizationMismatch = if ($GpoPolicyAuthorized) {
+            -not ($markerRecord.valid -and [string]$markerRecord.value.authorization_source -ceq 'domain_gpo' -and
+                [string]$markerRecord.value.gpo_policy_id -ieq $GpoPolicyId)
+        } else {
+            -not ($markerRecord.valid -and [string]$markerRecord.value.cancelled_job_id -ceq $CancelledJobId -and
+                [string]$markerRecord.value.backend_audit_event_id -ceq $BackendAuditEventId)
+        }
         if ($stateId -cne $ExpectedMachineId -or -not $markerRecord.valid -or
-            [string]$markerRecord.value.machine_id -cne $ExpectedMachineId -or
-            [string]$markerRecord.value.cancelled_job_id -cne $CancelledJobId -or
-            [string]$markerRecord.value.backend_audit_event_id -cne $BackendAuditEventId) {
+            [string]$markerRecord.value.machine_id -cne $ExpectedMachineId -or $markerAuthorizationMismatch) {
             return @{ status='BLOCKED'; stage='REPAIR_GUARD'; code='STATE_IS_VALID_OR_NOT_PREVIOUSLY_QUARANTINED' }
         }
         $alreadyRepaired = $true
@@ -317,11 +347,15 @@ $remote = {
         New-Item -ItemType Directory -Path $quarantineRoot -Force | Out-Null
         $quarantinedPath = Join-Path $quarantineRoot ('agent.state.json.corrupt.' + (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ'))
         Move-Item -LiteralPath $statePath -Destination $quarantinedPath -ErrorAction Stop
-        $manifest = @{ schema=1; at_utc=(Get-Date).ToUniversalTime().ToString('o');
+        $manifest = @{ schema=2; at_utc=(Get-Date).ToUniversalTime().ToString('o');
             endpoint=$ExpectedHostname; machine_id=$ExpectedMachineId; original_path=$statePath;
             quarantined_path=$quarantinedPath; sha256=$ExpectedSha256; exception_site='StateService.Load';
-            recovered_from=$recoverySource; cancelled_job_id=$CancelledJobId; backend_audit_event_id=$BackendAuditEventId }
-        $manifestPath = Join-Path $quarantineRoot 'REC-01-recovery.json'
+            recovered_from=$recoverySource; authorization_source=$(if ($GpoPolicyAuthorized) {'domain_gpo'} else {'panel_winrm'});
+            gpo_policy_id=$(if ($GpoPolicyAuthorized) {$GpoPolicyId} else {''});
+            cancelled_job_id=$(if ($GpoPolicyAuthorized) {''} else {$CancelledJobId});
+            backend_audit_event_id=$(if ($GpoPolicyAuthorized) {''} else {$BackendAuditEventId}) }
+        $manifestName = if ($GpoPolicyAuthorized) { 'REC-04-recovery-' + $GpoPolicyId + '.json' } else { 'REC-01-recovery.json' }
+        $manifestPath = Join-Path $quarantineRoot $manifestName
         $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
         $tempPath = $statePath + '.rec01.tmp'
         [System.IO.File]::WriteAllText($tempPath, $stateRecoveryJson, (New-Object System.Text.UTF8Encoding($false)))
@@ -367,7 +401,7 @@ $remote = {
         pending_results_unchanged=$true; heartbeat='NOT_CONFIRMED_BY_LOCAL_SCRIPT' }
 }
 
-if ($Mode -eq 'Diagnose') {
+if ($Mode -eq 'Diagnose' -and -not $LocalExecution) {
     $preflight = Test-LocalTransport -HostName $ComputerName -ExpectedIp $ExpectedAddress
     if (-not $preflight.ok) { Write-JsonResult @{status='FAILED';stage=$preflight.stage;code=$preflight.error;details=$preflight} 1 }
 }
@@ -375,11 +409,13 @@ if ($Mode -eq 'Diagnose') {
 try {
     if ($LocalExecution) {
         $result = & $remote $Mode $ExpectedHostname $ExpectedDomain $ExpectedMachineId $CorruptFilePath `
-            $ExpectedSha256 $ConfirmedExceptionSite $CancelledJobId $BackendAuditEventId $WaitSeconds
+            $ExpectedSha256 $ConfirmedExceptionSite $CancelledJobId $BackendAuditEventId $WaitSeconds `
+            $GpoPolicyId $gpoPolicyAuthorized
     } else {
         $invokeArgs = @{ ComputerName=$ComputerName; UseSSL=$true; Port=5986; Authentication='Kerberos';
             ScriptBlock=$remote; ArgumentList=@($Mode,$ExpectedHostname,$ExpectedDomain,$ExpectedMachineId,
-                $CorruptFilePath,$ExpectedSha256,$ConfirmedExceptionSite,$CancelledJobId,$BackendAuditEventId,$WaitSeconds); ErrorAction='Stop' }
+                $CorruptFilePath,$ExpectedSha256,$ConfirmedExceptionSite,$CancelledJobId,$BackendAuditEventId,$WaitSeconds,
+                $GpoPolicyId,$false); ErrorAction='Stop' }
         if ($Credential) { $invokeArgs.Credential=$Credential }
         elseif (-not $UseCurrentCredentials) { $invokeArgs.Credential=Get-Credential -Message 'Credencial administrativa para WinRM HTTPS do endpoint NightOwl' }
         $result = Invoke-Command @invokeArgs

@@ -16,11 +16,12 @@ form.elements={username:new El(),password:new El(),restart_running:{checked:fals
 const documentEvents={};
 const doc={body,querySelector:s=>s==='[data-endpoint-detail]'?root:s==='[data-winrm-context]'?context:null,
  getElementById:()=>({textContent:'{}'}),createElement:()=>new El(),addEventListener:(name,fn)=>{documentEvents[name]=fn},removeEventListener(){}};
-let complete,calls=[],statusReads=0;const job={id:'j1',status:'FAILED',stage:'WAITING_HEARTBEAT',error_code:'HEARTBEAT_TIMEOUT',created_at:'2026-01-01T00:00:00Z',started_at:'2026-01-01T00:00:00Z',finished_at:'2026-01-01T00:00:01Z'};
-const diagnosticFailure={id:'d1',status:'FAILED',stage:'REMOTE_PARSE',created_at:'2026-01-02T00:00:00Z',failure:{stage:'REMOTE_PARSE',category:'POWERSHELL_SYNTAX',remote_exit_code:1,code:'REMOTE_POWERSHELL_SYNTAX_ERROR',stderr:'ParserError [redacted]'}};
-const store=new Map(),ctx={document:doc,window:{addEventListener(){}},location:{protocol:'https:'},AbortController,Date,JSON,Number,Math,setTimeout,clearTimeout,
+let complete,calls=[],statusReads=0;const job={id:'j1',operation:'offline_recovery',status:'FAILED',stage:'WAITING_HEARTBEAT',error_code:'HEARTBEAT_TIMEOUT',command_executed:true,service_state:'RUNNING',heartbeat_confirmed:false,created_at:'2026-01-01T00:00:00Z',started_at:'2026-01-01T00:00:00Z',finished_at:'2026-01-01T00:00:01Z'};
+const diagnosticFailure={id:'d1',operation:'agent_diagnostic',status:'FAILED',stage:'REMOTE_PARSE',created_at:'2026-03-02T00:00:00Z',failure:{stage:'REMOTE_PARSE',category:'POWERSHELL_SYNTAX',remote_exit_code:1,code:'REMOTE_POWERSHELL_SYNTAX_ERROR',stderr:'ParserError [redacted]'}};
+const newerJob={id:'j2',status:'COMPLETED',stage:'COMPLETED',created_at:'2026-02-01T00:00:00Z',started_at:'2026-02-01T00:00:00Z',finished_at:'2026-02-01T00:00:01Z'};
+const store=new Map(),ctx={document:doc,window:{addEventListener(){},location:{href:'https://nightowl.test/endpoint/'}},location:{protocol:'https:',href:'https://nightowl.test/endpoint/'},AbortController,Date,JSON,Number,Math,setTimeout,clearTimeout,URL,
  localStorage:{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)},
- fetch:(url,opts)=>{calls.push({url,opts});if(url==='/status/'){statusReads++;return Promise.resolve({ok:true,json:async()=>({can_recover:true,can_diagnose:true,latest_recovery:job,latest_diagnostic:diagnosticFailure,history:statusReads===1?[]:[{operation:'winrm_connectivity',created_at:'2026-11-06T12:00:00Z',status:'COMPLETED',stage:'COMPLETED',tcp:'reachable',wsman:'not_verified',authentication:'not_checked',requested_by:'operator'}]})});}return new Promise(r=>complete=r);}};
+ fetch:(url,opts)=>{calls.push({url,opts});const parsed=new URL(url,'https://nightowl.test');if(parsed.pathname==='/status/'){statusReads++;const operationId=parsed.searchParams.get('operation_id');return Promise.resolve({ok:true,json:async()=>({can_recover:true,can_diagnose:true,latest_recovery:operationId?newerJob:job,latest_diagnostic:diagnosticFailure,followed_operation:operationId==='j1'?job:operationId==='d1'?diagnosticFailure:null,history:statusReads===1?[]:[{operation:'winrm_connectivity',created_at:'2026-11-06T12:00:00Z',status:'COMPLETED',stage:'COMPLETED',tcp:'reachable',wsman:'not_verified',authentication:'not_checked',requested_by:'operator'}]})});}return new Promise(r=>complete=r);}};
 vm.runInNewContext(fs.readFileSync('static/js/endpoint_winrm_recovery.js','utf8'),ctx);
 (async()=>{
  await new Promise(setImmediate);
@@ -45,12 +46,15 @@ vm.runInNewContext(fs.readFileSync('static/js/endpoint_winrm_recovery.js','utf8'
  complete({ok:true,json:async()=>({status:'HEARTBEAT_TIMEOUT',job_id:'j1'})});await inflight;await new Promise(setImmediate);
  const drawer=body.children[1],content=drawer.children[1];assert.equal(drawer.hidden,false);
  assert(content.children.some(x=>x.textContent.includes('sem confirmação')));
+ assert(calls.some(x=>String(x.url).includes('operation_id=j1')),'the panel follows the returned recovery id, not the latest operation');
+ assert(!content.children.some(x=>x.textContent.includes('não está disponível')),'a newer operation does not replace the followed recovery');
  assert(!JSON.stringify([...store]).includes('fixture-secret'));
  assert.equal(calls.filter(x=>x.url==='/recover/').length,1);
  diagnoseButton.listeners.click();
  assert.equal(form.action,'/diagnose/');assert.equal(title.textContent,'Diagnosticar agente');
  assert.equal(restartOption.hidden,true,'diagnosis does not expose recovery controls');
  followButton.listeners.click();await new Promise(setImmediate);await new Promise(setImmediate);
+ assert(calls.some(x=>String(x.url).includes('operation_id=d1')),'manual follow reads the exact diagnostic id');
  const diagnosticDrawer=body.children[1],diagnosticContent=diagnosticDrawer.children[1];
  const textTree=node=>[node.textContent,...(node.children||[]).map(textTree)].join(' ');
  const diagnosticText=textTree(diagnosticContent);

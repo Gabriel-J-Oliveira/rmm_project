@@ -16,7 +16,7 @@
     const form = root.querySelector('[data-winrm-recovery]');
     const modal = root.querySelector('[data-recovery-modal]');
     const key = `nightowl.terminal.accounts.${context.dataset.user}.${context.dataset.endpoint}`;
-    let remote = {}, latest = null, latestDiagnostic = null, trackedId = null, trackedKind = 'recovery', allowed = false, diagnosticAllowed = false, recoveryNeedsReconciliation = false, mode = 'recovery';
+    let remote = {}, latest = null, latestDiagnostic = null, trackedId = null, trackedKind = 'recovery', trackedOperation = null, allowed = false, diagnosticAllowed = false, recoveryNeedsReconciliation = false, mode = 'recovery';
     let statusReceived = false, pending = false, checkingWinrm = false, timer = null, deadline = 0;
     try { remote = JSON.parse(document.getElementById('winrm-last-check').textContent); } catch (_) {}
 
@@ -273,7 +273,7 @@
 
     function renderDrawer(timedOut = false) {
         content.replaceChildren();
-        const current = trackedKind === 'diagnostic' ? latestDiagnostic : latest;
+        const current = trackedId ? trackedOperation : trackedKind === 'diagnostic' ? latestDiagnostic : latest;
         content.append(make('p', timedOut ? 'Prazo de acompanhamento encerrado; consulte o histórico para o estado mais recente.' : trackedKind === 'diagnostic' ? historyStatus(current || {}) : resultLabel(current)));
         if (!current || (trackedId && current.id !== trackedId)) {
             content.append(make('p', 'Registro desta operação não está disponível na consulta mais recente.'));
@@ -304,12 +304,18 @@
         if (current.error_code) content.append(make('p', `Código: ${current.error_code}`));
     }
 
-    async function refresh() {
-        const response = await fetch(context.dataset.statusUrl, {
+    async function refresh(operationId = null) {
+        const statusUrl = new URL(context.dataset.statusUrl, window.location.href);
+        if (operationId) statusUrl.searchParams.set('operation_id', operationId);
+        const response = await fetch(statusUrl, {
             credentials: 'same-origin', cache: 'no-store', headers: {Accept: 'application/json'}
         });
         if (!response.ok) throw new Error('status_unavailable');
         const data = await response.json();
+        if (operationId) {
+            trackedOperation = data.followed_operation && data.followed_operation.id === operationId
+                ? data.followed_operation : null;
+        }
         latest = data.latest_recovery;
         latestDiagnostic = data.latest_diagnostic;
         recoveryNeedsReconciliation = data.recovery_requires_reconciliation === true;
@@ -324,10 +330,10 @@
 
     function follow() {
         if (drawer.hidden) return;
-        refresh().then(() => {
+        refresh(trackedId).then(() => {
             renderDrawer();
-        const current = trackedKind === 'diagnostic' ? latestDiagnostic : latest;
-        if (current && (!trackedId || current.id === trackedId) && ['RUNNING', 'QUEUED'].includes(current.status)) {
+            const current = trackedId ? trackedOperation : trackedKind === 'diagnostic' ? latestDiagnostic : latest;
+            if (current && ['RUNNING', 'QUEUED'].includes(current.status)) {
                 if (Date.now() >= deadline) { renderDrawer(true); return; }
                 timer = setTimeout(follow, 3000);
             }
@@ -337,6 +343,7 @@
     function openDrawer(id = null, kind = 'recovery') {
         trackedId = id;
         trackedKind = kind;
+        trackedOperation = null;
         drawer.hidden = shade.hidden = false;
         deadline = Date.now() + 660000;
         renderDrawer();

@@ -1,5 +1,6 @@
 """Explicit staff-only recovery contract; no credentials are persisted."""
 import re
+import uuid
 from datetime import timedelta
 
 from django.contrib.auth.decorators import login_required
@@ -98,6 +99,59 @@ def recovery_status(request, pk):
         return JsonResponse({'error_code':'ACCESS_DENIED'}, status=403)
     machine = AgentMachine.objects.filter(pk=pk).first()
     if not machine: return JsonResponse({'error_code':'ENDPOINT_NOT_FOUND'}, status=404)
+    operation_id = request.GET.get('operation_id')
+    followed_operation = None
+    if operation_id is not None:
+        try:
+            operation_id = str(uuid.UUID(operation_id))
+        except (ValueError, AttributeError):
+            return JsonResponse({'error_code': 'INVALID_OPERATION_ID'}, status=400)
+        from dashboard.models import RemoteInstallJob
+        followed_job = RemoteInstallJob.objects.filter(
+            pk=operation_id, endpoint=machine,
+            diagnostics__operation__in=('offline_recovery', 'agent_diagnostic', 'winrm_connectivity'),
+        ).first()
+        if not followed_job:
+            return JsonResponse({'error_code': 'OPERATION_NOT_FOUND'}, status=404)
+        followed_data = followed_job.diagnostics if isinstance(followed_job.diagnostics, dict) else {}
+        followed_name = followed_data.get('operation')
+        followed_operation = {
+            'id': str(followed_job.pk), 'operation': followed_name,
+            'status': followed_job.status if re.fullmatch(r'[A-Z_]{1,32}', followed_job.status or '') else 'UNKNOWN',
+            'stage': followed_job.stage if re.fullmatch(r'[A-Z_]{1,32}', followed_job.stage or '') else 'UNKNOWN',
+            'error_code': followed_job.error_code if re.fullmatch(r'[A-Z0-9_]{0,64}', followed_job.error_code or '') else '',
+            'started_at': followed_job.started_at.isoformat() if followed_job.started_at else None,
+            'finished_at': followed_job.finished_at.isoformat() if followed_job.finished_at else None,
+            'created_at': followed_job.created_at.isoformat(),
+        }
+        if followed_name == 'offline_recovery':
+            followed_operation.update({
+                'command_executed': followed_data.get('command_executed')
+                    if followed_data.get('command_executed') in (True, False, 'UNKNOWN') else None,
+                'service_state': followed_data.get('service_state')
+                    if followed_data.get('service_state') in ('RUNNING', 'STOPPED', 'START_PENDING', 'UNKNOWN') else None,
+                'heartbeat_confirmed': (followed_data.get('heartbeat_confirmed') is True or
+                    recovery_heartbeat_confirmed(machine, followed_job)),
+            })
+        elif followed_name == 'agent_diagnostic':
+            followed_operation['diagnostic'] = (
+                followed_data.get('diagnostic') if isinstance(followed_data.get('diagnostic'), dict) else None)
+            raw_failure = followed_data.get('failure') if isinstance(followed_data.get('failure'), dict) else {}
+            failure = {}
+            for key in ('code', 'stage', 'category'):
+                value = raw_failure.get(key)
+                if isinstance(value, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', value):
+                    failure[key] = value
+            exception_type = raw_failure.get('exception_type')
+            if isinstance(exception_type, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,79}', exception_type):
+                failure['exception_type'] = exception_type
+            exit_code = raw_failure.get('remote_exit_code')
+            if type(exit_code) is int and 0 <= exit_code <= 2**31 - 1:
+                failure['remote_exit_code'] = exit_code
+            stderr = raw_failure.get('stderr')
+            if isinstance(stderr, str):
+                failure['stderr'] = _sanitize_remote_stderr(stderr)[:640]
+            followed_operation['failure'] = failure or None
     job = AgentJob.objects.filter(endpoint=machine, job_type=AgentJob.TYPE_UPDATE_AGENT).order_by('-created_at').first()
     result = job.result if job and isinstance(job.result, dict) else {}
     details = result.get('details') if isinstance(result.get('details'), dict) else {}
@@ -198,7 +252,8 @@ def recovery_status(request, pk):
     response = JsonResponse({'status':'REPAIR_REQUIRED' if needs_repair else 'NO_REPAIR_REPORTED',
         'recommendation':recommendation, 'latest_recovery': operation, 'history': history, 'can_recover': can_recover,
         'recovery_requires_reconciliation': reconciliation_required,
-        'latest_diagnostic': diagnostic_operation, 'can_diagnose': can_diagnose,
+        'latest_diagnostic': diagnostic_operation, 'followed_operation': followed_operation,
+        'can_diagnose': can_diagnose,
         'agent_status': machine.status})
     response['Cache-Control'] = 'no-store'
     return response

@@ -190,6 +190,60 @@ class OfflineRecoveryTests(TestCase):
         self.assertEqual(response.json()['latest_recovery']['id'], queued['job_id'])
         self.assertEqual(self.mocks['start_remote_install'].call_count, 1)
 
+    def test_status_can_follow_exact_operation_after_a_newer_operation_exists(self):
+        first = self.queue(restart=True)
+        first_job = RemoteInstallJob.objects.get(pk=first['job_id'])
+        first_job.status = 'WAITING_HEARTBEAT'
+        first_job.stage = 'WAITING_HEARTBEAT'
+        first_job.diagnostics = {**first_job.diagnostics, 'command_executed': True, 'service_state': 'RUNNING'}
+        first_job.save(update_fields=['status', 'stage', 'diagnostics'])
+        second_job = RemoteInstallJob.objects.create(
+            target_hostname=self.machine.hostname, target_fqdn=self.machine.fqdn,
+            requested_by=self.actor, endpoint=self.machine, status='COMPLETED', stage='AGENT_DIAGNOSTIC',
+            diagnostics={'operation': 'agent_diagnostic', 'diagnostic': {'facts': ['fixture_fact']},
+                'failure': {'code': 'PROBE_FAILED', 'stage': 'REMOTE_EXECUTION',
+                    'stderr': 'Authorization: Bearer fixture-secret'}},
+        )
+        client = Client()
+        client.force_login(self.actor)
+        response = client.get(
+            reverse('agent-recovery-status', args=[self.machine.pk]),
+            {'operation_id': first['job_id']}, secure=True,
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data['latest_diagnostic']['id'], str(second_job.pk))
+        self.assertEqual(data['followed_operation']['id'], first['job_id'])
+        self.assertEqual(data['followed_operation']['status'], 'WAITING_HEARTBEAT')
+        self.assertTrue(data['followed_operation']['command_executed'])
+        diagnostic_response = client.get(
+            reverse('agent-recovery-status', args=[self.machine.pk]),
+            {'operation_id': str(second_job.pk)}, secure=True,
+        )
+        safe_failure = diagnostic_response.json()['followed_operation']['failure']
+        self.assertNotIn('fixture-secret', safe_failure['stderr'])
+        self.assertEqual(safe_failure['code'], 'PROBE_FAILED')
+        self.assertEqual(self.mocks['start_remote_install'].call_count, 1)
+
+    def test_follow_operation_id_is_validated_and_scoped_to_endpoint(self):
+        queued = self.queue()
+        other, _ = AgentMachine.create_with_token(hostname='OTHER', machine_id='other-machine')
+        foreign = RemoteInstallJob.objects.create(
+            target_hostname=other.hostname, target_fqdn='other.example.local',
+            requested_by=self.actor, endpoint=other,
+            diagnostics={'operation': 'offline_recovery'},
+        )
+        client = Client()
+        client.force_login(self.actor)
+        url = reverse('agent-recovery-status', args=[self.machine.pk])
+        invalid = client.get(url, {'operation_id': 'not-a-uuid'}, secure=True)
+        self.assertEqual(invalid.status_code, 400)
+        foreign_response = client.get(url, {'operation_id': str(foreign.pk)}, secure=True)
+        self.assertEqual(foreign_response.status_code, 404)
+        valid = client.get(url, {'operation_id': queued['job_id']}, secure=True)
+        self.assertEqual(valid.status_code, 200)
+        self.assertEqual(valid.json()['followed_operation']['id'], queued['job_id'])
+
     def test_status_exposes_reconciliation_block_and_read_only_diagnosis_availability(self):
         queued = self.queue(restart=True)
         self.mocks['_remote_script_candidates'].side_effect = InstallFailure('WINRM_DISCONNECTED', command_attempted=True)
