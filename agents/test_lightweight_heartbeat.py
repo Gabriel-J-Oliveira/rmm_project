@@ -41,6 +41,10 @@ class LightweightHeartbeatTests(TestCase):
         original = record_collection(self.machine, 'full_inventory', self.collection)
         for _ in range(35):
             heartbeat = self.heartbeat()
+        from agents.change_detection import detect_snapshot_changes
+        software_events = [change['event_type'] for change in detect_snapshot_changes(original, heartbeat)
+                           if change['event_type'].startswith('software.')]
+        self.assertEqual(software_events, [])
         self.machine.refresh_from_db()
         for field in ('os_name', 'os_version', 'windows_build', 'manufacturer', 'model', 'serial_number'):
             self.assertEqual(getattr(self.machine, field), getattr(original, field))
@@ -131,6 +135,11 @@ class LightweightHeartbeatTests(TestCase):
         record_collection(self.machine, 'software', {
             'collected_at': timezone.now().isoformat(), 'installed_software': [{'name': 'New application'}]})
         current = self.heartbeat()
+        from agents.change_detection import detect_snapshot_changes
+        software_events = [change['event_type'] for change in detect_snapshot_changes(reported, current)
+                           if change['event_type'].startswith('software.')]
+        self.assertEqual(software_events.count('software.removed'), 1)
+        self.assertEqual(software_events.count('software.installed'), 1)
         self.assertEqual(current.cpu, 'New heartbeat CPU')
         self.assertEqual(current.raw_payload['heartbeat_inventory']['inherited']['cpu']['collected_at'],
                          reported.collected_at.isoformat())
@@ -140,6 +149,51 @@ class LightweightHeartbeatTests(TestCase):
         self.assertEqual(current.cpu, 'Synthetic CPU')
         self.assertEqual(current.raw_payload['heartbeat_inventory']['inherited']['cpu']['collected_at'],
                          fresh['collected_at'])
+
+    def test_explicit_partial_software_inventory_does_not_replace_last_complete_projection(self):
+        original = record_collection(self.machine, 'full_inventory', self.collection)
+        partial = {
+            'collected_at': timezone.now().isoformat(),
+            'section_states': {'software': 'partial'},
+            'software': [{'name': 'Only part of the inventory', 'version': '2'}],
+        }
+
+        snapshot = record_collection(self.machine, 'full_inventory', partial)
+
+        self.assertEqual(snapshot.installed_software, original.installed_software)
+        self.assertEqual(snapshot.raw_payload['collections']['software']['installed_software'],
+                         original.installed_software)
+        self.assertEqual(snapshot.raw_payload['inventory_observations']['software']['status'], 'partial')
+        self.assertEqual(snapshot.raw_payload['inventory_observations']['software']['last_success_at'],
+                         original.raw_payload['collections']['software']['collected_at'])
+
+    def test_explicit_software_failure_preserves_projection_but_records_attempt(self):
+        original = record_collection(self.machine, 'full_inventory', self.collection)
+        attempted_at = timezone.now().isoformat()
+        snapshot = record_collection(self.machine, 'full_inventory', {
+            'collected_at': attempted_at,
+            'section_states': {'software': 'failed'},
+            'software': [{'name': 'Untrusted partial result', 'version': '9'}],
+        })
+
+        self.assertEqual(snapshot.installed_software, original.installed_software)
+        observation = snapshot.raw_payload['inventory_observations']['software']
+        self.assertEqual(observation['status'], 'failed')
+        self.assertEqual(observation['last_attempt_at'], attempted_at)
+        self.assertEqual(observation['last_success_at'], original.raw_payload['collections']['software']['collected_at'])
+
+    def test_explicit_complete_empty_software_inventory_clears_projection(self):
+        record_collection(self.machine, 'full_inventory', self.collection)
+
+        snapshot = record_collection(self.machine, 'full_inventory', {
+            'collected_at': timezone.now().isoformat(),
+            'section_states': {'software': 'available'},
+            'software': [],
+        })
+
+        self.assertEqual(snapshot.installed_software, [])
+        self.assertEqual(snapshot.raw_payload['collections']['software']['installed_software'], [])
+        self.assertEqual(snapshot.raw_payload['inventory_observations']['software']['status'], 'available')
 
     def test_bearer_light_heartbeat_accepted_and_wrong_machine_id_fails_closed(self):
         headers = {'HTTP_AUTHORIZATION': 'Bearer ' + self.token}

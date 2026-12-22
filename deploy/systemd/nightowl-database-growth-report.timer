@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the read-only NightOwl PostgreSQL growth report daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+AccuracySec=1m
+Persistent=true
+Unit=nightowl-database-growth-report.service
+
+[Install]
+WantedBy=timers.target

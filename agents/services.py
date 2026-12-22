@@ -1634,6 +1634,7 @@ def record_collection(machine, collection_type: str, payload: dict) -> Inventory
     software = _section(payload, collection_type, 'software')
     security = _as_dict(_section(payload, collection_type, 'security'))
     patches = _as_dict(_section(payload, collection_type, 'patches', aliases=('patch',)))
+    states = _as_dict(payload.get('section_states'))
 
     os_data = _as_dict(system.get('os'))
     cpu_data = hardware.get('cpu') or {}
@@ -1658,7 +1659,21 @@ def record_collection(machine, collection_type: str, payload: dict) -> Inventory
     if disk_items:
         data['disks'] = _normalize_disk_rows(disk_items)
     software_items = _software_rows(software)
-    if software_items:
+    software_state = states.get('software')
+    if not software_state and isinstance(software, dict):
+        software_state = software.get('collection_status') or software.get('status')
+    software_state = str(software_state or '').strip().lower()
+    software_state_is_explicit = bool(software_state)
+    if not software_state:
+        software_state = 'available' if collection_type == 'software' or software_items else 'unknown'
+    # Older agents do not report section_states for software. Keep their
+    # non-empty inventory behavior, but never replace a known-good projection
+    # with an explicitly failed/unknown/partial result from a newer contract.
+    software_inventory_available = (
+        software_state == 'available'
+        or (not software_state_is_explicit and bool(software_items))
+    )
+    if software_inventory_available:
         data['installed_software'] = software_items
     if security:
         data['defender_status'] = _defender_status_from_security(security) or data['defender_status']
@@ -1673,7 +1688,6 @@ def record_collection(machine, collection_type: str, payload: dict) -> Inventory
     collections['scheduled_inventory' if scheduled else collection_type] = payload
     collected_at = payload.get('collected_at')
     observations = dict(raw_payload.get('inventory_observations') or {})
-    states = _as_dict(payload.get('section_states'))
     for name, incoming in (('system', system), ('hardware', hardware), ('network', network)):
         if not incoming and name not in states:
             continue
@@ -1698,6 +1712,18 @@ def record_collection(machine, collection_type: str, payload: dict) -> Inventory
         else:
             collections.pop(name, None)
         observations[name] = observation
+    if (collection_type == 'software' or 'software' in states or
+            collection_type == 'full_inventory' and bool(software_items) or
+            isinstance(software, dict) and ('collection_status' in software or 'status' in software)):
+        software_observation = {
+            **_as_dict(observations.get('software')),
+            'status': software_state,
+            'last_attempt_at': collected_at,
+            'source': 'agent:software',
+        }
+        if software_inventory_available:
+            software_observation['last_success_at'] = collected_at
+        observations['software'] = software_observation
     for name in ('hardware_details', 'cpu', 'baseboard', 'memory', 'battery', 'physical_disks', 'disk'):
         if name in states:
             observations[name] = {**_as_dict(observations.get(name)), 'status': states[name],
@@ -1711,7 +1737,7 @@ def record_collection(machine, collection_type: str, payload: dict) -> Inventory
                 'disks': disk_items,
                 'collected_at': collected_at,
             }
-        if software_items:
+        if software_inventory_available:
             collections['software'] = {
                 'installed_software': software_items,
                 'collected_at': collected_at,
