@@ -42,8 +42,11 @@ Não foi feita deduplicação de `InventorySnapshot`: `raw_payload` é lido por 
 O comando `manage.py report_database_growth --hours 24` emite uma linha JSON `nightowl.database_growth.v1` contendo:
 
 - volume por categoria e tipo de `AuditEvent`;
-- snapshots por fonte (`heartbeat`, `collection` ou `unknown`);
+- contagem total de snapshots recebidos na janela;
 - tamanho total, heap, índices e TOAST, além das estimativas de linhas vivas/mortas para as duas tabelas (quando executado em PostgreSQL).
+- duração observada de cada consulta.
+
+Cada SQL fica protegido por `statement_timeout` PostgreSQL, padrão de 5 segundos e intervalo configurável validado de 100 a 30.000 ms. A consulta de snapshots usa somente `received_at` e `COUNT(*)`; não extrai `snapshot_source` nem percorre `raw_payload`, evitando detoast/descompressão JSONB na rotina diária. As queries de eventos usam o índice temporal e agregam por `event_type`. O output mede cada consulta, e a primeira execução manual deve ser observada antes de habilitar a unit diária. Em SQLite, o relatório de tamanho por relação não está disponível.
 
 Foram adicionadas units systemd de serviço e timer diários para encaminhar a linha ao journal. São apenas artefatos versionados: **não foram instalados nem habilitados em produção**. O relatório não lê os payloads completos, não contém identidade de endpoint e usa janela de no máximo sete dias.
 

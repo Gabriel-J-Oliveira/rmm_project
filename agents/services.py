@@ -1660,12 +1660,14 @@ def record_collection(machine, collection_type: str, payload: dict) -> Inventory
         data['disks'] = _normalize_disk_rows(disk_items)
     software_items = _software_rows(software)
     software_state = states.get('software')
+    if not software_state and collection_type == 'software':
+        software_state = payload.get('collection_status') or payload.get('status')
     if not software_state and isinstance(software, dict):
         software_state = software.get('collection_status') or software.get('status')
     software_state = str(software_state or '').strip().lower()
     software_state_is_explicit = bool(software_state)
     if not software_state:
-        software_state = 'available' if collection_type == 'software' or software_items else 'unknown'
+        software_state = 'available' if software_items else 'unknown'
     # Older agents do not report section_states for software. Keep their
     # non-empty inventory behavior, but never replace a known-good projection
     # with an explicitly failed/unknown/partial result from a newer contract.
@@ -1685,7 +1687,14 @@ def record_collection(machine, collection_type: str, payload: dict) -> Inventory
         collections['winrm'] = {'data': winrm, 'received_at': timezone.now().isoformat()}
     previous_collections = dict(collections)
     scheduled = payload.get('collection_scope') == 'scheduled'
-    collections['scheduled_inventory' if scheduled else collection_type] = payload
+    if collection_type == 'software':
+        # Keep the current attempt separately from the last complete evidence.
+        # Several readers treat collections.software as the usable inventory.
+        attempts = dict(raw_payload.get('collection_attempts') or {})
+        attempts['software'] = payload
+        raw_payload['collection_attempts'] = attempts
+    else:
+        collections['scheduled_inventory' if scheduled else collection_type] = payload
     collected_at = payload.get('collected_at')
     observations = dict(raw_payload.get('inventory_observations') or {})
     for name, incoming in (('system', system), ('hardware', hardware), ('network', network)):
@@ -1744,6 +1753,8 @@ def record_collection(machine, collection_type: str, payload: dict) -> Inventory
             }
         if security:
             collections['security'] = {**security, 'collected_at': security.get('collected_at') or collected_at}
+    elif collection_type == 'software' and software_inventory_available:
+        collections['software'] = payload
     if patches:
         collections['patches'] = patches
     raw_payload['collections'] = collections

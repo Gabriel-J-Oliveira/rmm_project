@@ -1,11 +1,10 @@
 import json
+import time
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db import connection
-from django.db.models import CharField, Count, Value
-from django.db.models.functions import Coalesce
-from django.db.models.fields.json import KeyTextTransform
+from django.db import connection, transaction
+from django.db.models import Count
 from django.utils import timezone
 
 from agents.models import AuditEvent, InventorySnapshot
@@ -16,20 +15,32 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument('--hours', type=int, default=24, help='Rolling observation window (1-168 hours).')
+        parser.add_argument('--statement-timeout-ms', type=int, default=5000,
+                            help='Per-statement database timeout (100-30000 ms).')
 
     def handle(self, *args, **options):
         hours = options['hours']
         if not 1 <= hours <= 168:
             raise CommandError('--hours must be between 1 and 168.')
+        timeout_ms = options['statement_timeout_ms']
+        if not 100 <= timeout_ms <= 30000:
+            raise CommandError('--statement-timeout-ms must be between 100 and 30000.')
 
         sampled_at = timezone.now()
         window_start = sampled_at - timedelta(hours=hours)
-        audit_counts = list(AuditEvent.objects.filter(created_at__gte=window_start)
-            .order_by().values('event_type').annotate(events=Count('pk')).order_by('event_type'))
-        snapshot_counts = list(InventorySnapshot.objects.filter(received_at__gte=window_start)
-            .annotate(source=Coalesce(KeyTextTransform('snapshot_source', 'raw_payload'), Value('unknown'),
-                                      output_field=CharField()))
-            .order_by().values('source').annotate(snapshots=Count('pk')).order_by('source'))
+        durations = {}
+        with transaction.atomic():
+            self._set_statement_timeout(timeout_ms)
+            started = time.perf_counter()
+            audit_counts = list(AuditEvent.objects.filter(created_at__gte=window_start)
+                .order_by().values('event_type').annotate(events=Count('pk')).order_by('event_type'))
+            durations['audit_events'] = round((time.perf_counter() - started) * 1000, 2)
+            started = time.perf_counter()
+            snapshot_count = InventorySnapshot.objects.filter(received_at__gte=window_start).count()
+            durations['inventory_snapshots'] = round((time.perf_counter() - started) * 1000, 2)
+            started = time.perf_counter()
+            storage_bytes = self._storage_bytes()
+            durations['relation_sizes'] = round((time.perf_counter() - started) * 1000, 2)
 
         event_categories = {}
         for row in audit_counts:
@@ -45,12 +56,19 @@ class Command(BaseCommand):
                 'by_category': dict(sorted(event_categories.items())),
                 'by_type': {row['event_type']: row['events'] for row in audit_counts},
             },
-            'inventory_snapshots': {
-                'by_source': {row['source']: row['snapshots'] for row in snapshot_counts},
-            },
-            'storage_bytes': self._storage_bytes(),
+            'inventory_snapshots': {'total': snapshot_count},
+            'storage_bytes': storage_bytes,
+            'query_durations_ms': durations,
+            'statement_timeout_ms': timeout_ms,
         }
         self.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(',', ':'), sort_keys=True))
+
+    @staticmethod
+    def _set_statement_timeout(timeout_ms):
+        if connection.vendor != 'postgresql':
+            return
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT set_config('statement_timeout', %s, true)", [f'{timeout_ms}ms'])
 
     @staticmethod
     def _storage_bytes():

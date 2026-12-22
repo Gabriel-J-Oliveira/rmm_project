@@ -182,6 +182,64 @@ class LightweightHeartbeatTests(TestCase):
         self.assertEqual(observation['last_attempt_at'], attempted_at)
         self.assertEqual(observation['last_success_at'], original.raw_payload['collections']['software']['collected_at'])
 
+    def test_standalone_software_attempts_keep_last_complete_collection_and_avoid_false_deltas(self):
+        complete = record_collection(self.machine, 'full_inventory', self.collection)
+        from agents.change_detection import detect_snapshot_changes
+
+        cases = (
+            ('partial', [{'name': 'Partial-only app', 'version': '2'}]),
+            ('failed', [{'name': 'Failed-only app', 'version': '3'}]),
+            ('unknown', [{'name': 'Unknown-only app', 'version': '4'}]),
+        )
+        for state, rows in cases:
+            with self.subTest(state=state):
+                attempted_at = timezone.now().isoformat()
+                current = record_collection(self.machine, 'software', {
+                    'collected_at': attempted_at,
+                    'collection_status': state,
+                    'installed_software': rows,
+                })
+                current.refresh_from_db()
+                current_collection = current.raw_payload['collections']['software']
+                self.assertEqual(current.installed_software, complete.installed_software)
+                self.assertEqual(current_collection['installed_software'], complete.installed_software)
+                self.assertEqual(current.raw_payload['collection_attempts']['software']['installed_software'], rows)
+                self.assertEqual(current.raw_payload['inventory_observations']['software']['status'], state)
+                software_deltas = [change for change in detect_snapshot_changes(complete, current)
+                                   if change['event_type'] in {'software.installed', 'software.removed'}]
+                self.assertEqual(software_deltas, [])
+
+    def test_standalone_empty_software_without_explicit_state_does_not_clear_projection(self):
+        complete = record_collection(self.machine, 'full_inventory', self.collection)
+
+        current = record_collection(self.machine, 'software', {
+            'collected_at': timezone.now().isoformat(),
+            'installed_software': [],
+        })
+
+        self.assertEqual(current.installed_software, complete.installed_software)
+        self.assertEqual(current.raw_payload['collections']['software']['installed_software'],
+                         complete.installed_software)
+        self.assertEqual(current.raw_payload['collection_attempts']['software']['installed_software'], [])
+        self.assertEqual(current.raw_payload['inventory_observations']['software']['status'], 'unknown')
+        from agents.change_detection import detect_snapshot_changes
+        software_deltas = [change for change in detect_snapshot_changes(complete, current)
+                           if change['event_type'] in {'software.installed', 'software.removed'}]
+        self.assertEqual(software_deltas, [])
+
+    def test_standalone_explicit_complete_empty_software_clears_projection(self):
+        record_collection(self.machine, 'full_inventory', self.collection)
+
+        current = record_collection(self.machine, 'software', {
+            'collected_at': timezone.now().isoformat(),
+            'collection_status': 'available',
+            'installed_software': [],
+        })
+
+        self.assertEqual(current.installed_software, [])
+        self.assertEqual(current.raw_payload['collections']['software']['installed_software'], [])
+        self.assertEqual(current.raw_payload['inventory_observations']['software']['status'], 'available')
+
     def test_explicit_complete_empty_software_inventory_clears_projection(self):
         record_collection(self.machine, 'full_inventory', self.collection)
 
