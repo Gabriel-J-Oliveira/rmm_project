@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Diagnostics;
+using NightOwl.Agent.Updater;
 using NightOwl.Agent.Shared;
 using NightOwl.Agent.Windows.Jobs;
 using NightOwl.Agent.Windows.Models;
@@ -114,6 +115,7 @@ try
     TestFullAutomaticRollback();
     TestRunnerCopyAndLifetimeLock();
     TestRunnerCleanupFailures();
+    TestPeriodicAgentServiceHealthCheck();
     TestTrayLifecycleSourceMarkers();
 
     Console.WriteLine("NightOwl updater version decision tests passed.");
@@ -1072,6 +1074,10 @@ static void TestTrayLifecycleSourceMarkers()
     string sourcePath = Path.Combine(repo, "NightOwl.Agent.Updater", "Program.cs");
     string source = File.ReadAllText(sourcePath);
     Require(source.Contains("EnsureTrayLifecycleAfterUpdate(installPath)", StringComparison.Ordinal), "Updater should validate Tray lifecycle after update and rollback.");
+    Require(source.Contains("EnsureHealthcheckTask(installPath)", StringComparison.Ordinal)
+        && source.Contains("NightOwl Agent Healthcheck", StringComparison.Ordinal)
+        && source.Contains("healthcheck --json-output --quiet", StringComparison.Ordinal),
+        "Updater must reconcile the periodic healthcheck task after a completed update or rollback.");
     Require(source.Contains("Start-ScheduledTask -TaskName 'NightOwl Agent Tray'", StringComparison.Ordinal), "Updater should start Tray through the scheduled task bridge.");
     Require(source.Contains("tray.task.created", StringComparison.Ordinal), "Updater should log Tray task creation.");
     Require(source.Contains("tray.task.validated", StringComparison.Ordinal), "Updater should log Tray task validation.");
@@ -1080,6 +1086,36 @@ static void TestTrayLifecycleSourceMarkers()
     Require(source.Contains("tray.start.deferred", StringComparison.Ordinal), "Updater should defer Tray start when no interactive session exists.");
     Require(source.Contains("no_interactive_session", StringComparison.Ordinal), "Updater should distinguish no interactive session from failure.");
     Require(!source.Contains("FileName = tray", StringComparison.Ordinal), "Updater must not launch Tray UI directly from service/session 0.");
+}
+
+static void TestPeriodicAgentServiceHealthCheck()
+{
+    FakeAgentServiceControl running = new() { CurrentState = "Running" };
+    AgentServiceHealthResult healthy = AgentServiceHealthCheck.Run(updateInProgress: false, running);
+    Require(healthy.Status == AgentServiceHealthStatus.Healthy && healthy.ServiceRunning && running.StartCalls == 0,
+        "A running service should be observed without being restarted.");
+
+    FakeAgentServiceControl stopped = new() { CurrentState = "Stopped", WaitResult = true };
+    AgentServiceHealthResult recovered = AgentServiceHealthCheck.Run(updateInProgress: false, stopped);
+    Require(recovered.Status == AgentServiceHealthStatus.Started && recovered.ServiceRunning && stopped.StartCalls == 1,
+        "A stopped service should be started once and report only local service state.");
+
+    FakeAgentServiceControl update = new() { CurrentState = "Stopped" };
+    AgentServiceHealthResult deferred = AgentServiceHealthCheck.Run(updateInProgress: true, update);
+    Require(deferred.Status == AgentServiceHealthStatus.UpdateInProgress && update.StartCalls == 0,
+        "An update in progress must prevent healthcheck service start.");
+
+    FakeAgentServiceControl disabled = new() { CurrentState = "Stopped", Disabled = true };
+    Require(AgentServiceHealthCheck.Run(false, disabled).Status == AgentServiceHealthStatus.ServiceDisabled
+        && disabled.StartCalls == 0, "A service disabled by policy must not be enabled or started.");
+
+    FakeAgentServiceControl mismatched = new() { CurrentState = "Stopped", ExpectedBinary = false };
+    Require(AgentServiceHealthCheck.Run(false, mismatched).Status == AgentServiceHealthStatus.ServiceBindingMismatch
+        && mismatched.StartCalls == 0, "A service bound to an unexpected executable must not be started.");
+
+    FakeAgentServiceControl timeout = new() { CurrentState = "Stopped", WaitResult = false };
+    Require(AgentServiceHealthCheck.Run(false, timeout).Status == AgentServiceHealthStatus.StartFailed
+        && timeout.StartCalls == 1, "A start timeout must be reported, not treated as healthy.");
 }
 
 static string FindRepoRoot()
@@ -1107,6 +1143,21 @@ static Exception ExpectThrows(Action action)
         return ex;
     }
     throw new InvalidOperationException("Expected action to throw.");
+}
+
+internal sealed class FakeAgentServiceControl : IAgentServiceControl
+{
+    public bool IsInstalled { get; init; } = true;
+    public bool Disabled { get; init; }
+    public bool ExpectedBinary { get; init; } = true;
+    public string CurrentState { get; init; } = "Stopped";
+    public bool WaitResult { get; init; }
+    public int StartCalls { get; private set; }
+    public bool IsDisabled => Disabled;
+    public bool IsExpectedBinary => ExpectedBinary;
+    public string State => CurrentState;
+    public void Start() => StartCalls++;
+    public bool WaitUntilRunning(TimeSpan timeout) => WaitResult;
 }
 
 internal sealed class TempTree : IDisposable

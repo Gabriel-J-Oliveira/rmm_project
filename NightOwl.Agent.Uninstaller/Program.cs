@@ -239,6 +239,7 @@ public static class Program
             CheckNoReparse(shortcut);
 
             RemoveVerifiedTask("NightOwl Agent Tray");
+            RemoveVerifiedTask("NightOwl Agent Healthcheck");
             if (StrictServiceExists(NightOwlPaths.ServiceName))
             {
                 using (ServiceController service = new(NightOwlPaths.ServiceName))

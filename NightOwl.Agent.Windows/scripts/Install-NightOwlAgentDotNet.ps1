@@ -1750,6 +1750,59 @@ function Install-OrUpdateTrayTask([string]$TrayExePath) {
     }
 }
 
+function Install-OrUpdateHealthcheckTask([string]$UpdaterExePath) {
+    if (-not (Test-Path -LiteralPath $UpdaterExePath -PathType Leaf)) {
+        Write-InstallLog "healthcheck.task.skipped" "Updater ausente; tarefa de healthcheck nao criada." @{ reason = "updater_missing" }
+        throw "INSTALL_UPDATER_BINARY_MISSING: NightOwl.Agent.Updater.exe ausente."
+    }
+
+    $taskName = "NightOwl Agent Healthcheck"
+    $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    $fullUpdaterPath = [System.IO.Path]::GetFullPath($UpdaterExePath)
+    $escapedExe = [System.Security.SecurityElement]::Escape($fullUpdaterPath)
+    $escapedWorkingDirectory = [System.Security.SecurityElement]::Escape([System.IO.Path]::GetDirectoryName($fullUpdaterPath))
+    $startBoundary = (Get-Date).AddMinutes(5).ToString("yyyy-MM-ddTHH:mm:ss")
+    $taskXml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>NightOwl local agent service healthcheck and bounded recovery.</Description></RegistrationInfo>
+  <Triggers>
+    <BootTrigger><Enabled>true</Enabled><Delay>PT2M</Delay></BootTrigger>
+    <TimeTrigger><StartBoundary>$startBoundary</StartBoundary><Enabled>true</Enabled><Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></TimeTrigger>
+  </Triggers>
+  <Principals><Principal id="System"><UserId>S-1-5-18</UserId><LogonType>ServiceAccount</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled><Hidden>true</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT2M</ExecutionTimeLimit><Priority>7</Priority>
+  </Settings>
+  <Actions Context="System"><Exec><Command>$escapedExe</Command><Arguments>healthcheck --json-output --quiet</Arguments><WorkingDirectory>$escapedWorkingDirectory</WorkingDirectory></Exec></Actions>
+</Task>
+"@
+
+    try {
+        Register-ScheduledTask -TaskName $taskName -Xml $taskXml -Force | Out-Null
+        $eventType = if ($existingTask) { "healthcheck.task.updated" } else { "healthcheck.task.created" }
+        Write-InstallLog $eventType "Tarefa periodica de healthcheck local configurada." @{
+            task_name = $taskName
+            interval_minutes = 5
+            boot_delay_minutes = 2
+            principal_sid = "S-1-5-18"
+            config_migration_version = 9
+        }
+        Add-ReportAction $eventType @{ task_name = $taskName; interval_minutes = 5; principal_sid = "S-1-5-18" }
+    }
+    catch {
+        Write-InstallLog "healthcheck.task.failed" "Falha ao configurar tarefa periodica de healthcheck." @{
+            task_name = $taskName
+            error_type = $_.Exception.GetType().Name
+        } "error"
+        throw "INSTALL_HEALTHCHECK_TASK_FAILED: $($_.Exception.GetType().Name)"
+    }
+}
+
 function Test-InteractiveUserSessionPresent {
     try {
         $explorer = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -gt 0 })
@@ -2262,6 +2315,7 @@ elseif ($KeepPowerShellAgent) {
 
 if ($InstallAsService) {
     Install-OrUpdateService -Name $ServiceName -Display $DisplayName -ExePath $exePath
+    Install-OrUpdateHealthcheckTask -UpdaterExePath (Join-Path $InstallPath "NightOwl.Agent.Updater.exe")
     Write-Step "OK" "Servico instalado"
     if ($StartService) {
         Start-Service -Name $ServiceName
