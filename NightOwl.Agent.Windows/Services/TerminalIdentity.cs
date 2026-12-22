@@ -40,11 +40,6 @@ public sealed class TerminalIdentity : IDisposable
         }
         catch { token.Dispose(); throw; }
     }
-    public static bool ServiceGateOpen(AgentConfig config)
-    {
-        using var caller = System.Security.Principal.WindowsIdentity.GetCurrent();
-        return !caller.IsSystem || config.TerminalServiceConsentHomologated;
-    }
     public static TerminalIdentityPolicy Policy(AgentConfig c) => new()
     {
         MachineId = c.MachineId, TerminalConPtyEnabled = c.TerminalConPtyEnabled,
@@ -53,7 +48,8 @@ public sealed class TerminalIdentity : IDisposable
         TerminalAuthorizedUserSid = c.TerminalAuthorizedUserSid, TerminalWindowsSessionId = c.TerminalWindowsSessionId,
         TerminalShell = c.TerminalShell
     };
-    public static TerminalIdentity Acquire(AgentConfig c, TerminalAuthorization a) => new(TerminalUserIdentity.Acquire(Policy(c), a));
+    public static TerminalIdentity Acquire(AgentConfig c, TerminalAuthorization a, TerminalTokenFacts? approvedIdentity = null) =>
+        new(TerminalUserIdentity.Acquire(Policy(c), a, approvedIdentity));
     public static void ValidateFacts(TerminalTokenFacts f, AgentConfig c) => TerminalUserIdentity.ValidateFacts(f, Policy(c));
     public static TerminalTokenFacts CurrentFacts() => TerminalUserIdentity.CurrentFacts();
     public static TerminalTokenFacts Inspect(SafeAccessTokenHandle t) => TerminalUserIdentity.Inspect(t);

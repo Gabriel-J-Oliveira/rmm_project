@@ -9,7 +9,7 @@ namespace NightOwl.Agent.Windows.Services;
 
 public sealed class ConfigService
 {
-    internal const int CurrentConfigMigrationVersion = 7;
+    internal const int CurrentConfigMigrationVersion = 9;
     private const string UpdateTrustedReleaseKeysJobType = "update_trusted_release_keys";
     private const string UninstallAgentJobType = "uninstall_agent";
     private const string RepairAgentJobType = "repair_agent";
@@ -219,12 +219,55 @@ public sealed class ConfigService
             // is administrator policy and must not be widened during upgrade or reinstall.
             workingVersion = 7;
         }
+        if (workingVersion < 9)
+        {
+            // RC49.5+ exposes the centrally authorized operational catalog by default.
+            // The backend still authorizes every request; the agent retains protected-service checks.
+            config.OperationalActionsEnabled = true;
+            config.AllowedJobTypes ??= new List<string>();
+            AddDefault(config.AllowedJobTypes, "operational_action", addedAllowedJobTypes);
+            AddDefault(config.AllowedJobTypes, "collect_services", addedAllowedJobTypes);
+            config.AllowedOperationalActions = new List<string>
+            {
+                "flush_dns", "query_service", "run_approved_script", "start_service", "stop_service",
+                "restart_service", "gpupdate", "windows_update_install", "disk_cleanup",
+                "windows_restart", "printer_profile_operation"
+            };
+            config.WindowsUpdateInstallEnabled = true;
+            config.ApprovedScriptsEnabled = true;
+            config.AllowedScriptVersions = new List<string>
+            {
+                "environment_diagnostic:1", "connectivity_dns:1", "connectivity_dns:2",
+                "domain_secure_channel:1", "domain_secure_channel:2", "printer_spooler:1",
+                "printer_spooler:2", "storage_diagnostic:1", "storage_diagnostic:2"
+            };
+            config.AdministrativeActionsEnabled = true;
+            config.AllowComputerPolicyRefresh = true;
+            config.AllowedServiceOperations = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            config.RemoteTerminalTransportEnabled = true;
+            config.TerminalAdministrativeAuthenticationEnabled = true;
+            config.TerminalConPtyEnabled = true;
+            // Consent is bound at each request to the current interactive Windows logon.
+            config.TerminalServiceConsentHomologated = true;
+            config.TerminalAuthorizedUserSid = "";
+            config.TerminalWindowsSessionId = null;
+            workingVersion = 9;
+        }
         config.ConfigMigrationVersion = Math.Max(workingVersion, CurrentConfigMigrationVersion);
         return new ConfigMigrationResult(
             Applied: fromVersion < config.ConfigMigrationVersion || addedAllowedJobTypes.Count > 0,
             FromVersion: fromVersion,
             ToVersion: config.ConfigMigrationVersion,
             AddedAllowedJobTypes: addedAllowedJobTypes);
+    }
+
+    private static void AddDefault(List<string> values, string value, List<string> added)
+    {
+        if (!values.Contains(value, StringComparer.OrdinalIgnoreCase))
+        {
+            values.Add(value);
+            added.Add(value);
+        }
     }
 
     private static List<string> NormalizeAllowedJobTypes(List<string>? allowedJobTypes)

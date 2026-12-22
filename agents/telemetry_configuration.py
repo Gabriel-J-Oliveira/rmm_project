@@ -45,7 +45,8 @@ def validate_completion(job, result):
             or result.get('machine_id') != job.endpoint.machine_id):
         raise ValueError('Telemetry confirmation mismatch.')
     effective = validate_configuration(result.get('effective'))
-    if effective != validate_configuration(job.payload):
+    from .lifecycle_jobs import job_contract_parameters
+    if effective != validate_configuration(job_contract_parameters(job)):
         raise ValueError('Telemetry effective configuration mismatch.')
     applied = parse_datetime(str(result.get('applied_at') or ''))
     if applied is None or applied.tzinfo is None:

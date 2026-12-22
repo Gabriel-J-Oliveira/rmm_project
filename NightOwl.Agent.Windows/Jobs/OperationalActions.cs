@@ -97,13 +97,14 @@ public sealed class OperationalActions
             !version.TryGetInt32(out int v) || !p.TryGetProperty("parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException("invalid_action_envelope");
         string action = id.GetString()!;
+        bool policyAction = hasPolicyContext;
         if (hasPolicyContext && action is not ("windows_update_install" or "disk_cleanup" or "windows_restart" or "run_approved_script"))
             throw new InvalidOperationException("invalid_action_envelope");
         if (hasRestartContext && action != "windows_restart")
             throw new InvalidOperationException("invalid_action_envelope");
         if (!Catalog.TryGetValue(action, out var definition)) throw new InvalidOperationException("unknown_action");
         if (v != definition.Version) throw new InvalidOperationException("unsupported_action_version");
-        if (!config.OperationalActionsEnabled || !config.AllowedOperationalActions.Contains(action, StringComparer.Ordinal))
+        if (policyAction && (!config.OperationalActionsEnabled || !config.AllowedOperationalActions.Contains(action, StringComparer.Ordinal)))
             throw new InvalidOperationException("action_not_authorized");
         if (action == "windows_update_install" && !config.WindowsUpdateInstallEnabled)
             throw new InvalidOperationException("windows_update_install_disabled");
@@ -200,18 +201,22 @@ public sealed class OperationalActions
         value.TryGetProperty(name, out JsonElement field) && field.ValueKind == JsonValueKind.String
             ? field.GetString()! : throw new InvalidOperationException("printer_operation_invalid");
 
-    public static IEnumerable<string> Capabilities(AgentConfig config) =>
-        config.OperationalActionsEnabled && config.AllowedJobTypes.Contains("operational_action", StringComparer.Ordinal)
-            ? Catalog.Values.Where(x => config.AllowedOperationalActions.Contains(x.Id, StringComparer.Ordinal) &&
-                    (x.Id != "run_approved_script" || ApprovedScripts.Capabilities(config).Any()))
-                .Where(x => !AdministrativeActions.Contains(x.Id) || AdministrativeActions.CanAdvertise(config, x.Id))
-                .Where(x => x.Id != "printer_profile_operation" || PrinterProfileOperationAgent.CanAdvertise(config))
-                .Select(x => x.Id == "windows_update_install" ? "windows_update_install:1"
-                    : x.Id == "disk_cleanup" ? "disk_cleanup:1"
-                    : x.Id == "windows_restart" ? "windows_restart:1" : $"operational_action:{x.Id}:{x.Version}")
-                .Where(capability => capability != "windows_update_install:1" || config.WindowsUpdateInstallEnabled)
-                .Concat(config.AllowedOperationalActions.Contains("run_approved_script", StringComparer.Ordinal)
-                    ? ApprovedScripts.Capabilities(config) : Array.Empty<string>()) : Array.Empty<string>();
+    public static IEnumerable<string> Capabilities(AgentConfig config)
+    {
+        if (!config.AllowedJobTypes.Contains("operational_action", StringComparer.Ordinal)) return Array.Empty<string>();
+        var manuallyAvailable = new HashSet<string>(StringComparer.Ordinal)
+        { "flush_dns", "query_service", "start_service", "stop_service", "restart_service", "gpupdate", "run_approved_script" };
+        var ids = Catalog.Values.Where(x => manuallyAvailable.Contains(x.Id) ||
+                config.OperationalActionsEnabled && config.AllowedOperationalActions.Contains(x.Id, StringComparer.Ordinal))
+            .Where(x => x.Id != "run_approved_script" || ApprovedScripts.Capabilities(config).Any())
+            .Where(x => !AdministrativeActions.Contains(x.Id) || AdministrativeActions.CanAdvertise(config, x.Id))
+            .Where(x => x.Id != "printer_profile_operation" || PrinterProfileOperationAgent.CanAdvertise(config))
+            .Select(x => x.Id == "windows_update_install" ? "windows_update_install:1"
+                : x.Id == "disk_cleanup" ? "disk_cleanup:1"
+                : x.Id == "windows_restart" ? "windows_restart:1" : $"operational_action:{x.Id}:{x.Version}")
+            .Where(capability => capability != "windows_update_install:1" || config.WindowsUpdateInstallEnabled);
+        return ids.Concat(ApprovedScripts.Capabilities(config));
+    }
 
     public object Execute(AgentConfig config, AgentJobRequest job, CancellationToken ct)
     {

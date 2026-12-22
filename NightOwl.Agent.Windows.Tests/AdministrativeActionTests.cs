@@ -37,17 +37,25 @@ internal static class AdministrativeActionTests
         {
             AgentConfig config = Config(root);
             JobExecutionPolicy policy = new(new JobStore(config.JobsPath));
-            Check(!policy.Prepare(config, Job()).ShouldExecute && !OperationalActions.Capabilities(config).Any(), "Administrative default is enabled");
-            config.AdministrativeActionsEnabled = true;
-            Check(!policy.Prepare(config, Job()).ShouldExecute && !policy.Prepare(config, Job("gpupdate")).ShouldExecute, "Resource allowlist bypass");
-            config.AllowedServiceOperations["AcmePilotService"] = new() { "start_service", "stop_service", "restart_service" };
-            config.AllowComputerPolicyRefresh = true;
-            Check(OperationalActions.Capabilities(config).Count() == 4, "Blocked accounts advertised");
+            Check(policy.Prepare(config, Job()).ShouldExecute && policy.Prepare(config, Job("gpupdate")).ShouldExecute,
+                "Manual homologated actions remained blocked by local pilot settings.");
+            Check(OperationalActions.Capabilities(config).Contains("operational_action:start_service:1") &&
+                OperationalActions.Capabilities(config).Contains("operational_action:gpupdate:1") &&
+                !OperationalActions.Capabilities(config).Any(x => x.Contains("local_user", StringComparison.Ordinal)),
+                "Manual service/GPUpdate capabilities or protected-account exclusions are incorrect.");
             foreach (string name in new[] { "WinDefend", "EventLog", "RpcSs", "WinRM", "SamSs", "gpsvc", "NightOwlAgentDotNet", "svc;whoami", "../svc", "*" })
             {
                 config.AllowedServiceOperations[name] = new() { "stop_service" };
                 Check(!policy.Prepare(config, Job("stop_service", new { service_name = name })).ShouldExecute, "Protected service allowed");
             }
+            config.AllowedServiceOperations.Clear();
+            config.AllowedServiceOperations["*"] = new() { "start_service", "stop_service", "restart_service" };
+            Check(AdministrativeActions.CanAdvertise(config, "start_service") &&
+                policy.Prepare(config, Job("start_service", new { service_name = "Spooler" })).ShouldExecute,
+                "Default non-critical service scope did not authorize a valid service.");
+            foreach (string protectedName in new[] { "EventLog", "WinDefend", "WinRM", "NightOwlAgentDotNet" })
+                Check(!policy.Prepare(config, Job("stop_service", new { service_name = protectedName })).ShouldExecute,
+                    "Wildcard scope bypassed a protected-service guard.");
             Check(!policy.Prepare(config, Job("gpupdate", new { command = "whoami" })).ShouldExecute, "Command accepted");
             string sid = "S-1-5-21-1-2-3-1001", secret = Guid.NewGuid().ToString();
             foreach (var account in new[] { Job("create_local_user", new { user_name = "nw_help", secret_reference = secret }),

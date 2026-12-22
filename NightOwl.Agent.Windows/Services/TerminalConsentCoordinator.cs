@@ -19,7 +19,7 @@ public sealed class TerminalConsentCoordinator(AgentApiClient api, JsonlLogger l
             value.GetProperty("endpoint_name").GetString()!, new Uri(config.ServerBaseUrl).GetLeftPart(UriPartial.Authority), deadline);
     }
 
-    public async Task<bool> RequestAsync(AgentConfig config, JsonElement value, CancellationToken ct)
+    public async Task<TerminalTokenFacts?> RequestAsync(AgentConfig config, JsonElement value, CancellationToken ct)
     {
         Guid? correlation = TrySessionId(value);
         TerminalConsentRequest request;
@@ -48,6 +48,7 @@ public sealed class TerminalConsentCoordinator(AgentApiClient api, JsonlLogger l
             throw;
         }
         bool approved = false;
+        TerminalTokenFacts? approvedIdentity = null;
         try
         {
             long checkedAt = Stopwatch.GetTimestamp();
@@ -67,11 +68,14 @@ public sealed class TerminalConsentCoordinator(AgentApiClient api, JsonlLogger l
                         decision.Decision, null, ct);
                     using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     budget.CancelAfter(TimeSpan.FromSeconds(5));
-                    await api.TerminalConsentAsync(config, request.Authorization.SessionId, decision.Decision, decision.Identity, budget.Token);
+                    string acceptedDecision = decision.Decision == "approved" && decision.Identity is null ? "denied" : decision.Decision;
+                    await api.TerminalConsentAsync(config, request.Authorization.SessionId, acceptedDecision,
+                        acceptedDecision == "approved" ? decision.Identity : null, budget.Token);
                     await LogAsync("terminal.consent.decision_submitted", request.Authorization.SessionId, config,
-                        decision.Decision, null, ct);
-                    approved = decision.Decision == "approved";
-                    return approved;
+                        acceptedDecision, null, ct);
+                    approved = acceptedDecision == "approved";
+                    approvedIdentity = approved ? decision.Identity : null;
+                    return approvedIdentity;
                 }
                 if (Stopwatch.GetElapsedTime(checkedAt).TotalSeconds >= 5)
                 {
@@ -83,7 +87,7 @@ public sealed class TerminalConsentCoordinator(AgentApiClient api, JsonlLogger l
                     {
                         await LogAsync("terminal.consent.poll_no_longer_pending", request.Authorization.SessionId, config,
                             "closed_or_expired", null, ct);
-                        return false;
+                        return null;
                     }
                     await LogAsync("terminal.consent.poll_refreshed", request.Authorization.SessionId, config,
                         "pending", null, ct);
@@ -100,7 +104,7 @@ public sealed class TerminalConsentCoordinator(AgentApiClient api, JsonlLogger l
                 await LogAsync("terminal.consent.expiration_submitted", request.Authorization.SessionId, config,
                     "expired", null, ct);
             }
-            return false;
+            return null;
         }
         finally
         {
@@ -131,10 +135,10 @@ public sealed class TerminalConsentCoordinator(AgentApiClient api, JsonlLogger l
     private static Guid? TrySessionId(JsonElement value) =>
         value.TryGetProperty("session_id", out JsonElement id) && Guid.TryParse(id.GetString(), out Guid parsed) ? parsed : null;
 
-    public static void Clear(Guid? id)
+    public static void Clear(Guid? id, NightOwlPaths? paths = null)
     {
         if (id is null) return;
-        string path = TerminalConsentRequest.PathFor(NightOwlPaths.Current);
+        string path = TerminalConsentRequest.PathFor(paths ?? NightOwlPaths.Current);
         try
         {
             using var document = JsonDocument.Parse(File.ReadAllBytes(path));

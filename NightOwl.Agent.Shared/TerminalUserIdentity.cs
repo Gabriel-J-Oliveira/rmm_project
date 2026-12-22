@@ -41,10 +41,11 @@ public sealed class TerminalUserIdentity : IDisposable
 
     public static void ValidateFacts(TerminalTokenFacts facts, TerminalIdentityPolicy config)
     {
+        bool fixedIdentity = !string.IsNullOrWhiteSpace(config.TerminalAuthorizedUserSid) || config.TerminalWindowsSessionId is not null;
         if (!config.TerminalConPtyEnabled || !config.RemoteTerminalTransportEnabled || config.TerminalShell != "powershell51" ||
-            string.IsNullOrEmpty(config.TerminalAuthorizedUserSid) || config.TerminalWindowsSessionId is null or <= 0 ||
-            facts.Sid != config.TerminalAuthorizedUserSid || facts.SessionId != config.TerminalWindowsSessionId ||
-            facts.Sid is "S-1-5-18" or "S-1-5-19" or "S-1-5-20" || facts.Integrity > 8192 ||
+            fixedIdentity && (string.IsNullOrWhiteSpace(config.TerminalAuthorizedUserSid) || config.TerminalWindowsSessionId is null or <= 0 ||
+                facts.Sid != config.TerminalAuthorizedUserSid || facts.SessionId != config.TerminalWindowsSessionId) ||
+            facts.SessionId <= 0 || facts.Sid is "S-1-5-18" or "S-1-5-19" or "S-1-5-20" || facts.Integrity > 8192 ||
             facts.Elevated || facts.Administrator || !facts.Interactive || facts.DangerousPrivileges)
             throw new InvalidOperationException("terminal_identity_not_authorized");
     }
@@ -102,23 +103,23 @@ public sealed class TerminalUserIdentity : IDisposable
         using (token) return Inspect(token);
     }
 
-    private static TerminalUserIdentity Resolve(TerminalIdentityPolicy config)
+    private static TerminalUserIdentity Resolve(TerminalIdentityPolicy config, TerminalTokenFacts? expected = null)
     {
-        if (!config.TerminalConPtyEnabled || string.IsNullOrEmpty(config.TerminalAuthorizedUserSid) || config.TerminalWindowsSessionId is null or <= 0)
+        if (!config.TerminalConPtyEnabled || !config.RemoteTerminalTransportEnabled)
             throw new InvalidOperationException("terminal_identity_not_authorized");
         TerminalTokenFacts caller = CurrentFacts();
         SafeAccessTokenHandle token;
-        bool same = caller.Sid == config.TerminalAuthorizedUserSid && caller.SessionId == config.TerminalWindowsSessionId;
+        bool fixedIdentity = !string.IsNullOrWhiteSpace(config.TerminalAuthorizedUserSid) || config.TerminalWindowsSessionId is not null;
+        bool same = caller.Sid != "S-1-5-18" && caller.SessionId > 0 &&
+            (!fixedIdentity || caller.Sid == config.TerminalAuthorizedUserSid && caller.SessionId == config.TerminalWindowsSessionId) &&
+            (expected is null || SameLogon(expected, caller));
         if (same)
         {
             if (!OpenProcessToken(GetCurrentProcess(), 0x000B, out token)) throw new InvalidOperationException("terminal_token_unavailable");
         }
-        else if (caller.Sid == "S-1-5-18")
+        else if (caller.Sid == "S-1-5-18" && expected is not null)
         {
-            if (!config.TerminalServiceConsentHomologated) throw new InvalidOperationException("terminal_service_consent_gate");
-            // Only this explicitly configured session. No active-session enumeration,
-            // linked/elevated token, credential logon, or privilege enabling fallback.
-            if (!WTSQueryUserToken((uint)config.TerminalWindowsSessionId.Value, out token))
+            if (!WTSQueryUserToken((uint)expected.SessionId, out token))
                 throw new InvalidOperationException("terminal_delegated_identity_unavailable");
         }
         else throw new InvalidOperationException("terminal_identity_not_authorized");
@@ -126,6 +127,7 @@ public sealed class TerminalUserIdentity : IDisposable
         {
             var facts = Inspect(token);
             ValidateFacts(facts, config);
+            if (expected is not null && !SameLogon(expected, facts)) throw new InvalidOperationException("terminal_identity_changed");
             return new TerminalUserIdentity(token, facts, same);
         }
         catch { token.Dispose(); throw; }
@@ -140,10 +142,11 @@ public sealed class TerminalUserIdentity : IDisposable
             throw new InvalidOperationException("terminal_session_not_authorized");
     }
 
-    public static TerminalUserIdentity Acquire(TerminalIdentityPolicy config, TerminalAuthorization authorization)
+    public static TerminalUserIdentity Acquire(TerminalIdentityPolicy config, TerminalAuthorization authorization,
+        TerminalTokenFacts? approvedIdentity = null)
     {
         ValidateAuthorization(authorization, config);
-        TerminalUserIdentity identity = Resolve(config);
+        TerminalUserIdentity identity = Resolve(config, approvedIdentity);
         try
         {
             WindowsIdentity.RunImpersonated(identity.Token, () =>
@@ -236,23 +239,75 @@ public sealed class TerminalUserIdentity : IDisposable
     public static (string Decision, TerminalTokenFacts? Identity) ReadDecision(TerminalIdentityPolicy policy, TerminalAuthorization auth)
     {
         ValidateAuthorization(auth, policy);
-        using var identity = Resolve(policy);
-        return WindowsIdentity.RunImpersonated(identity.Token, () =>
+        TerminalTokenFacts caller = CurrentFacts();
+        if (caller.Sid != "S-1-5-18")
         {
-            foreach (bool approved in new[] { false, true })
+            using var identity = Resolve(policy);
+            return ReadDecisionForIdentity(identity, policy, auth);
+        }
+
+        var decisions = new List<(string Decision, TerminalTokenFacts? Identity)>();
+        foreach (int sessionId in ActiveInteractiveSessions())
+        {
+            if (!WTSQueryUserToken((uint)sessionId, out var token)) continue;
+            using (token)
             {
-                string path = identity.ConsentPath(auth.SessionId) + (approved ? "" : ".denied");
-                if (!File.Exists(path)) continue;
-                using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                if (file.Length is < 1 or > 4096) throw new InvalidOperationException("terminal_consent_invalid");
-                byte[] data = new byte[(int)file.Length]; file.ReadExactly(data);
-                var consent = JsonSerializer.Deserialize<Consent>(Protect(data, false));
-                if (consent is null || consent.Approved != approved || consent.Authorization != auth || consent.Identity != identity.Facts || consent.Shell != "powershell51")
-                    throw new InvalidOperationException("terminal_consent_invalid");
-                return (approved ? "approved" : "denied", (TerminalTokenFacts?)identity.Facts);
+                try
+                {
+                    TerminalTokenFacts facts = Inspect(token);
+                    ValidateFacts(facts, policy);
+                    using var identity = new TerminalUserIdentity(token, facts, false);
+                    var decision = ReadDecisionForIdentity(identity, policy, auth);
+                    if (decision.Decision != "pending") decisions.Add(decision);
+                }
+                catch (Exception) { /* A disconnected, protected, or otherwise ineligible session cannot approve. */ }
             }
-            return ("pending", (TerminalTokenFacts?)null);
-        });
+        }
+        var approvals = decisions.Where(x => x.Decision == "approved").ToArray();
+        if (approvals.Length == 1) return approvals[0];
+        if (approvals.Length > 1 || decisions.Any(x => x.Decision == "denied")) return ("denied", null);
+        return ("pending", null);
+    }
+
+    private static (string Decision, TerminalTokenFacts? Identity) ReadDecisionForIdentity(TerminalUserIdentity identity,
+        TerminalIdentityPolicy policy, TerminalAuthorization auth) => WindowsIdentity.RunImpersonated(identity.Token, () =>
+    {
+        foreach (bool approved in new[] { false, true })
+        {
+            string path = identity.ConsentPath(auth.SessionId) + (approved ? "" : ".denied");
+            if (!File.Exists(path)) continue;
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (file.Length is < 1 or > 4096) throw new InvalidOperationException("terminal_consent_invalid");
+            byte[] data = new byte[(int)file.Length]; file.ReadExactly(data);
+            byte[] plain = Protect(data, false);
+            try
+            {
+                var consent = JsonSerializer.Deserialize<Consent>(plain);
+                if (consent is null || consent.Approved != approved || consent.Authorization != auth ||
+                    consent.Identity != identity.Facts || consent.Shell != "powershell51")
+                    throw new InvalidOperationException("terminal_consent_invalid");
+            }
+            finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(plain); }
+            return (approved ? "approved" : "denied", approved ? (TerminalTokenFacts?)identity.Facts : null);
+        }
+        return ("pending", (TerminalTokenFacts?)null);
+    });
+
+    private static IReadOnlyList<int> ActiveInteractiveSessions()
+    {
+        if (!WTSEnumerateSessions(0, 0, 1, out nint buffer, out int count)) return Array.Empty<int>();
+        try
+        {
+            int size = Marshal.SizeOf<WtsSessionInfo>();
+            var sessions = new List<int>();
+            for (int index = 0; index < count; index++)
+            {
+                WtsSessionInfo item = Marshal.PtrToStructure<WtsSessionInfo>(buffer + index * size);
+                if (item.State == 0 && item.SessionId > 0) sessions.Add(checked((int)item.SessionId));
+            }
+            return sessions;
+        }
+        finally { WTSFreeMemory(buffer); }
     }
 
     public static void RevokeCurrentUser(TerminalIdentityPolicy policy, Guid sessionId)
@@ -279,9 +334,20 @@ public sealed class TerminalUserIdentity : IDisposable
         }
         finally { Marshal.FreeHGlobal(data); if (result.Data != 0) LocalFree(result.Data); }
     }
-    public void Dispose() => Token.Dispose();
+    public void Dispose()
+    {
+        if (_consumedPath is not null)
+        {
+            try { WindowsIdentity.RunImpersonated(Token, () => File.Delete(_consumedPath)); }
+            catch (Exception) { /* Session teardown is fail-closed even if profile cleanup is unavailable. */ }
+            _consumedPath = null;
+            _consumedHash = null;
+        }
+        Token.Dispose();
+    }
 
     [StructLayout(LayoutKind.Sequential)] private struct Blob { public int Size; public nint Data; }
+    [StructLayout(LayoutKind.Sequential)] private struct WtsSessionInfo { public uint SessionId; public nint WinStationName; public int State; }
     [DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] public static extern bool OpenProcessToken(nint process, uint access, out SafeAccessTokenHandle token);
     [DllImport("kernel32.dll")] private static extern nint GetCurrentProcess();
     [DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int kind, nint info, int length, out int returned);
@@ -289,6 +355,8 @@ public sealed class TerminalUserIdentity : IDisposable
     [DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CheckTokenMembership(SafeAccessTokenHandle token, byte[] sid, [MarshalAs(UnmanagedType.Bool)] out bool member);
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, EntryPoint="LookupPrivilegeNameW")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool LookupPrivilegeName(string? system, ref long luid, StringBuilder name, ref uint size);
     [DllImport("wtsapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool WTSQueryUserToken(uint session, out SafeAccessTokenHandle token);
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "WTSEnumerateSessionsW", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool WTSEnumerateSessions(nint server, int reserved, int version, out nint sessions, out int count);
+    [DllImport("wtsapi32.dll")] private static extern void WTSFreeMemory(nint memory);
     [DllImport("userenv.dll", CharSet = CharSet.Unicode, EntryPoint = "GetUserProfileDirectoryW", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetUserProfileDirectory(SafeAccessTokenHandle token, StringBuilder directory, ref uint size);
     [DllImport("crypt32.dll", CharSet = CharSet.Unicode, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CryptProtectData(ref Blob input, string? description, nint entropy, nint reserved, nint prompt, uint flags, out Blob output);
     [DllImport("crypt32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CryptUnprotectData(ref Blob input, nint description, nint entropy, nint reserved, nint prompt, uint flags, out Blob output);

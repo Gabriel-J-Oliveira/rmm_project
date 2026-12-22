@@ -167,7 +167,6 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
         NIGHTOWL_AGENT_PUBLIC_SERVER_URL='https://nightowl.test',
         NIGHTOWL_AGENT_INSTALLER_URL='https://nightowl.test/downloads/nightowl-agent/Install-NightOwlAgentDotNet.ps1',
         NIGHTOWL_AGENT_HEARTBEAT_URL='https://nightowl.test/api/agent/heartbeat/',
-        NIGHTOWL_TECHNICAL_USERNAMES={'nightowl.tech'},
         AD_AUTH_CONFIG={
             'ENABLED': True,
             'SERVER_URI': 'ldaps://ad.example.local',
@@ -240,7 +239,6 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
         NIGHTOWL_AGENT_PUBLIC_SERVER_URL='https://nightowl.test',
         NIGHTOWL_AGENT_INSTALLER_URL='https://nightowl.test/downloads/nightowl-agent/Install-NightOwlAgentDotNet.ps1',
         NIGHTOWL_AGENT_HEARTBEAT_URL='https://nightowl.test/api/agent/heartbeat/',
-        NIGHTOWL_TECHNICAL_USERNAMES={'nightowl.tech'},
         AD_AUTH_CONFIG={'ENABLED': False},
         EMAIL_HOST='smtp.example.local',
         EMAIL_HOST_PASSWORD='smtp-secret-value-not-printed',
@@ -279,7 +277,6 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
             NIGHTOWL_AGENT_PUBLIC_SERVER_URL='https://nightowl.test',
             NIGHTOWL_AGENT_INSTALLER_URL='https://nightowl.test/downloads/nightowl-agent/Install-NightOwlAgentDotNet.ps1',
             NIGHTOWL_AGENT_HEARTBEAT_URL='https://nightowl.test/api/agent/heartbeat/',
-            NIGHTOWL_TECHNICAL_USERNAMES={'nightowl.tech'},
             AD_AUTH_CONFIG=ad_config,
             EMAIL_HOST='smtp.example.local',
             EMAIL_USE_TLS=True,
@@ -288,7 +285,7 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
 
     def test_security_preflight_strict_passes_for_ldaps(self):
         ad_config = {'ENABLED': True, 'SERVER_URI': 'ldaps://ad.example.local', 'BIND_DN': 'hidden', 'BIND_PASSWORD': 'hidden', 'REQUIRE_TLS': False}
-        with self.secure_strict_settings(ad_config), mock.patch.dict(os.environ, {'NIGHTOWL_TECHNICAL_USERNAMES': 'nightowl.tech'}):
+        with self.secure_strict_settings(ad_config):
             output = self.run_preflight('--strict')
 
         self.assertIn('[PASS] AD TLS provided by LDAPS', output)
@@ -297,7 +294,7 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
 
     def test_security_preflight_strict_passes_for_ldap_starttls(self):
         ad_config = {'ENABLED': True, 'SERVER_URI': 'ldap://ad.example.local', 'BIND_DN': 'hidden', 'BIND_PASSWORD': 'hidden', 'REQUIRE_TLS': True}
-        with self.secure_strict_settings(ad_config), mock.patch.dict(os.environ, {'NIGHTOWL_TECHNICAL_USERNAMES': 'nightowl.tech'}):
+        with self.secure_strict_settings(ad_config):
             output = self.run_preflight('--strict')
 
         self.assertIn('[PASS] AD TLS required', output)
@@ -307,7 +304,7 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
     def test_security_preflight_strict_fails_for_invalid_ad_uri(self):
         ad_config = {'ENABLED': True, 'SERVER_URI': 'ldap://', 'BIND_DN': 'hidden', 'BIND_PASSWORD': 'hidden', 'REQUIRE_TLS': True}
         output = StringIO()
-        with self.secure_strict_settings(ad_config), mock.patch.dict(os.environ, {'NIGHTOWL_TECHNICAL_USERNAMES': 'nightowl.tech'}):
+        with self.secure_strict_settings(ad_config):
             with self.assertRaises(CommandError):
                 call_command('security_preflight', '--strict', stdout=output)
 
@@ -427,28 +424,6 @@ print(json.dumps({"redirect": settings.SECURE_SSL_REDIRECT}))
 
         self.assertIn('[WARN] .env is symbolic link', output)
         self.assertNotIn('super-secret-value', output)
-
-    @override_settings(NIGHTOWL_TECHNICAL_USERNAMES={'gabriel.oliveira'})
-    def test_security_preflight_explicit_default_technical_username_passes(self):
-        with mock.patch.dict(os.environ, {'NIGHTOWL_TECHNICAL_USERNAMES': 'gabriel.oliveira'}):
-            output = self.run_preflight()
-
-        self.assertIn('[PASS] technical usernames configured', output)
-        self.assertNotIn('gabriel.oliveira', output)
-
-    @override_settings(NIGHTOWL_TECHNICAL_USERNAMES={'gabriel.oliveira'})
-    def test_security_preflight_missing_technical_username_env_warns(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            output = self.run_preflight()
-
-        self.assertIn('[WARN] technical usernames not configured', output)
-
-    @override_settings(NIGHTOWL_TECHNICAL_USERNAMES=set())
-    def test_security_preflight_empty_technical_username_env_warns(self):
-        with mock.patch.dict(os.environ, {'NIGHTOWL_TECHNICAL_USERNAMES': ''}):
-            output = self.run_preflight()
-
-        self.assertIn('[WARN] technical usernames not configured', output)
 
     @override_settings(DEBUG=True)
     def test_security_preflight_strict_returns_nonzero_for_fail(self):
@@ -3464,6 +3439,10 @@ Write-Output 'REQUIRED_METADATA_MISSING_FAILED_OK'
 
 class AgentReleasePolicyTests(TestCase):
     def setUp(self):
+        self.operator_permission = Permission.objects.get(
+            content_type__app_label='agents', codename='use_homologated_operations')
+        self.release_operator = get_user_model().objects.create_user('release-policy-operator')
+        self.release_operator.user_permissions.add(self.operator_permission)
         self.token = 'rmm_live_release_test_token'
         self.machine = AgentMachine(
             machine_id='release-machine-001',
@@ -3480,6 +3459,12 @@ class AgentReleasePolicyTests(TestCase):
             public_key_xml='<RSAKeyValue><Modulus>test</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>',
             status=AgentReleaseSigningKey.STATUS_ACTIVE,
         )
+
+    def authorized_portal(self, user):
+        user.user_permissions.add(self.operator_permission)
+        portal = Client()
+        portal.force_login(user)
+        return portal
 
     def release(self, version='0.1.0.7', channel=AgentRelease.CHANNEL_STABLE, rollout=100, **kwargs):
         # Legacy fixtures represent a bundle with matching reported components.
@@ -3525,7 +3510,8 @@ class AgentReleasePolicyTests(TestCase):
     def queue_update_job(self, release, *, source='manual_panel'):
         manual = source == 'manual_panel'
         decision = evaluate_agent_update_policy(
-            self.machine, manual=manual, explicit_release=release, record_evaluation=False,
+            self.machine, manual=manual, explicit_release=release,
+            manual_operator_authorized=manual, record_evaluation=False,
         )
         self.assertTrue(decision.eligible, decision.reason_code)
         payload = build_update_agent_job_payload(
@@ -3533,12 +3519,11 @@ class AgentReleasePolicyTests(TestCase):
         )
         return AgentJob.objects.create(
             endpoint=self.machine, agent_release=release, job_type=AgentJob.TYPE_UPDATE_AGENT,
-            status=AgentJob.STATUS_QUEUED, payload=payload,
+            status=AgentJob.STATUS_QUEUED, created_by=self.release_operator.get_username(), payload=payload,
         )
 
-    def test_pull_revalidates_paused_revoked_and_superseded_releases(self):
+    def test_pull_revalidates_revoked_and_superseded_releases(self):
         cases = (
-            ('paused', {'status': AgentRelease.STATUS_PAUSED, 'rollout_paused': True}),
             ('revoked', {'status': AgentRelease.STATUS_REVOKED, 'revoked': True, 'rollout_paused': True}),
             ('superseded', {'status': AgentRelease.STATUS_SUPERSEDED, 'rollout_paused': True}),
         )
@@ -3557,9 +3542,20 @@ class AgentReleasePolicyTests(TestCase):
                 self.assertEqual(job.error_code, 'UPDATE_DISPATCH_REVALIDATION_FAILED')
                 audit = AuditEvent.objects.get(event_type='agent.update_dispatch_blocked', metadata__job_id=str(job.pk))
                 self.assertEqual(audit.metadata['reason_code'], {
-                    'paused': 'release_paused', 'revoked': 'release_revoked',
+                    'revoked': 'release_revoked',
                     'superseded': 'release_not_available',
                 }[suffix])
+
+    def test_manual_explicit_release_dispatch_ignores_pause_and_rollout(self):
+        release = self.release(rollout=0, rollout_paused=True, status=AgentRelease.STATUS_PAUSED)
+        job = self.queue_update_job(release)
+
+        response = self.client.get(reverse('agent-jobs-pull'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([item['id'] for item in response.json()['jobs']], [str(job.pk)])
+        job.refresh_from_db()
+        self.assertEqual(job.status, AgentJob.STATUS_SENT)
 
     def test_pull_revalidates_endpoint_channel_and_signed_contract(self):
         release = self.release(version='0.1.0.7-channel', channel=AgentRelease.CHANNEL_DEVELOPMENT)
@@ -3570,10 +3566,11 @@ class AgentReleasePolicyTests(TestCase):
 
         response = self.client.get(reverse('agent-jobs-pull'))
 
-        self.assertEqual(response.json()['jobs'], [])
+        self.assertEqual([item['id'] for item in response.json()['jobs']], [str(job.pk)])
         job.refresh_from_db()
-        self.assertEqual(job.status, AgentJob.STATUS_CANCELLED)
-        self.assertEqual(AuditEvent.objects.get(event_type='agent.update_dispatch_blocked').metadata['reason_code'], 'channel_no_release')
+        self.assertEqual(job.status, AgentJob.STATUS_SENT)
+        job.status = AgentJob.STATUS_COMPLETED
+        job.save(update_fields=['status'])
 
         AgentMachine.objects.filter(pk=self.machine.pk).update(update_channel=AgentMachine.UPDATE_CHANNEL_STABLE)
         self.machine.refresh_from_db()
@@ -3585,7 +3582,6 @@ class AgentReleasePolicyTests(TestCase):
         self.assertEqual(response.json()['jobs'], [])
         job.refresh_from_db()
         self.assertEqual(job.status, AgentJob.STATUS_CANCELLED)
-        self.assertEqual(AuditEvent.objects.filter(event_type='agent.update_dispatch_blocked').count(), 2)
 
     def test_pull_revalidates_signature_and_does_not_block_other_jobs(self):
         release = self.release(version='0.1.0.7-key')
@@ -3632,6 +3628,7 @@ class AgentReleasePolicyTests(TestCase):
         self.assertTrue(decision.eligible, decision.reason_code)
         job = AgentJob.objects.create(
             endpoint=self.machine, agent_release=release, job_type=AgentJob.TYPE_UPDATE_AGENT,
+            created_by=self.release_operator.get_username(),
             payload=build_update_agent_job_payload(
                 self.machine, decision, source='update_policy', manual_explicit=False,
             ),
@@ -3651,11 +3648,12 @@ class AgentReleasePolicyTests(TestCase):
         release = self.release(version='0.1.0.7-downgrade')
         decision = evaluate_agent_update_policy(
             self.machine, manual=True, explicit_release=release, allow_downgrade=True,
-            record_evaluation=False,
+            manual_operator_authorized=True, record_evaluation=False,
         )
         self.assertTrue(decision.eligible, decision.reason_code)
         job = AgentJob.objects.create(
             endpoint=self.machine, agent_release=release, job_type=AgentJob.TYPE_UPDATE_AGENT,
+            created_by=self.release_operator.get_username(),
             payload=build_update_agent_job_payload(
                 self.machine, decision, force=True, source='manual_panel', manual_explicit=True,
             ),
@@ -3866,8 +3864,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_panel_update_avoids_duplicate_jobs(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-release', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         release = self.release(rollout=100)
 
         first = portal.post(reverse('api-endpoint-job-create', kwargs={'pk': str(self.machine.id)}), {'action': 'update_agent', 'release_id': str(release.id)})
@@ -3939,10 +3936,9 @@ class AgentReleasePolicyTests(TestCase):
         self.assertFalse(decision.eligible)
         self.assertEqual(decision.reason_code, 'release_revoked')
 
-    def test_manual_panel_update_rejects_paused_explicit_release(self):
+    def test_manual_panel_update_allows_paused_explicit_release(self):
         user = get_user_model().objects.create_user(username='tech-paused-release', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         release = self.release(rollout=100, rollout_paused=True, status=AgentRelease.STATUS_PAUSED)
 
         response = portal.post(
@@ -3950,14 +3946,12 @@ class AgentReleasePolicyTests(TestCase):
             {'action': 'update_agent', 'release_id': str(release.id)},
         )
 
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json()['reason_code'], 'release_paused')
-        self.assertFalse(AgentJob.objects.filter(endpoint=self.machine, job_type=AgentJob.TYPE_UPDATE_AGENT).exists())
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(AgentJob.objects.filter(endpoint=self.machine, job_type=AgentJob.TYPE_UPDATE_AGENT).exists())
 
     def test_manual_panel_update_allows_explicit_release_outside_rollout(self):
         user = get_user_model().objects.create_user(username='tech-zero-rollout', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         release = self.release(rollout=0)
 
         response = portal.post(
@@ -3973,8 +3967,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_panel_update_blocks_paused_endpoint(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-paused', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.update_paused = True
         self.machine.save(update_fields=['update_paused'])
         release = self.release(rollout=0)
@@ -3996,8 +3989,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_panel_update_without_release_id_does_not_use_paused_release(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-no-release-id', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.update_channel = AgentMachine.UPDATE_CHANNEL_DEVELOPMENT
         self.machine.agent_version = '0.1.1.0-rc2'
         self.machine.save(update_fields=['update_channel', 'agent_version'])
@@ -4012,15 +4004,14 @@ class AgentReleasePolicyTests(TestCase):
 
         response = portal.post(reverse('api-endpoint-job-create', kwargs={'pk': str(self.machine.id)}), {'action': 'update_agent'})
 
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json()['reason_code'], 'channel_no_release')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()['error'], 'explicit_release_required')
         self.assertEqual(AgentJob.objects.filter(endpoint=self.machine, job_type=AgentJob.TYPE_UPDATE_AGENT).count(), 0)
 
     def test_manual_panel_update_uses_explicit_release_and_persists_metadata(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-explicit', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.update_channel = AgentMachine.UPDATE_CHANNEL_DEVELOPMENT
         self.machine.agent_version = '0.1.1.0-rc6'
         self.machine.save(update_fields=['update_channel', 'agent_version'])
@@ -4071,8 +4062,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_panel_update_rc5_to_rc6_requires_bootstrap(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-rc5-bootstrap', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.update_channel = AgentMachine.UPDATE_CHANNEL_DEVELOPMENT
         self.machine.agent_version = '0.1.1.0-rc5'
         self.machine.save(update_fields=['update_channel', 'agent_version'])
@@ -4224,8 +4214,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_panel_update_rejects_same_version(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-same-version', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.agent_version = '0.1.1.0-rc5'
         self.machine.save(update_fields=['agent_version'])
         release = self.release(version='0.1.1.0-rc5', minimum_updater_version='0.1.0.7')
@@ -4242,8 +4231,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_panel_update_rejects_downgrade_without_force(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-downgrade-block', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.agent_version = '0.1.1.0-rc5'
         self.machine.save(update_fields=['agent_version'])
         release = self.release(version='0.1.1.0-rc4', minimum_updater_version='0.1.0.7')
@@ -4260,8 +4248,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_panel_update_allows_downgrade_with_explicit_force(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-downgrade-force', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.agent_version = '0.1.1.0-rc5'
         self.machine.save(update_fields=['agent_version'])
         release = self.release(version='0.1.1.0-rc4', minimum_updater_version='0.1.0.7')
@@ -4279,8 +4266,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_panel_update_rejects_invalid_release_id(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-invalid-release', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
 
         response = portal.post(
             reverse('api-endpoint-job-create', kwargs={'pk': str(self.machine.id)}),
@@ -4290,11 +4276,10 @@ class AgentReleasePolicyTests(TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.json()['reason_code'], 'release_not_found')
 
-    def test_manual_panel_update_rejects_incompatible_release_channel(self):
+    def test_manual_panel_update_allows_explicit_release_from_another_channel(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-channel-release', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.update_channel = AgentMachine.UPDATE_CHANNEL_STABLE
         self.machine.agent_version = '0.1.0.7'
         self.machine.save(update_fields=['update_channel', 'agent_version'])
@@ -4311,14 +4296,14 @@ class AgentReleasePolicyTests(TestCase):
             {'action': 'update_agent', 'release_id': str(release.id)},
         )
 
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json()['reason_code'], 'channel_no_release')
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(AgentJob.objects.filter(endpoint=self.machine, job_type=AgentJob.TYPE_UPDATE_AGENT,
+            agent_release=release).exists())
 
     def test_manual_panel_update_rejects_revoked_explicit_release(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-revoked-release', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         release = self.release(rollout=0, revoked=True)
 
         response = portal.post(
@@ -4332,8 +4317,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_endpoint_detail_exposes_manual_paused_release_option(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-release-options', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.update_channel = AgentMachine.UPDATE_CHANNEL_DEVELOPMENT
         self.machine.agent_version = '0.1.1.0-rc2'
         self.machine.save(update_fields=['update_channel', 'agent_version'])
@@ -4353,8 +4337,8 @@ class AgentReleasePolicyTests(TestCase):
         self.assertEqual(len(options), 1)
         self.assertEqual(options[0]['id'], str(release.id))
         self.assertEqual(options[0]['version'], '0.1.1.0-rc3')
-        self.assertFalse(options[0]['eligible'])
-        self.assertEqual(options[0]['reason_code'], 'release_paused')
+        self.assertTrue(options[0]['eligible'])
+        self.assertEqual(options[0]['reason_code'], 'eligible')
         self.assertEqual(options[0]['status'], AgentRelease.STATUS_PAUSED)
         self.assertTrue(options[0]['rollout_paused'])
         self.assertIn('released_at', options[0])
@@ -4364,8 +4348,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_endpoint_detail_orders_manual_releases_by_semantic_version(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-release-rc10-option', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.update_channel = AgentMachine.UPDATE_CHANNEL_DEVELOPMENT
         self.machine.agent_version = '0.1.1.0-rc8'
         self.machine.save(update_fields=['update_channel', 'agent_version'])
@@ -4406,22 +4389,17 @@ class AgentReleasePolicyTests(TestCase):
         self.assertEqual(response.status_code, 200)
         options = response.json()['agent_update_releases']
         versions = [item['version'] for item in options]
-        self.assertEqual(versions[:2], ['0.1.1.0-rc11', '0.1.1.0-rc10'])
+        self.assertEqual(versions[:2], ['0.1.2.0-rc1', '0.1.1.0-rc10'])
         self.assertIn(rc10.version, versions)
         self.assertIn(rc9.version, versions)
-        self.assertIn(revoked.version, versions)
-        revoked_option = next(item for item in options if item['version'] == revoked.version)
-        self.assertTrue(revoked_option['revoked'])
-        self.assertFalse(revoked_option['eligible'])
-        self.assertEqual(revoked_option['reason_code'], 'release_revoked')
-        self.assertNotIn(other_channel.version, versions)
-        self.assertEqual(options[0]['id'], str(revoked.id))
+        self.assertNotIn(revoked.version, versions)
+        self.assertIn(other_channel.version, versions)
+        self.assertEqual(options[0]['id'], str(other_channel.id))
 
     def test_endpoint_detail_exposes_latest_published_trust_bundle(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-trust-bundle-option', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.trust_bundle(bundle_version=1, published_at=timezone.now() + timedelta(minutes=1))
         latest = self.trust_bundle(bundle_version=2, bundle_sha256='f' * 64)
 
@@ -4437,8 +4415,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_trust_key_sync_action_creates_job_for_endpoint(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-trust-sync', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         bundle = self.trust_bundle(bundle_version=1)
 
         response = portal.post(
@@ -4461,8 +4438,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_trust_key_sync_requires_published_bundle(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-trust-sync-missing', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
 
         response = portal.post(
             reverse('api-endpoint-job-create', kwargs={'pk': str(self.machine.id)}),
@@ -4502,8 +4478,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_repair_action_creates_job_for_installed_release(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-repair', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.update_channel = AgentMachine.UPDATE_CHANNEL_DEVELOPMENT
         self.machine.agent_version = '0.1.1.0-rc19'
         self.machine.save(update_fields=['update_channel', 'agent_version'])
@@ -4583,8 +4558,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_manual_repair_requires_known_installed_release(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-repair-missing', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.agent_version = '0.1.1.0-unknown'
         self.machine.save(update_fields=['agent_version'])
 
@@ -4599,8 +4573,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_repair_action_blocks_when_update_lifecycle_job_active(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-repair-blocked', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.update_channel = AgentMachine.UPDATE_CHANNEL_DEVELOPMENT
         self.machine.agent_version = '0.1.1.0-rc19'
         self.machine.save(update_fields=['update_channel', 'agent_version'])
@@ -4623,8 +4596,7 @@ class AgentReleasePolicyTests(TestCase):
     def test_endpoint_detail_marks_downgrade_release_as_requires_force(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-release-downgrade-option', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         self.machine.agent_version = '0.1.1.0-rc5'
         self.machine.save(update_fields=['agent_version'])
         release = self.release(version='0.1.1.0-rc4', minimum_updater_version='0.1.0.7')
@@ -4643,7 +4615,7 @@ class AgentReleasePolicyTests(TestCase):
 
     def test_endpoint_detail_reports_hard_blocks_that_force_does_not_remove(self):
         user = get_user_model().objects.create_user(username='tech-downgrade-blocks', is_staff=True)
-        self.client.force_login(user)
+        self.client = self.authorized_portal(user)
         self.machine.agent_version = '0.1.1.0-rc49'
         self.machine.save(update_fields=['agent_version'])
         blocked_releases = {
@@ -4660,21 +4632,27 @@ class AgentReleasePolicyTests(TestCase):
         response = self.client.get(reverse('api-endpoint-detail', kwargs={'pk': str(self.machine.id)}))
         self.assertEqual(response.status_code, 200)
         options = {item['id']: item for item in response.json()['agent_update_releases']}
-        self.assertNotIn(str(wrong_channel.pk), options)
+        self.assertIn(str(wrong_channel.pk), options)
         for reason, release in blocked_releases.items():
             with self.subTest(reason=reason):
+                if reason in {'release_revoked', 'release_not_available'}:
+                    self.assertNotIn(str(release.pk), options)
+                    continue
                 item = options[str(release.pk)]
                 self.assertTrue(item['requires_force'])
                 self.assertFalse(item['eligible'])
-                self.assertFalse(item['eligible_with_downgrade'])
-                self.assertEqual(item['downgrade_reason_code'], reason)
+                if reason in {'release_paused', 'group_not_allowed'}:
+                    self.assertTrue(item['eligible_with_downgrade'])
+                    self.assertEqual(item['downgrade_reason_code'], 'eligible')
+                else:
+                    self.assertFalse(item['eligible_with_downgrade'])
+                    self.assertEqual(item['downgrade_reason_code'], reason)
         self.assertFalse(self.machine.jobs.exists())
 
     def test_endpoint_detail_reports_active_update_job(self):
         user_model = get_user_model()
         user = user_model.objects.create_user(username='tech-active-update', password='pass', is_staff=True)
-        portal = Client()
-        portal.force_login(user)
+        portal = self.authorized_portal(user)
         job = AgentJob.objects.create(
             endpoint=self.machine,
             job_type=AgentJob.TYPE_UPDATE_AGENT,

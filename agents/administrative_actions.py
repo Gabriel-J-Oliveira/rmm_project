@@ -2,7 +2,7 @@
 import re
 import uuid
 
-from django.conf import settings
+from config.authz import has_homologated_operations_access, has_policy_execution_access
 
 from .automation import endpoint_identity
 from .models import AuditEvent
@@ -62,21 +62,19 @@ def binding(job, operator):
 
 def validate_dispatch(job, operator, creating=False):
     action = job.payload['action_id']
-    if not getattr(settings, 'NIGHTOWL_ADMIN_ACTIONS_ENABLED', False):
-        raise ValueError('administrative_actions_disabled')
     if action in ACCOUNTS:
         # No credential is issued, queued, resolved or executed until these gates exist.
         raise ValueError('local_account_isolation_unavailable' if action == 'set_local_user_enabled'
                          else 'protected_secret_delivery_unavailable')
-    scopes = getattr(settings, 'NIGHTOWL_ADMIN_ACTION_SCOPES', {})
-    if not isinstance(scopes, dict):
-        raise ValueError('invalid_admin_scope')
-    scope = scopes.get(str(job.endpoint.pk), {})
-    allowed = scope.get(action) if isinstance(scope, dict) else None
+    policy_context = isinstance(job.payload.get('policy_context'), dict)
+    if policy_context:
+        authorized_operator = has_policy_execution_access(operator, (PERMISSIONS.get(action, ''),))
+    else:
+        authorized_operator = has_homologated_operations_access(operator)
+    if not authorized_operator:
+        raise PermissionError('administrative_operation_forbidden')
     if action in SERVICES:
         endpoint = job.endpoint
-        if not getattr(settings, 'NIGHTOWL_SERVICE_CONTROL_ENABLED', False):
-            raise ValueError('service_control_disabled')
         if not endpoint.is_active or endpoint.has_terminal_lifecycle:
             raise ValueError('endpoint_inactive')
         if endpoint.status != endpoint.STATUS_ONLINE:
@@ -86,20 +84,12 @@ def validate_dispatch(job, operator, creating=False):
             raise ValueError('identity_unavailable')
         if endpoint.jobs.filter(status__in=('queued', 'sent', 'running')).exclude(pk=job.pk).exists():
             raise ValueError('job_conflict')
-        operator_ids = scope.get('operator_ids') if isinstance(scope, dict) else None
-        if (not isinstance(operator_ids, list) or not operator_ids
-                or any(not isinstance(value, str) or not value.isascii() or not value.isdecimal()
-                       for value in operator_ids)
-                or str(operator.pk) not in operator_ids):
-            raise PermissionError('service_operator_not_authorized')
         name = job.payload['parameters']['service_name']
-        if not isinstance(allowed, list) or not any(isinstance(v, str) and v.casefold() == name.casefold() for v in allowed):
+        if name.casefold() in PROTECTED_SERVICES or name.casefold().startswith('nightowl'):
             raise ValueError('admin_resource_not_authorized')
         from .internal_jobs import internal_capability
         if not internal_capability(endpoint, f'operational_action:{action}:1'):
             raise ValueError('action_capability_unconfirmed')
-    elif allowed is not True:
-        raise ValueError('admin_resource_not_authorized')
     expected = binding(job, operator)
     if not creating:
         evidence = list(AuditEvent.objects.filter(event_type='job.created', endpoint=job.endpoint,
