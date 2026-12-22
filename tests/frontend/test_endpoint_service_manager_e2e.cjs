@@ -23,26 +23,38 @@ let phase = 'initialization';
         await context.addCookies([{name: 'sessionid', value: process.env.NIGHTOWL_E2E_SESSION, url: server}]);
         const page = await context.newPage();
         const pageErrors = [];
-    const api = {dispatches: 0, statusReads: 0, writeCalls: 0, actionDispatches: 0, actionStatusReads: 0, csrf: '', jobs: new Map()};
+        const failedRequests = [];
+    const api = {dispatches: 0, statusReads: 0, writeCalls: 0, actionDispatches: 0, actionStatusReads: 0,
+        availabilityReads: 0, csrf: '', jobs: new Map()};
+    let actionInProgress = false;
         let serviceState = 'Stopped';
-        page.on('pageerror', error => pageErrors.push(`${error.name}: ${String(error.message).slice(0, 180)}`));
+        page.on('pageerror', error => pageErrors.push(`${error.name}: ${String(error.message).slice(0, 180)} ${String(error.stack || '').slice(0, 500)}`));
+        page.on('requestfailed', request => {
+            const url = new URL(request.url());
+            failedRequests.push(`${request.method()} ${url.origin}${url.pathname}: ${request.failure()?.errorText || 'unknown failure'}`);
+        });
         await page.route('**/api/agent/service-manager/**', async route => {
             const request = route.request();
             const url = new URL(request.url());
             assert(url.pathname.startsWith('/api/agent/service-manager/' + endpointId + '/'));
             if (request.method() === 'GET' && url.pathname.endsWith('/availability/')) {
+                api.availabilityReads++;
+                const actionAvailability = actionInProgress
+                    ? {enabled: false, all_services: false, services: [], protected_services: ['Mystery'], reason: 'Há outro job em andamento neste endpoint.'}
+                    : {enabled: true, all_services: true, services: [], protected_services: ['Mystery'], reason: ''};
                 return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({
                     available: true, reason_code: '', reason: '', schema_version: 3, page_size: 100,
                     max_page_bytes: 48 * 1024, max_services: 800,
                     service_actions: {
-                        start_service: {enabled: true, services: ['AcmeAgent'], reason: ''},
-                        stop_service: {enabled: true, services: ['Spooler'], reason: ''},
-                        restart_service: {enabled: true, services: ['Spooler'], reason: ''}
+                        start_service: {...actionAvailability},
+                        stop_service: {...actionAvailability},
+                        restart_service: {...actionAvailability}
                     }
                 })});
             }
             if (url.pathname.endsWith('/actions/') && request.method() === 'POST') {
                 api.actionDispatches++;
+                actionInProgress = true;
                 api.csrf = request.headers()['x-csrftoken'] || api.csrf;
                 const body = request.postDataJSON();
                 assert.deepEqual(Object.keys(body).sort(), ['action_id', 'request_id', 'service_name']);
@@ -55,6 +67,7 @@ let phase = 'initialization';
             }
             if (url.pathname.includes('/actions/') && request.method() === 'GET') {
                 api.actionStatusReads++;
+                actionInProgress = false;
                 serviceState = 'Running';
                 return route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({
                     job_id: '9f49a67c-0cfc-4bd9-844b-001cbeab0001', status: 'completed', action_id: 'start_service',
@@ -138,6 +151,7 @@ let phase = 'initialization';
         await page.getByText('Spooler', {exact: true}).waitFor();
         assert.equal(api.dispatches, 3, '295 services should use three v3 jobs');
         assert(api.statusReads >= 1);
+        assert(api.availabilityReads >= 2, 'Service availability must be refreshed after the collection jobs complete.');
         assert(api.csrf.length > 0, 'Read-only job dispatch must retain session CSRF protection');
         assert.equal(await dialog.locator('img').count(), 0, 'Service labels must be inserted as text, not HTML');
         assert((await dialog.innerText()).includes('<img src=x onerror=alert(1)> Agent'));
@@ -151,10 +165,18 @@ let phase = 'initialization';
         assert.equal(api.actionDispatches, 0, 'Opening the confirmation must not create a job.');
         assert((await dialog.locator('[data-service-action-description]').innerText()).includes(endpointName));
         assert((await dialog.locator('[data-service-action-description]').innerText()).includes('AcmeAgent'));
+        const availabilityReadsBeforeAction = api.availabilityReads;
         await dialog.locator('[data-service-action-submit]').click();
         await dialog.locator('[data-service-action-status]').filter({hasText: 'Concluído e confirmado'}).waitFor();
         assert.equal(api.actionDispatches, 1);
         assert(api.actionStatusReads >= 1);
+        assert(api.availabilityReads > availabilityReadsBeforeAction,
+            'Service availability must be refreshed after the control job completes.');
+        assert.equal(await dialog.locator('[data-service-control="stop_service"][data-service-name="AcmeAgent"]').isEnabled(), true,
+            'all_services must enable non-protected services after availability refresh.');
+        assert.equal(await dialog.locator('[data-service-control="start_service"][data-service-name="Mystery"]').isEnabled(), false,
+            'protected_services must keep protected services disabled even when all_services is true.');
+        assert.match(await dialog.locator('[data-service-control="start_service"][data-service-name="Mystery"]').getAttribute('title'), /protegido/);
         assert.equal(api.writeCalls, 0, 'Only the dedicated, mocked service action path may be used by this browser fixture.');
         assert.equal(api.dispatches, 3, 'A confirmed action must update the displayed row without a full collection.');
         assert((await dialog.locator('[data-service-status]').innerText()).includes('Status atualizado na lista'));
@@ -264,7 +286,7 @@ let phase = 'initialization';
         }));
         assert(themeColors.token && themeColors.dialog === themeColors.token,
             'The service dialog must use NightOwl theme surface tokens: ' + JSON.stringify(themeColors));
-        assert.deepEqual(pageErrors, [], 'The endpoint page must not produce JavaScript errors');
+        assert.deepEqual(pageErrors, [], 'The endpoint page must not produce JavaScript errors; failed requests: ' + JSON.stringify(failedRequests));
         console.log('PASS service manager browser: synthetic 295-service v3 scan in three pages, previous list during refresh, local confirmed action update without requery, search, filters, sort, accessible selection, details, timed progress, XSS-safe text, desktop/mobile layout and theme tokens. Screenshots: ' + artifactDir);
         await context.close();
     } finally {
@@ -272,6 +294,6 @@ let phase = 'initialization';
     }
 })().catch(error => {
     console.log('SERVICE_MANAGER_BROWSER_FAILURE=' + JSON.stringify({phase, error_type: error.name,
-        message: String(error.message).slice(0, 200)}));
+        message: String(error.message).slice(0, 1400)}));
     process.exitCode = 1;
 });

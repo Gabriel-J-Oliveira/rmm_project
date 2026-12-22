@@ -191,7 +191,13 @@
     function operationReason(action, item) {
         const availability = state.serviceActions[action] || {};
         if (availability.enabled !== true) return availability.reason || "Ação não autorizada para este operador ou endpoint.";
-        if (!(availability.services || []).some(name => String(name).toLocaleLowerCase() === item.name.toLocaleLowerCase())) {
+        const serviceName = item.name.toLocaleLowerCase();
+        const isProtected = (availability.protected_services || []).some(name =>
+            String(name).toLocaleLowerCase() === serviceName);
+        if (isProtected) return "Este serviço é protegido e não pode ser controlado pelo NightOwl.";
+        const explicitlyListed = (availability.services || []).some(name =>
+            String(name).toLocaleLowerCase() === serviceName);
+        if (availability.all_services !== true && !explicitlyListed) {
             return "Este serviço não está autorizado para esta ação.";
         }
         if (state.actionJobId) return "Aguarde a conclusão do job atual.";
@@ -563,6 +569,7 @@
                 if (data.status === "completed") {
                     state.actionJobId = "";
                     actionCheck.hidden = true;
+                    await loadAvailability();
                     if (data.result_confirmed === true && data.result && typeof data.result.state === "string") {
                         const confirmed = (state.rows || []).find(item => item.name === data.service_name);
                         if (confirmed) confirmed.status = data.result.state;
