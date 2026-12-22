@@ -9,7 +9,7 @@ namespace NightOwl.Agent.Windows.Services;
 
 public sealed class ConfigService
 {
-    internal const int CurrentConfigMigrationVersion = 9;
+    internal const int CurrentConfigMigrationVersion = 10;
     private const string UpdateTrustedReleaseKeysJobType = "update_trusted_release_keys";
     private const string UninstallAgentJobType = "uninstall_agent";
     private const string RepairAgentJobType = "repair_agent";
@@ -253,12 +253,25 @@ public sealed class ConfigService
             config.TerminalWindowsSessionId = null;
             workingVersion = 9;
         }
+        if (workingVersion < 10)
+        {
+            // Central authorization replaces repeated per-endpoint software opt-ins. The backend
+            // dispatch gate, operator RBAC, approved package/profile, publisher trust and the
+            // agent's capability checks remain mandatory before any operation can run.
+            config.SoftwareMsiOperationsEnabled = true;
+            config.SoftwareExeOperationsEnabled = true;
+            config.AllowedJobTypes ??= new List<string>();
+            AddDefault(config.AllowedJobTypes, "install_software", addedAllowedJobTypes);
+            workingVersion = 10;
+        }
         config.ConfigMigrationVersion = Math.Max(workingVersion, CurrentConfigMigrationVersion);
         return new ConfigMigrationResult(
             Applied: fromVersion < config.ConfigMigrationVersion || addedAllowedJobTypes.Count > 0,
             FromVersion: fromVersion,
             ToVersion: config.ConfigMigrationVersion,
-            AddedAllowedJobTypes: addedAllowedJobTypes);
+            AddedAllowedJobTypes: addedAllowedJobTypes,
+            SoftwareMsiOperationsEnabled: config.SoftwareMsiOperationsEnabled,
+            SoftwareExeOperationsEnabled: config.SoftwareExeOperationsEnabled);
     }
 
     private static void AddDefault(List<string> values, string value, List<string> added)
@@ -324,6 +337,8 @@ public sealed class ConfigService
             from_version = result.FromVersion,
             to_version = result.ToVersion,
             added_allowed_job_types = result.AddedAllowedJobTypes,
+            software_msi_operations_enabled = result.SoftwareMsiOperationsEnabled,
+            software_exe_operations_enabled = result.SoftwareExeOperationsEnabled,
             error_message = string.IsNullOrWhiteSpace(errorMessage) ? null : SanitizeLogMessage(errorMessage)
         };
         return JsonSerializer.Serialize(payload, JsonOptions);
@@ -521,4 +536,10 @@ public sealed class ConfigService
     private sealed record MachineIdentity(string MachineId, string Source);
 }
 
-public sealed record ConfigMigrationResult(bool Applied, int FromVersion, int ToVersion, IReadOnlyList<string> AddedAllowedJobTypes);
+public sealed record ConfigMigrationResult(
+    bool Applied,
+    int FromVersion,
+    int ToVersion,
+    IReadOnlyList<string> AddedAllowedJobTypes,
+    bool SoftwareMsiOperationsEnabled,
+    bool SoftwareExeOperationsEnabled);
