@@ -14,7 +14,7 @@ O operador envia `POST /api/software/packages/{package_uuid}/operations/{endpoin
 {"request_id":"<UUID>","operation":"install"}
 ```
 
-Operações aceitas pelo contrato: `install`, `update` e `uninstall`, desde que o perfil MSI aprovado tenha essa operação configurada. A materialização exige usuário técnico ativo e `agents.execute_softwarepackageoperation`, endpoint online com identidade UUID/machine_id única, capability recente, pacote e perfil aprovados para o hash/revisão atuais, integridade do artefato e ausência de conflito de jobs. `NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED` controla o despacho, não a persistência auditada: com a flag `False`, a API pode materializar o job idempotente, mas o pull o mantém `queued` e não o entrega ao agente. Jobs têm expiração limitada; antes de qualquer pull posterior, todo o estado é revalidado.
+Operações aceitas pelo contrato: `install`, `update` e `uninstall`, desde que o perfil MSI aprovado tenha essa operação configurada. Operações manuais usam a autorização permanente `agents.use_homologated_operations`, igual à verificada no endpoint de criação; campanhas mantêm a permissão própria `agents.execute_softwarepackageoperation`. Em ambos os casos continuam obrigatórios endpoint online com identidade UUID/machine_id única, capability recente, pacote e perfil aprovados para o hash/revisão atuais, integridade do artefato e ausência de conflito de jobs. `NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED` controla o despacho, não a persistência auditada: com a flag `False`, a API pode materializar o job idempotente, mas o pull o mantém `queued` e não o entrega ao agente. Jobs têm expiração limitada; antes de qualquer pull posterior, todo o estado é revalidado.
 
 A transação grava `AgentJob`, `SoftwarePackageOperation` com snapshot imutável e evento de auditoria. O `request_id` é globalmente único; replay da mesma intenção retorna o mesmo registro/job, e reutilização em outra intenção é conflito. Substituição e exclusão do pacote ficam bloqueadas enquanto houver job ativo; operações históricas impedem exclusão definitiva do cadastro.
 
@@ -52,6 +52,7 @@ Os testes cobrem flag padrão desligada com job mantido na fila sem despacho, ma
 - Recuperação após interrupção por consulta do ProductCode e versão, sem repetir execução cegamente.
 - ACK de conclusão baseado em estado instalado observado; 3010 reporta reboot pendente e nunca reinicia sozinho.
 - Definir antes da homologação a política Authenticode e confirmar a identidade/privilégios do serviço Windows.
+- Em agentes Windows com configuração v9, as capabilities MSI/EXE também dependem dos opt-ins locais `softwareMsiOperationsEnabled` / `softwareExeOperationsEnabled`, da política de confiança aplicável e do tipo de operação. A permissão permanente do operador não altera esses controles locais nem a flag global do backend.
 
 Até B2 e homologação, manter o despacho desabilitado. Nenhuma operação real ou publicação de agente foi realizada por B1.
 
