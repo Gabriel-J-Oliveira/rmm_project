@@ -33,6 +33,8 @@ class JobControlTests(TestCase):
     def test_v2_delivery_then_explicit_start_is_idempotent_and_audited(self):
         response=self.pull()
         self.assertEqual(len(response.json()['jobs']),1)
+        self.assertEqual(AuditEvent.objects.filter(event_type='job.pull_requested', endpoint=self.machine).count(),1)
+        self.assertEqual(AuditEvent.objects.filter(event_type='job.dispatched', endpoint=self.machine).count(),1)
         self.job.refresh_from_db()
         self.assertEqual(self.job.status,'sent')
         self.assertIsNone(self.job.started_at)
@@ -47,6 +49,18 @@ class JobControlTests(TestCase):
         self.assertEqual(self.job.started_at,first)
         self.assertEqual(AuditEvent.objects.filter(event_type='job.started').count(),1)
         self.assertEqual(self.pull().json()['jobs'],[])
+
+    def test_empty_job_poll_does_not_create_audit_event(self):
+        self.job.status=AgentJob.STATUS_COMPLETED
+        self.job.save(update_fields=['status'])
+
+        response=self.pull()
+
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.json()['jobs'],[])
+        self.assertFalse(AuditEvent.objects.filter(
+            event_type='job.pull_requested', endpoint=self.machine,
+        ).exists())
 
     def test_lost_delivery_response_reappears_without_reexecuting_running_jobs(self):
         self.pull()

@@ -1970,16 +1970,20 @@ class AgentJobsPullView(APIView):
             if removal:
                 break
 
-        create_audit_event(
-            event_type='job.pull_requested',
-            title='Agente consultou fila de jobs',
-            description=f'{machine.hostname} consultou jobs pendentes.',
-            severity=AuditEvent.SEVERITY_DEBUG,
-            actor_type=AuditEvent.ACTOR_AGENT,
-            actor_name='NightOwlAgent',
-            endpoint=machine,
-            metadata={'jobs_returned': len(response_jobs)},
-        )
+        # Empty polls are routine transport traffic, not operational audit
+        # events. Heartbeats remain the communication/last-seen signal, while
+        # every effective delivery is recorded above with its job identity.
+        if response_jobs:
+            create_audit_event(
+                event_type='job.pull_requested',
+                title='Agente consultou fila de jobs',
+                description=f'{machine.hostname} consultou fila e recebeu jobs.',
+                severity=AuditEvent.SEVERITY_DEBUG,
+                actor_type=AuditEvent.ACTOR_AGENT,
+                actor_name='NightOwlAgent',
+                endpoint=machine,
+                metadata={'jobs_returned': len(response_jobs)},
+            )
         return Response({'jobs': response_jobs}, status=status.HTTP_200_OK)
 
 

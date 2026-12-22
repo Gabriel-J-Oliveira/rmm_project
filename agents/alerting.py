@@ -123,6 +123,34 @@ def audit_alert(alert, event_type, title, description, severity=None, actor_type
     )
 
 
+_VOLATILE_ALERT_AUDIT_METADATA = frozenset({'age_seconds', 'offline_for_seconds'})
+
+
+def _alert_metadata_for_audit(metadata):
+    """Exclude clock-only counters from the audit change fingerprint.
+
+    The latest EndpointAlert row still stores the current metadata. These two
+    values advance on every maintenance pass without changing alert state;
+    persisting an AlertEvent and AuditEvent for each tick adds noise only.
+    Thresholds, readings, provenance timestamps, versions, and all other
+    metadata remain part of the fingerprint.
+    """
+    if not isinstance(metadata, dict):
+        return metadata
+    return {key: value for key, value in metadata.items()
+            if key not in _VOLATILE_ALERT_AUDIT_METADATA}
+
+
+def _alert_update_is_audit_relevant(alert, item):
+    return (
+        alert.alert_type != item['alert_type']
+        or alert.severity != item['severity']
+        or alert.title != item['title']
+        or alert.description != item['description']
+        or _alert_metadata_for_audit(alert.metadata) != _alert_metadata_for_audit(item['metadata'])
+    )
+
+
 def evaluate_endpoint(endpoint, options, *, unknown_keys=None, snapshot=_SNAPSHOT_UNSET, evaluated_at=None):
     now = evaluated_at or timezone.now()
     if snapshot is _SNAPSHOT_UNSET:
@@ -365,13 +393,7 @@ def apply_alerts_for_endpoint(endpoint, desired_alerts, dry_run=False, *, unknow
             if dry_run:
                 result.dry_run_actions.append(f'update {endpoint.hostname}: {item["dedupe_key"]}')
             else:
-                changed = (
-                    alert.alert_type != item['alert_type']
-                    or alert.severity != item['severity']
-                    or alert.title != item['title']
-                    or alert.description != item['description']
-                    or alert.metadata != item['metadata']
-                )
+                changed = _alert_update_is_audit_relevant(alert, item)
                 alert.alert_type = item['alert_type']
                 alert.severity = item['severity']
                 alert.title = item['title']
