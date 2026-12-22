@@ -131,6 +131,9 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Execute approved read-only scripts in local synthetic environment
         run: dotnet run --project NightOwl.Agent.Windows.Tests/NightOwl.Agent.Windows.Tests.csproj --configuration Release -- --approved-scripts-only
+      - name: Validate REC-04 recovery builder and signer gates
+        shell: powershell
+        run: ./tests/Test-NightOwlRecoveryBootstrap.ps1
 
   browser:
     name: Authenticated desktop and mobile library UI
