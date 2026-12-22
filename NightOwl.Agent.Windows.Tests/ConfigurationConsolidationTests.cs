@@ -18,7 +18,7 @@ internal static class ConfigurationConsolidationTests
             normalize.Invoke(null,new object[]{config});
             ConfigService.ApplyConfigMigrations(config);
             string[] expectedJobTypes = version == 6
-                ? new[]{"ping", "collect_logs", "operational_action", "collect_services", "install_software"}
+                ? new[]{"ping", "collect_logs", "operational_action", "collect_services", "install_software", "sync_software_publisher_policy"}
                 : new[]{"ping", "collect_logs"};
             Check(config.AllowedJobTypes.SequenceEqual(expectedJobTypes),"Config migration order, deduplication or RC49 defaults changed.");
             Check(config.TelemetrySampleSeconds==60&&config.TelemetryFlushSeconds==86400,"Legacy normalization bounds changed.");
@@ -31,7 +31,7 @@ internal static class ConfigurationConsolidationTests
             TerminalAdministrativeAuthenticationEnabled = false, TerminalConPtyEnabled = false,
             TerminalAuthorizedUserSid = "S-1-5-21-1-2-3-1001", TerminalWindowsSessionId = 3, AllowedServiceOperations = new() };
         ConfigService.ApplyConfigMigrations(legacy);
-        Check(legacy.ConfigMigrationVersion == 10 && legacy.OperationalActionsEnabled && legacy.AdministrativeActionsEnabled,
+        Check(legacy.ConfigMigrationVersion == 11 && legacy.OperationalActionsEnabled && legacy.AdministrativeActionsEnabled,
             "RC49 operational defaults were not applied to an existing configuration.");
         Check(legacy.AllowedJobTypes.Contains("operational_action") && legacy.AllowedOperationalActions.Contains("gpupdate") &&
             legacy.AllowedJobTypes.Contains("collect_services") && legacy.AllowComputerPolicyRefresh &&
@@ -74,18 +74,19 @@ internal static class ConfigurationConsolidationTests
         ConfigMigrationResult upgraded=ConfigService.ApplyConfigMigrations(restricted);
         Check(upgraded.SoftwareMsiOperationsEnabled && upgraded.SoftwareExeOperationsEnabled,
             "Software operation defaults were not included in the versioned migration result.");
-        Check(upgraded.ToVersion==10&&restricted.AllowedJobTypes.SequenceEqual(new[]{"ping", "operational_action", "collect_services", "install_software"}),
+        Check(upgraded.ToVersion==11&&restricted.AllowedJobTypes.SequenceEqual(new[]{"ping", "operational_action", "collect_services", "install_software", "sync_software_publisher_policy"}),
             "RC49 operational defaults were not added to a legacy job allowlist.");
-        Check(!upgraded.AddedAllowedJobTypes.Contains("sync_software_publisher_policy",StringComparer.OrdinalIgnoreCase),
-            "Publisher sync must not be recorded as implicitly authorized during upgrade.");
+        Check(upgraded.AddedAllowedJobTypes.Contains("sync_software_publisher_policy",StringComparer.OrdinalIgnoreCase),
+            "Existing agents did not receive central publisher-policy synchronization during upgrade.");
         ConfigMigrationResult repeated=ConfigService.ApplyConfigMigrations(restricted);
-        Check(!repeated.Applied&&restricted.AllowedJobTypes.SequenceEqual(new[]{"ping", "operational_action", "collect_services", "install_software"}),
+        Check(!repeated.Applied&&restricted.AllowedJobTypes.SequenceEqual(new[]{"ping", "operational_action", "collect_services", "install_software", "sync_software_publisher_policy"}),
             "Reapplying the RC49 migration changed the consolidated job allowlist.");
 
         AgentConfig empty=new(){ConfigMigrationVersion=6,AllowedJobTypes=new()};
         ConfigService.ApplyConfigMigrations(empty);
-        Check(empty.ConfigMigrationVersion==10&&empty.AllowedJobTypes.Contains("operational_action") &&
+        Check(empty.ConfigMigrationVersion==11&&empty.AllowedJobTypes.Contains("operational_action") &&
             empty.AllowedJobTypes.Contains("collect_services") && empty.AllowedJobTypes.Contains("install_software") &&
+            empty.AllowedJobTypes.Contains("sync_software_publisher_policy") &&
             empty.SoftwareMsiOperationsEnabled && empty.SoftwareExeOperationsEnabled,
             "RC49 operational defaults were not applied to an empty legacy allowlist.");
 
@@ -93,12 +94,19 @@ internal static class ConfigurationConsolidationTests
         ConfigService.ApplyConfigMigrations(authorizedV7);
         Check(authorizedV7.AllowedJobTypes.SequenceEqual(new[]{"ping","sync_software_publisher_policy", "operational_action", "collect_services", "install_software"}),
             "Version 7 publisher sync authorization or RC49 operational defaults were not preserved.");
+        AgentConfig previouslyInstalledV9 = new() { ConfigMigrationVersion = 9,
+            AllowedJobTypes = new() { "ping", "install_software" }, SoftwareMsiOperationsEnabled = true, SoftwareExeOperationsEnabled = true };
+        ConfigMigrationResult oldV9Upgrade = ConfigService.ApplyConfigMigrations(previouslyInstalledV9);
+        Check(oldV9Upgrade.ToVersion == 11 && previouslyInstalledV9.AllowedJobTypes.Contains("sync_software_publisher_policy")
+            && oldV9Upgrade.AddedAllowedJobTypes.Contains("sync_software_publisher_policy"),
+            "An existing v9 agent would require per-endpoint allowlist editing to sync the central publisher policy.");
         AgentConfig previouslyMigratedV8 = new() { ConfigMigrationVersion = 8, AllowedJobTypes = new() { "ping", "operational_action", "collect_services" } };
         ConfigService.ApplyConfigMigrations(previouslyMigratedV8);
-        Check(previouslyMigratedV8.ConfigMigrationVersion == 10 && previouslyMigratedV8.TerminalConPtyEnabled &&
+        Check(previouslyMigratedV8.ConfigMigrationVersion == 11 && previouslyMigratedV8.TerminalConPtyEnabled &&
             previouslyMigratedV8.WindowsUpdateInstallEnabled && previouslyMigratedV8.ApprovedScriptsEnabled &&
             previouslyMigratedV8.AllowedScriptVersions.Count == 9 && previouslyMigratedV8.SoftwareMsiOperationsEnabled &&
-            previouslyMigratedV8.SoftwareExeOperationsEnabled && previouslyMigratedV8.AllowedJobTypes.Contains("install_software"),
+            previouslyMigratedV8.SoftwareExeOperationsEnabled && previouslyMigratedV8.AllowedJobTypes.Contains("install_software") &&
+            previouslyMigratedV8.AllowedJobTypes.Contains("sync_software_publisher_policy"),
             "Version 8 installations did not receive the corrected consolidated operational defaults.");
         HashSet<string> operationalCapabilities = OperationalActions.Capabilities(previouslyMigratedV8).ToHashSet(StringComparer.Ordinal);
         Check(operationalCapabilities.Contains("windows_update_install:1")
@@ -111,8 +119,8 @@ internal static class ConfigurationConsolidationTests
         AgentConfig historical=new(){ConfigMigrationVersion=4,AllowedJobTypes=new(){"ping"}};
         ConfigService.ApplyConfigMigrations(historical);
         Check(historical.AllowedJobTypes.Contains("configure_telemetry",StringComparer.OrdinalIgnoreCase)
-            && !historical.AllowedJobTypes.Contains("sync_software_publisher_policy",StringComparer.OrdinalIgnoreCase),
-            "Historical pre-v7 migration behavior changed or implicitly authorized publisher sync.");
+            && historical.AllowedJobTypes.Contains("sync_software_publisher_policy",StringComparer.OrdinalIgnoreCase),
+            "Historical configurations were not migrated to centrally managed publisher-policy sync.");
         Console.WriteLine("PASS configuration consolidation: RC49 defaults, identity preservation, consent gate, allowlist, serialization and bounds.");
     }
 }

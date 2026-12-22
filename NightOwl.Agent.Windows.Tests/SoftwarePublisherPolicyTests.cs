@@ -24,8 +24,25 @@ internal static class SoftwarePublisherPolicyTests
             AgentConfig config = new() { MachineId = machineId, JobsPath = root,
                 SoftwareMsiTrustedPublisherSha256 = new() { new string('f', 64) },
                 AllowedJobTypes = new() { "sync_software_publisher_policy" } };
-            Check(!SoftwarePublisherPolicyStore.SyncCapability(config).Any(),
-                "An agent without a provisioned independent policy root advertised synchronization capability.");
+            Check(SoftwarePublisherPolicyStore.HasTrustedSigningKey,
+                "The dedicated publisher-policy public root was not embedded in the agent.");
+            using (Stream trustRoots = typeof(SoftwarePublisherPolicyStore).Assembly.GetManifestResourceStream(
+                "NightOwl.SoftwarePublisherPolicy.TrustRoots.json") ?? throw new InvalidOperationException("Publisher trust roots resource missing."))
+            using (JsonDocument trustDocument = JsonDocument.Parse(trustRoots))
+            {
+                JsonElement embeddedEntry = trustDocument.RootElement.GetProperty("keys").GetProperty("nightowl-publisher-policy-20261222-01");
+                string embeddedPem = embeddedEntry.GetString() ?? "";
+                Check(embeddedPem.StartsWith("-----BEGIN PUBLIC KEY-----", StringComparison.Ordinal)
+                    && !embeddedPem.Contains("PRIVATE KEY", StringComparison.Ordinal),
+                    "The release resource must contain only the dedicated public trust anchor.");
+                using RSA embedded = RSA.Create();
+                embedded.ImportFromPem(embeddedPem);
+                string spkiSha256 = Convert.ToHexString(SHA256.HashData(embedded.ExportSubjectPublicKeyInfo())).ToLowerInvariant();
+                Check(spkiSha256 == "8b8e01a4c2a899e54f54a76c0bbc08e158f7929dbdd6e2e609e7f305333cbecc",
+                    "The embedded policy root does not match the approved key fingerprint.");
+            }
+            Check(SoftwarePublisherPolicyStore.SyncCapability(config).SequenceEqual(new[] { "software_publisher_policy_sync:1" }),
+                "An allowed compatible agent did not advertise synchronization with the embedded policy root.");
             Check(SoftwarePublisherPolicyStore.ReadStatus(root, machineId).State == "not_managed",
                 "An untouched agent must remain in legacy mode.");
             Check(SoftwarePublisherPolicyStore.EffectivePins(config, "msi", "install", new Dictionary<string, string>()).SequenceEqual(config.SoftwareMsiTrustedPublisherSha256),
