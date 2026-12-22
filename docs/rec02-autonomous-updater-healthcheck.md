@@ -20,4 +20,18 @@ O uninstall remove apenas as duas tarefas NightOwl conhecidas (Tray e Healthchec
 
 Cobertura automatizada inclui JSON corrompido, preservação byte a byte, repetição idempotente, divergência de identidade, estados do serviço, update ativo, serviço desabilitado, binding inesperado, timeout e contrato XML da tarefa. Os testes não registram tarefa nem contatam produção.
 
-A mudança está sendo preparada para RC49.7. Não foi publicada, assinada ou implantada nesta etapa; não foi executada em endpoints reais. Configuração v9 permanece intacta. Antes da distribuição, validar o instalador em ambiente de teste e observar separadamente `healthcheck.periodic.completed` e heartbeats recebidos.
+## Estado RC49.7 — 22/12/2026
+
+A PR #130 foi integrada por merge commit normal no SHA `1c867f41a35a580d0f909cec64033812c0530951`, incluindo a otimização backend da PR #129. O pacote `0.1.1.0-rc49.7` foi construído e publicado pelo publisher oficial, canal `development`, com a chave `nightowl-release-2026-02`. O backend importa a release como pausada, não obrigatória e com rollout 0%; não foi criada campanha nem job e nenhum endpoint foi atualizado.
+
+O pacote contém o healthcheck local e preserva a configuração operacional v9. A publicação e o deploy do código não provam que uma instalação de endpoint já recebeu a tarefa: isso depende da instalação/atualização autorizada do pacote no endpoint. Heartbeats autenticados continuam sendo a evidência de saúde remota.
+
+## Estado do deploy
+
+- Backend em `1c867f41a35a580d0f909cec64033812c0530951`; `manage.py check` passou e `migrate --plan` não tinha operações.
+- O relatório inicial DB-01 foi executado com sucesso em janela de 24 horas; as três consultas terminaram entre 5,67 ms e 353,22 ms, dentro do statement timeout de 5 s.
+- O timer somente de leitura `nightowl-database-growth-report.timer` foi instalado e habilitado depois da amostra manual. A execução diária está agendada; o timer não altera dados nem ativa campanhas.
+- `nightowl.service`, `nightowl-terminal.service`, Nginx e PostgreSQL estavam ativos após o deploy. O relay não foi reiniciado. Não havia sessões/conexões de terminal ativas antes do restart do backend.
+- O diretório não rastreado `/opt/nightowl/certs/` foi preservado. Nenhum backup integral, migration operacional ou atualização de endpoint foi executado.
+
+O pacote assinado continua disponível para homologação manual. A retomada ou seleção explícita de uma release por endpoint continua sujeita à autorização existente; não foi habilitada distribuição automática.
