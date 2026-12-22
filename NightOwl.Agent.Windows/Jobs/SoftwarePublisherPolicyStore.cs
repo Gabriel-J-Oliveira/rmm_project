@@ -247,10 +247,28 @@ internal static class SoftwarePublisherPolicyStore
         {
             using JsonDocument document = JsonDocument.Parse(stream, new JsonDocumentOptions { MaxDepth = 8 });
             JsonElement keys = document.RootElement.GetProperty("keys");
-            return keys.EnumerateObject().Where(item => Regex.IsMatch(item.Name, "^[A-Za-z0-9._-]{1,100}$"))
-                .ToDictionary(item => item.Name, item => item.Value.GetString() ?? "", StringComparer.Ordinal);
+            Dictionary<string, string> trusted = new(StringComparer.Ordinal);
+            foreach (JsonProperty item in keys.EnumerateObject())
+            {
+                string publicKey = item.Value.GetString() ?? "";
+                if (Regex.IsMatch(item.Name, "^[A-Za-z0-9._-]{1,100}$") && IsTrustedPublicKey(publicKey))
+                    trusted.Add(item.Name, publicKey);
+            }
+            return trusted;
         }
         catch { return new(StringComparer.Ordinal); }
+    }
+    private static bool IsTrustedPublicKey(string publicKey)
+    {
+        if (!publicKey.StartsWith("-----BEGIN PUBLIC KEY-----", StringComparison.Ordinal)
+            || publicKey.Contains("PRIVATE KEY", StringComparison.Ordinal)) return false;
+        try
+        {
+            using RSA key = RSA.Create();
+            key.ImportFromPem(publicKey);
+            return key.KeySize >= 2048;
+        }
+        catch { return false; }
     }
     private static string PolicyPath(string dir) => Path.Combine(dir, "software-publisher-policy.json");
     private static string ManagedPath(string dir) => Path.Combine(dir, "software-publisher-policy-managed");

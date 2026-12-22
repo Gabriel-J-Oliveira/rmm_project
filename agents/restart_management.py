@@ -72,7 +72,7 @@ def endpoint_allowed(endpoint, *, require_capability=True, manual=False):
     if (not endpoint.is_active or endpoint.has_terminal_lifecycle or not endpoint.machine_id
             or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).exclude(pk=endpoint.pk).exists()):
         return False, 'identity_unavailable'
-    if not (endpoint.os_name or '').lower().startswith('windows'):
+    if not re.search(r'\bwindows\b', endpoint.os_name or '', re.IGNORECASE):
         return False, 'windows_endpoint_required'
     hardware_identity = f"{endpoint.manufacturer} {endpoint.model}".casefold()
     if 'server' in endpoint.os_name.casefold() or any(marker in hardware_identity for marker in (

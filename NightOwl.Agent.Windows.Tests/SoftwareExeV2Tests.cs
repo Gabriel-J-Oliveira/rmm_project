@@ -12,10 +12,13 @@ internal static class SoftwareExeV2Tests
 
     internal static async Task RunAsync()
     {
-        Check(SoftwareInstallation.ExeCapabilities(new AgentConfig()).Count() == 0,
-            "EXE capabilities were announced while local policy is disabled.");
+        AgentConfig defaults = new() { JobsPath = Path.Combine(Path.GetTempPath(), "nightowl-default-policy-" + Guid.NewGuid().ToString("N")) };
+        Check(defaults.SoftwareMsiOperationsEnabled && defaults.SoftwareExeOperationsEnabled &&
+            SoftwareInstallation.ExeCapabilities(defaults).Count() == 0,
+            "Default executor readiness must not announce capabilities without publisher trust.");
         AgentConfig capabilityConfig = new()
         {
+            SoftwareMsiOperationsEnabled = false,
             SoftwareExeOperationsEnabled = true,
             SoftwareMsiTrustedPublisherSha256 = new() { new string('A', 64) },
         };

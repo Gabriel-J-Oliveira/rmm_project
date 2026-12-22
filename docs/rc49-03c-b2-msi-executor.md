@@ -16,13 +16,14 @@ The backend dispatch gate `NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED` remains
 
 ## Windows execution policy
 
-New local config fields are intentionally opt-in and default closed:
+Agent configuration migration v10 enables the MSI and EXE executor switches and permits the typed `install_software` job for compatible agents by default. Existing v9 configurations are upgraded on the next compatible signed agent start; fresh configurations use the same defaults. This removes repeated per-endpoint enablement. It does not grant operator permission or make an endpoint eligible by itself.
 
-- `softwareMsiOperationsEnabled`: `false` by default.
+- `softwareMsiOperationsEnabled`: `true` by default from config v10.
+- `softwareExeOperationsEnabled`: `true` by default from config v10.
 - `softwareMsiTrustedPublisherSha256`: empty by default; requires one or more exact 64-hex SHA-256 hashes of trusted publisher certificates.
 - `softwareMsiMaxArtifactBytes`: defaults to 1 GiB and cannot exceed 1 GiB.
 
-Capabilities `software_msi_install:1`, `software_msi_update:1`, and `software_msi_uninstall:1` are announced only when the local executor switch is on, the artifact bound is valid, at least one valid publisher pin is present, and `install_software` is in the locally allowed job types. Missing or malformed policy blocks execution and does not advertise the capabilities. This policy is distinct from the legacy v1 catalog flag.
+Capabilities `software_msi_install:1`, `software_msi_update:1`, and `software_msi_uninstall:1` are announced only when the executor switch is on, the artifact bound is valid, `install_software` is allowed, and a usable approved publisher trust policy/pin authorizes each operation. EXE capabilities follow the same trust rule with their separate operation names. Missing or malformed trust blocks execution and does not advertise capabilities. This policy is distinct from the legacy v1 catalog flag, which remains unchanged and off by default.
 
 The agent requires Windows Authenticode chain validation plus a signer certificate SHA-256 match against the local pin list. MSI arguments are fixed by operation (`/i <staged MSI> /qn /norestart ALLUSERS=1` or `/x {ProductCode} /qn /norestart`); no command shell, arbitrary command, MSI property, transform, user-supplied path, or reboot command is accepted.
 

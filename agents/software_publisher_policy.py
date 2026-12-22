@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from datetime import timedelta
+from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
@@ -83,7 +84,17 @@ def _policy_clock():
 
 def _signer():
     key_id = str(getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SIGNING_KEY_ID', '') or '').strip()
+    key_path = str(getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PATH', '') or '').strip()
     pem = str(getattr(settings, 'NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PEM', '') or '').strip()
+    if key_path:
+        try:
+            pem = Path(key_path).read_text(encoding='ascii').strip()
+        except Exception:
+            raise PublisherPolicyError('publisher_policy_signer_invalid') from None
+    # django-environ intentionally preserves escaped newlines in quoted .env
+    # values. This lets the protected runtime environment store a PEM as one
+    # quoted value without putting a multiline secret into the file parser.
+    pem = pem.replace('\\r\\n', '\n').replace('\\n', '\n').replace('\\r', '\r')
     if not key_id or not re.fullmatch(r'[A-Za-z0-9._-]{1,100}', key_id) or not pem:
         raise PublisherPolicyError('publisher_policy_signer_unconfigured')
     try:

@@ -1,4 +1,5 @@
 import uuid
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
@@ -171,6 +172,33 @@ class NativeActionCatalogApiTests(TestCase):
                           'collect_software', 'collect_logs', 'windows_update_scan'):
             with self.subTest(action=action_id):
                 self.assertTrue(actions[action_id]['availability']['enabled'])
+
+    def test_windows_update_install_uses_its_versioned_capability_gate(self):
+        from .internal_jobs import internal_capability
+        url = reverse('native-action-catalog-endpoint', args=[self.endpoint.pk])
+        with patch('agents.internal_jobs.internal_capability', return_value=False):
+            action = next(item for item in self.client.get(url).json()['actions']
+                          if item['id'] == 'windows_update_install')
+        self.assertFalse(action['availability']['enabled'])
+        self.assertEqual(action['availability']['reason'], 'action_capability_unconfirmed')
+
+        InventorySnapshot.objects.create(
+            machine=self.endpoint, collected_at=timezone.now(), received_at=timezone.now(),
+            raw_payload={'snapshot_source': 'heartbeat', 'machine_id': self.endpoint.machine_id,
+                         'agent_version': self.endpoint.agent_version,
+                         'agent': {'capabilities': ['windows_update_install:1']}})
+        with patch('agents.internal_jobs.internal_capability', wraps=internal_capability):
+            action = next(item for item in self.client.get(url).json()['actions']
+                          if item['id'] == 'windows_update_install')
+        self.assertTrue(action['availability']['enabled'])
+
+    def test_printer_operation_uses_printer_gate_not_generic_operation_map(self):
+        url = reverse('native-action-catalog-endpoint', args=[self.endpoint.pk])
+        with patch('agents.printer_operations._endpoint_allowed', return_value=(True, '')):
+            with patch('agents.printer_operations.unreconciled_printer_operation', return_value=False):
+                action = next(item for item in self.client.get(url).json()['actions']
+                              if item['id'] == 'printer_profile_operation')
+        self.assertTrue(action['availability']['enabled'])
 
     def test_approved_script_manual_availability_uses_versioned_capability_not_automation_flag(self):
         from .script_library import DEMO, capability
