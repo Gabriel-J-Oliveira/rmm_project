@@ -70,7 +70,23 @@ public sealed class Worker : BackgroundService
     {
         await Task.Yield();
         AgentConfig config = _loadConfig();
-        AgentState state = _stateService.Load(config);
+        AgentStateLoadResult stateLoad = _stateService.LoadForStartup(config);
+        AgentState state = stateLoad.State;
+        if (stateLoad.Recovery is not null)
+        {
+            try
+            {
+                await _logger.LogAsync("state.load.self_repaired", "Corrupt agent runtime state was preserved and a minimal state was initialized.", new
+                {
+                    recovery_code = "AGENT_STATE_JSON_QUARANTINED",
+                    reason = stateLoad.Recovery.Reason,
+                    quarantine_file = stateLoad.Recovery.QuarantineFileName,
+                    sha256 = stateLoad.Recovery.Sha256,
+                    original_size_bytes = stateLoad.Recovery.OriginalSizeBytes
+                }, stoppingToken, "warning");
+            }
+            catch (Exception) when (!stoppingToken.IsCancellationRequested) { }
+        }
         await _logger.LogAsync("config.loaded", "Agent config loaded.", new { config.AgentVersion, config.ServerBaseUrl }, stoppingToken);
         await _logger.LogAsync("config.normalized", "Agent URLs normalized.", new
         {

@@ -169,6 +169,8 @@ try
         TestPreservesIdentityAndEndpoints();
         TestPreservesIntervals();
         TestAgentStateHeartbeatPreservesInstalledLifecycle();
+        TestCorruptAgentStateIsQuarantinedWithoutLosingIdentity();
+        TestAgentStateIdentityMismatchIsNotRepaired();
         TestAgentStateJobPullAndCollectionPreserveLifecycle();
         TestAgentStateRuntimeDoesNotRewriteUninstalledLifecycle();
         TestAgentStateRuntimePreservesUnknownPropertiesAndRecentJobs();
@@ -240,6 +242,8 @@ try
     TestRunningUpdateWaitsForActiveHandshakeBeforeRecovery();
     TestCompletedUpdateJobIsIgnoredOnLaterRestart();
     TestAgentStateHeartbeatPreservesInstalledLifecycle();
+        TestCorruptAgentStateIsQuarantinedWithoutLosingIdentity();
+        TestAgentStateIdentityMismatchIsNotRepaired();
     TestAgentStateJobPullAndCollectionPreserveLifecycle();
     TestAgentStateRuntimeDoesNotRewriteUninstalledLifecycle();
     TestAgentStateRuntimePreservesUnknownPropertiesAndRecentJobs();
@@ -1615,6 +1619,62 @@ static void TestAgentStateHeartbeatPreservesInstalledLifecycle()
         Require(!root.TryGetProperty("uninstalled_at", out _), "Heartbeat save should not create uninstalled_at for installed lifecycle.");
         Require(root.GetProperty("lastHeartbeatAt").GetString() == "2026-01-15T10:25:00+00:00", "Heartbeat save should persist lastHeartbeatAt.");
         Require(root.GetProperty("custom_persistent").GetString() == "keep", "Heartbeat save should preserve unknown persistent fields.");
+    }
+    finally
+    {
+        DeleteTempDir(dir);
+    }
+}
+
+static void TestCorruptAgentStateIsQuarantinedWithoutLosingIdentity()
+{
+    string dir = CreateTempDir();
+    try
+    {
+        string statePath = Path.Combine(dir, "agent.state.json");
+        byte[] original = new byte[] { 0, 0, 0, 0, 0x7f, 0xff };
+        File.WriteAllBytes(statePath, original);
+        AgentConfig config = NewStateTestConfig(statePath);
+
+        AgentStateLoadResult result = new StateService().LoadForStartup(config);
+
+        Require(result.Recovery?.Reason == "invalid_json", "Invalid runtime state should produce a specific recovery result.");
+        Require(result.State.MachineId == config.MachineId, "Self-repair must retain the already validated Machine ID.");
+        Require(!File.Exists(statePath), "Corrupt state should be moved out of the active path.");
+        string[] quarantine = Directory.GetFiles(dir, "agent.state.json.corrupt-*.json");
+        Require(quarantine.Length == 1, "Exactly one corrupt state file should be quarantined.");
+        Require(File.ReadAllBytes(quarantine[0]).SequenceEqual(original), "Quarantine must preserve the original bytes exactly.");
+        Require(result.Recovery!.Sha256 == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(original)).ToLowerInvariant(),
+            "Recovery evidence must identify the preserved bytes by SHA-256.");
+
+        AgentStateLoadResult second = new StateService().LoadForStartup(config);
+        Require(second.Recovery is null && second.State.MachineId == config.MachineId,
+            "A repeat startup after quarantine should be idempotent and load a clean minimal state.");
+        Require(Directory.GetFiles(dir, "agent.state.json.corrupt-*.json").Length == 1,
+            "An idempotent startup must not create another quarantine copy.");
+    }
+    finally
+    {
+        DeleteTempDir(dir);
+    }
+}
+
+static void TestAgentStateIdentityMismatchIsNotRepaired()
+{
+    string dir = CreateTempDir();
+    try
+    {
+        string statePath = Path.Combine(dir, "agent.state.json");
+        File.WriteAllText(statePath, "{\"machine_id\":\"different-machine\"}");
+        AgentConfig config = NewStateTestConfig(statePath);
+        bool rejected = false;
+        try { _ = new StateService().LoadForStartup(config); }
+        catch (InvalidDataException ex) { rejected = ex.Message == "STATE_RECOVERY_MACHINE_ID_MISMATCH"; }
+
+        Require(rejected, "State identity mismatch must fail closed rather than being repaired.");
+        Require(File.Exists(statePath), "Identity-conflicting state must remain untouched for investigation.");
+        Require(!Directory.GetFiles(dir, "agent.state.json.corrupt-*.json").Any(),
+            "Identity-conflicting state must not be quarantined as malformed JSON.");
     }
     finally
     {

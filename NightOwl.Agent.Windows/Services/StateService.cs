@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Security.Cryptography;
 using NightOwl.Agent.Shared;
 using NightOwl.Agent.Windows.Models;
 
@@ -15,6 +16,51 @@ public sealed class StateService
     public AgentState Load(AgentConfig config)
     {
         return Load(config.StatePath, config.MachineId);
+    }
+
+    internal AgentStateLoadResult LoadForStartup(AgentConfig config)
+    {
+        if (!File.Exists(config.StatePath))
+            return new AgentStateLoadResult(new AgentState { MachineId = config.MachineId }, null);
+
+        byte[] bytes = File.ReadAllBytes(config.StatePath);
+        AgentState state;
+        try
+        {
+            state = JsonSerializer.Deserialize<AgentState>(bytes, JsonOptions)
+                ?? throw new JsonException("Agent state root is null.");
+        }
+        catch (JsonException)
+        {
+            if (string.IsNullOrWhiteSpace(config.MachineId))
+                throw new InvalidDataException("STATE_RECOVERY_IDENTITY_UNAVAILABLE");
+
+            string hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+            string quarantinePath = QuarantineCorruptState(config.StatePath, hash);
+            return new AgentStateLoadResult(
+                new AgentState { MachineId = config.MachineId },
+                new AgentStateRecovery("invalid_json", Path.GetFileName(quarantinePath), hash, bytes.LongLength));
+        }
+
+        if (!string.IsNullOrWhiteSpace(state.MachineId)
+            && !string.IsNullOrWhiteSpace(config.MachineId)
+            && !state.MachineId.Equals(config.MachineId, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("STATE_RECOVERY_MACHINE_ID_MISMATCH");
+
+        if (string.IsNullOrWhiteSpace(state.MachineId))
+            state.MachineId = config.MachineId;
+        return new AgentStateLoadResult(state, null);
+    }
+
+    private static string QuarantineCorruptState(string statePath, string sha256)
+    {
+        string directory = Path.GetDirectoryName(statePath) ?? ".";
+        string fileName = Path.GetFileName(statePath);
+        string stamp = DateTimeOffset.UtcNow.ToString("yyyyMMddTHHmmssfffZ");
+        string suffix = sha256[..Math.Min(16, sha256.Length)];
+        string destination = Path.Combine(directory, $"{fileName}.corrupt-{stamp}-{suffix}-{Guid.NewGuid():N}.json");
+        File.Move(statePath, destination);
+        return destination;
     }
 
     internal static AgentState Load(string statePath, string machineId)
@@ -91,3 +137,6 @@ public sealed class StateService
         }
     }
 }
+
+internal sealed record AgentStateRecovery(string Reason, string QuarantineFileName, string Sha256, long OriginalSizeBytes);
+internal sealed record AgentStateLoadResult(AgentState State, AgentStateRecovery? Recovery);

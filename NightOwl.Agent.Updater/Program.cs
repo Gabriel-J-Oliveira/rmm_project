@@ -51,6 +51,7 @@ internal static class Program
                 "check" => await RunCheckAsync(interactive),
                 "update" => await RunUpdateAsync(args, interactive),
                 "status" => RunStatus(interactive),
+                "healthcheck" => RunHealthCheck(interactive),
                 "rollback" => RunRollback(interactive),
                 _ => RunUsage(command, interactive)
             };
@@ -1268,6 +1269,7 @@ internal static class Program
             HealthCheckWaitResult health = WaitForHealthCheck(state, expectRollback: false, TimeSpan.FromSeconds(healthTimeoutSeconds));
             if (health == HealthCheckWaitResult.Completed)
             {
+                EnsureHealthcheckTask(installPath);
                 EnsureTrayLifecycleBestEffort(installPath);
                 CleanupStaging(stagedPath);
                 WriteLog("update.completed", "Update completed after agent health check.", new { update_id = state.UpdateId, job_id = state.JobId, version = manifest.Version, previous_version = installed.Version });
@@ -1346,6 +1348,80 @@ internal static class Program
         return 0;
     }
 
+    private static int RunHealthCheck(bool interactive)
+    {
+        if (!IsAdministrator())
+        {
+            WriteJson(new { ok = false, status = "authorization_required", reason = "administrator_context_required", heartbeat_confirmed = false });
+            return 5;
+        }
+
+        try
+        {
+            AgentConfig config = LoadConfig();
+            if (string.IsNullOrWhiteSpace(config.MachineId) || !config.HasValidToken)
+            {
+                WriteJson(new { ok = false, status = "identity_unavailable", reason = "validated_local_identity_required", heartbeat_confirmed = false });
+                WriteLog("healthcheck.skipped", "Local service healthcheck skipped because validated local identity/configuration is unavailable.", new { reason = "identity_unavailable" });
+                return 6;
+            }
+            if (!Directory.Exists(config.InstallPathOrDefault))
+            {
+                WriteJson(new { ok = false, status = "installation_unavailable", reason = "install_directory_missing", heartbeat_confirmed = false });
+                WriteLog("healthcheck.skipped", "Local service healthcheck skipped because the configured install directory is unavailable.", new { reason = "install_directory_missing" });
+                return 6;
+            }
+
+            using UpdateStateLock updateLock = UpdateStateLock.TryAcquire();
+            if (!updateLock.Acquired)
+            {
+                WriteJson(new { ok = true, status = "skipped", reason = "updater_busy", heartbeat_confirmed = false });
+                return 0;
+            }
+            if (!UpdateStateStore.TryLoad(out UpdateState? updateState, out _))
+            {
+                WriteJson(new { ok = false, status = "skipped", reason = "update_state_unreadable", heartbeat_confirmed = false });
+                WriteLog("healthcheck.skipped", "Local service healthcheck skipped because update state is unreadable.", new { reason = "update_state_unreadable" });
+                return 7;
+            }
+
+            using WindowsAgentServiceControl service = new(ServiceName,
+                Path.Combine(config.InstallPathOrDefault, "NightOwl.Agent.Windows.exe"));
+            AgentServiceHealthResult result = AgentServiceHealthCheck.Run(updateState?.IsActive == true, service);
+            bool ok = result.Status is AgentServiceHealthStatus.Healthy or AgentServiceHealthStatus.Started or AgentServiceHealthStatus.UpdateInProgress;
+            WriteLog("healthcheck.periodic.completed", "Periodic local agent service healthcheck completed.", new
+            {
+                status = result.Status.ToString().ToLowerInvariant(),
+                reason = result.Reason,
+                service_running = result.ServiceRunning,
+                heartbeat_confirmed = false
+            });
+            WriteJson(new
+            {
+                ok,
+                status = result.Status.ToString().ToLowerInvariant(),
+                reason = result.Reason,
+                service_running = result.ServiceRunning,
+                heartbeat_confirmed = false
+            });
+            if (interactive && !HasFlag(Environment.GetCommandLineArgs(), "--quiet"))
+                ShowMessage($"Healthcheck local: {result.Status} ({result.Reason}). Heartbeat não confirmado por esta verificação.",
+                    ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            return ok ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            WriteLog("healthcheck.periodic.failed", "Periodic local agent service healthcheck failed.", new
+            {
+                exception_type = ex.GetType().Name,
+                reason = "local_healthcheck_exception",
+                heartbeat_confirmed = false
+            });
+            WriteJson(new { ok = false, status = "failed", reason = "local_healthcheck_exception", heartbeat_confirmed = false });
+            return 1;
+        }
+    }
+
     private static int RunRollback(bool interactive)
     {
         if (!IsAdministrator())
@@ -1400,7 +1476,7 @@ internal static class Program
 
     private static int RunUsage(string command, bool interactive)
     {
-        string message = $"Comando invalido: {command}. Use check, update, status ou rollback.";
+        string message = $"Comando invalido: {command}. Use check, update, status, healthcheck ou rollback.";
         WriteJson(new { ok = false, error = message });
         if (interactive)
         {
@@ -2401,6 +2477,45 @@ internal static class Program
         StartTrayTaskIfInteractive();
     }
 
+    private static void EnsureHealthcheckTask(string installPath)
+    {
+        string updater = Path.Combine(installPath, "NightOwl.Agent.Updater.exe");
+        if (!File.Exists(updater))
+        {
+            WriteLog("healthcheck.task.deferred", "Healthcheck task lifecycle deferred because updater binary is absent.",
+                new { reason = "updater_binary_missing" });
+            return;
+        }
+
+        const string taskName = "NightOwl Agent Healthcheck";
+        try
+        {
+            string escapedUpdater = System.Security.SecurityElement.Escape(updater) ?? updater;
+            string escapedWorkingDirectory = System.Security.SecurityElement.Escape(installPath) ?? installPath;
+            string startBoundary = DateTime.Now.AddMinutes(5).ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+            string script = $@"
+$taskName = '{taskName}'
+$taskXml = @'
+<?xml version=""1.0"" encoding=""UTF-16""?>
+<Task version=""1.4"" xmlns=""http://schemas.microsoft.com/windows/2004/02/mit/task""><RegistrationInfo><Description>NightOwl local agent service healthcheck and bounded recovery.</Description></RegistrationInfo>
+<Triggers><BootTrigger><Enabled>true</Enabled><Delay>PT2M</Delay></BootTrigger><TimeTrigger><StartBoundary>{startBoundary}</StartBoundary><Enabled>true</Enabled><Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></TimeTrigger></Triggers>
+<Principals><Principal id=""System""><UserId>S-1-5-18</UserId><LogonType>ServiceAccount</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>true</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT2M</ExecutionTimeLimit><Priority>7</Priority></Settings>
+<Actions Context=""System""><Exec><Command>{escapedUpdater}</Command><Arguments>healthcheck --json-output --quiet</Arguments><WorkingDirectory>{escapedWorkingDirectory}</WorkingDirectory></Exec></Actions></Task>
+'@
+Register-ScheduledTask -TaskName $taskName -Xml $taskXml -Force | Out-Null
+";
+            RunPowerShellScript(script, TimeSpan.FromSeconds(20));
+            WriteLog("healthcheck.task.configured", "Periodic local healthcheck task reconciled after agent update.",
+                new { task_name = taskName, interval_minutes = 5, principal_sid = "S-1-5-18" });
+        }
+        catch (Exception ex)
+        {
+            WriteLog("healthcheck.task.failed", "Periodic local healthcheck task could not be reconciled after update.",
+                new { task_name = taskName, error_type = ex.GetType().Name });
+        }
+    }
+
     private static void EnsureTrayTask(string trayPath)
     {
         const string taskName = "NightOwl Agent Tray";
@@ -3398,6 +3513,12 @@ $shortcut.Save()
 
     private sealed class AgentConfig
     {
+        [JsonPropertyName("agentToken")]
+        public string AgentToken { get; set; } = "";
+
+        [JsonPropertyName("machineId")]
+        public string MachineId { get; set; } = "";
+
         [JsonPropertyName("agentVersion")]
         public string AgentVersion { get; set; } = "0.1.0.7";
 
@@ -3415,6 +3536,20 @@ $shortcut.Save()
 
         [JsonIgnore]
         public string InstallPathOrDefault => string.IsNullOrWhiteSpace(InstallPath) ? Paths.InstallDir : InstallPath;
+
+        [JsonIgnore]
+        public bool HasValidToken
+        {
+            get
+            {
+                string value = (AgentToken ?? "").Trim();
+                return !string.IsNullOrWhiteSpace(value)
+                    && !value.Equals("TOKEN", StringComparison.OrdinalIgnoreCase)
+                    && !value.Equals("PLACEHOLDER", StringComparison.OrdinalIgnoreCase)
+                    && !value.Equals("COLE_O_TOKEN_DO_ENDPOINT_AQUI", StringComparison.OrdinalIgnoreCase)
+                    && !value.Contains("COLE_", StringComparison.OrdinalIgnoreCase);
+            }
+        }
     }
 
     private sealed class UpdateManifest

@@ -217,6 +217,7 @@ static void TestUninstallerSourceMarkers()
         "uninstall.binary_remove.retry",
         "uninstall.binary_remove.completed",
         "uninstall.binary_remove.failed",
+        "RemoveVerifiedTask(\"NightOwl Agent Healthcheck\")",
         "WaitForNightOwlProcessesToExit",
         "UNINSTALL_BINARY_REMOVE_FAILED",
         "WriteUninstalledState(rootPath)"

@@ -337,15 +337,17 @@ function Stop-AndRemoveService {
 }
 
 function Remove-Tray {
-    $taskName = "NightOwl Agent Tray"
-    try {
-        schtasks.exe /Delete /TN $taskName /F | Out-Null
-        Add-Action "tray.task.removed" @{ task_name = $taskName }
-        Write-Step "OK" "Tarefa de bandeja removida: $taskName"
-    }
-    catch {
-        Add-Action "tray.task.absent" @{ task_name = $taskName }
-        Write-Step "OK" "Tarefa de bandeja nao encontrada ou ja removida"
+    foreach ($taskName in @("NightOwl Agent Tray", "NightOwl Agent Healthcheck")) {
+        $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($task) {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+            Add-Action "owned.task.removed" @{ task_name = $taskName }
+            Write-Step "OK" "Tarefa removida: $taskName"
+        }
+        else {
+            Add-Action "owned.task.absent" @{ task_name = $taskName }
+            Write-Step "OK" "Tarefa NightOwl nao encontrada: $taskName"
+        }
     }
     Get-Process -Name "NightOwl.Agent.Tray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Add-Action "tray.process.stopped"

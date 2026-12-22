@@ -8,6 +8,40 @@ foreach ($name in @('Get-TelemetryConfig','Merge-AgentRuntimeConfig')) {
     if (-not $fn) { throw "Required installer helper missing: $name" }
     . ([scriptblock]::Create($fn.Extent.Text))
 }
+$healthcheckTaskFn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Install-OrUpdateHealthcheckTask'}, $true)
+if (-not $healthcheckTaskFn) { throw 'Periodic healthcheck task installer missing' }
+$script:registeredTaskXml = ''
+function Get-ScheduledTask { [CmdletBinding()] param([string]$TaskName) return $null }
+function Register-ScheduledTask { param([string]$TaskName, [string]$Xml, [switch]$Force) $script:registeredTaskXml = $Xml }
+function Write-InstallLog { param($Event, $Message, $Data, $Level) }
+function Add-ReportAction { param($Event, $Data) }
+. ([scriptblock]::Create($healthcheckTaskFn.Extent.Text))
+$taskRoot = Join-Path $env:TEMP ('nightowl-healthcheck-task-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $taskRoot | Out-Null
+try {
+    $updaterFixture = Join-Path $taskRoot 'NightOwl.Agent.Updater.exe'
+    Set-Content -LiteralPath $updaterFixture -Value 'fixture' -NoNewline
+    Install-OrUpdateHealthcheckTask -UpdaterExePath $updaterFixture
+    [xml]$registeredTask = $script:registeredTaskXml
+    if (-not $registeredTask.Task.Triggers.BootTrigger -or
+        $registeredTask.Task.Triggers.TimeTrigger.Repetition.Interval -ne 'PT5M' -or
+        $registeredTask.Task.Principals.Principal.UserId -ne 'S-1-5-18' -or
+        $registeredTask.Task.Actions.Exec.Arguments -ne 'healthcheck --json-output --quiet' -or
+        $registeredTask.Task.Settings.MultipleInstancesPolicy -ne 'IgnoreNew') {
+        throw 'Periodic healthcheck task must be idempotent, SYSTEM-scoped, boot-triggered and repeated every five minutes.'
+    }
+} finally {
+    Remove-Item -LiteralPath $taskRoot -Recurse -Force
+}
+$uninstaller = Join-Path $PSScriptRoot '../NightOwl.Agent.Windows/scripts/Uninstall-NightOwlAgentDotNet.ps1'
+$uninstallErrors = $null
+$uninstallAst = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $uninstaller), [ref]$null, [ref]$uninstallErrors)
+if ($uninstallErrors.Count) { throw 'Uninstaller parse failed' }
+$removeTrayFn = $uninstallAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Remove-Tray'}, $true)
+if (-not $removeTrayFn -or $removeTrayFn.Extent.Text -notmatch 'NightOwl Agent Healthcheck' -or
+    $removeTrayFn.Extent.Text -notmatch 'Unregister-ScheduledTask') {
+    throw 'Uninstall must remove the owned periodic healthcheck task without broad task cleanup.'
+}
 function New-GeneratedConfig {
     [ordered]@{agentToken='new-fixture-token'; machineId='fixture-machine'; agentVersion='fixture-version';
         installPath='C:\Fixture\AgentDotNet'; serverBaseUrl='https://isolated.invalid';
