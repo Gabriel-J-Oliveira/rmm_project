@@ -38,8 +38,11 @@ def software_center(request):
         'can_download_packages': request.user.is_superuser or request.user.has_perm('agents.download_softwarepackage'),
         'can_configure_software_profiles': request.user.is_superuser or request.user.has_perm('agents.configure_softwarepackageprofile'),
         'can_approve_software_profiles': request.user.is_superuser or request.user.has_perm('agents.approve_softwarepackageprofile'),
-        'can_execute_software_operations': (has_homologated_operations_access(request.user)
-            or request.user.is_superuser or request.user.has_perm('agents.execute_softwarepackageoperation')),
+        # Manual one-endpoint operations use the permanent homologated-operations
+        # authorization checked by software_operation_create. Do not expose an
+        # enabled UI from the legacy per-operation permission alone; campaigns
+        # retain their own execution permission and controls below.
+        'can_execute_software_operations': has_homologated_operations_access(request.user),
         'software_campaigns_enabled': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False)),
         'software_campaign_dispatch_enabled': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED', False)
             and getattr(settings, 'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', False)),

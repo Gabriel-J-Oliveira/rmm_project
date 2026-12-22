@@ -9,6 +9,7 @@ from unittest import skipUnless
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.core.exceptions import ValidationError
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.test import Client, TestCase, override_settings
@@ -29,6 +30,24 @@ class SoftwareCenterDataTests(TestCase):
             hostname=hostname, machine_id=str(uuid.uuid4()), agent_token_hash=token_digit * 64,
             status=AgentMachine.STATUS_ONLINE, last_seen_at=timezone.now(),
         )
+
+    def test_manual_operation_ui_uses_permanent_homologated_authorization(self):
+        user_model = get_user_model()
+        legacy_operator = user_model.objects.create_user('software-legacy-permission', is_staff=True)
+        legacy_operator.user_permissions.add(Permission.objects.get(
+            content_type__app_label='agents', codename='execute_softwarepackageoperation'))
+        self.client.force_login(legacy_operator)
+        response = self.client.get(reverse('software-inventory'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'data-can-execute-operations="false"')
+
+        permanent_operator = user_model.objects.create_user('software-permanent-permission', is_staff=True)
+        permanent_operator.user_permissions.add(Permission.objects.get(
+            content_type__app_label='agents', codename='use_homologated_operations'))
+        self.client.force_login(permanent_operator)
+        response = self.client.get(reverse('software-inventory'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'data-can-execute-operations="true"')
 
     def snapshot(self, endpoint, *, name='Acme Client', version='2.1', age=timedelta(minutes=5)):
         collected = timezone.now() - age
