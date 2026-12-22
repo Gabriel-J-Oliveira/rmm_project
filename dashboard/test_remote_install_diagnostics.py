@@ -13,7 +13,7 @@ from agents.models import AgentMachine, AgentRelease
 from dashboard import remote_install as runner
 from dashboard.installer_contract import InstallerContractFailure
 from dashboard.models import RemoteInstallJob
-from dashboard.test_remote_install import COMPUTER, READY, CONTRACT, recorded_outputs
+from dashboard.test_remote_install import COMPUTER, ENDPOINT_IP, READY, CONTRACT, recorded_outputs
 
 
 PASSWORD = 'SUPER_SECRET_REMOTE_INSTALL_91827'
@@ -180,8 +180,10 @@ class InstallDiagnosticTests(TestCase):
             (b'NIGHTOWL_INSTALL:STA', b'', None, False),
             (b'RTED\n' + PASSWORD.encode() + b'\nNIGHTOWL_INSTALL:FINISHED:37\n', TOKEN.encode(), 37, True)]
         events = []
-        with mock.patch.object(runner, '_new_winrm_protocol', return_value=protocol):
+        with mock.patch.object(runner, '_new_winrm_protocol', return_value=protocol), \
+                mock.patch.object(runner, '_verify_remote_identity_session'):
             code = runner._remote_script(COMPUTER['fqdn'], 'admin', PASSWORD, 'static', 30,
+                                         endpoint_ip=ENDPOINT_IP, expected_computer=COMPUTER,
                                          on_event=lambda event, value: events.append((event, value)))
         self.assertEqual(code, 37)
         self.assertEqual(events, [('STARTED', None), ('FINISHED', 37)])

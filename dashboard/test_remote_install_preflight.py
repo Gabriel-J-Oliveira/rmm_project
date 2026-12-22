@@ -524,7 +524,9 @@ class WinRMProbeTests(TestCase):
         protocol.run_command.return_value = 'synthetic-command'
         protocol.get_command_output_raw.return_value = (json.dumps(REMOTE_OK).encode(), b'synthetic-stderr', 0, True)
         result = preflight._winrm_probe('lab-01.control.local', 'SyntheticAdmin', SENTINEL)
-        self.assertEqual(result, REMOTE_OK)
+        self.assertEqual(result['hostname'], REMOTE_OK['hostname'])
+        self.assertEqual(result['_remote_execution'], {
+            'exit_code': 0, 'error_category': 'POWERSHELL_RUNTIME', 'stderr': 'synthetic-stderr'})
         kwargs = protocol_class.call_args.kwargs
         self.assertEqual(kwargs['endpoint'], 'https://lab-01.control.local:5986/wsman')
         self.assertEqual(kwargs['transport'], 'ntlm')
@@ -624,6 +626,27 @@ class WinRMProbeTests(TestCase):
                 preflight._winrm_probe('lab-01.control.local', 'SyntheticAdmin', SENTINEL)
         self.assertEqual(raised.exception.code, 'REMOTE_TIMEOUT')
         self.assertNotIn(SENTINEL, str(raised.exception))
+        protocol.cleanup_command.assert_called_once()
+        protocol.close_shell.assert_called_once()
+
+    @mock.patch('winrm.protocol.Protocol')
+    def test_remote_powershell_failure_preserves_sanitized_stderr_exit_and_stage(self, protocol_class):
+        protocol = protocol_class.return_value
+        protocol.open_shell.return_value = 'synthetic-shell'
+        protocol.run_command.return_value = 'synthetic-command'
+        protocol.get_command_output_raw.side_effect = [
+            (b'', b'At line: 8 ParserError; NIGHTOWL_AGENT_', None, False),
+            (b'', b'TOKEN=' + SENTINEL.encode(), 1, True),
+        ]
+        with self.assertRaises(preflight.ProbeFailure) as raised:
+            preflight._winrm_probe('lab-01.control.local', 'SyntheticAdmin', SENTINEL)
+        failure = raised.exception
+        self.assertEqual(failure.code, 'REMOTE_POWERSHELL_SYNTAX_ERROR')
+        self.assertEqual(failure.stage, 'REMOTE_PARSE')
+        self.assertEqual(failure.remote_exit_code, 1)
+        self.assertEqual(failure.remote_error_category, 'POWERSHELL_SYNTAX')
+        self.assertIn('[redacted]', failure.remote_stderr)
+        self.assertNotIn(SENTINEL, failure.remote_stderr)
         protocol.cleanup_command.assert_called_once()
         protocol.close_shell.assert_called_once()
 
