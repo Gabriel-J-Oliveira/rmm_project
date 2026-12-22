@@ -1,4 +1,4 @@
-<article class="endpoint-terminal" data-terminal-panel data-request-url="{% url 'terminal-session-request' endpoint.pk %}" data-inline-authorization="{{ terminal_conpty_inline_authorization|yesno:'true,false' }}">
+<article class="endpoint-terminal" data-terminal-panel data-request-url="{% url 'terminal-session-request' endpoint.pk %}">
     <header class="terminal-header">
         <div><h2>Terminal remoto</h2><p>PowerShell com autorização e consentimento local. A sessão não usa privilégios administrativos.</p></div>
         <div class="terminal-actions"><button type="button" data-terminal-start disabled>Solicitar sessão</button><button type="button" data-terminal-stop disabled>Encerrar</button><button type="button" data-terminal-minimize aria-label="Minimizar terminal" title="Minimizar terminal" hidden>_</button><button type="button" data-terminal-close aria-label="Encerrar terminal" title="Encerrar sessão">×</button></div>
@@ -7,20 +7,8 @@
     <div class="install-credential-overlay terminal-authorization-modal" data-terminal-authorization-modal hidden>
         <section class="install-credential-modal" role="dialog" aria-modal="true" aria-labelledby="terminal-authorization-title">
             <header class="terminal-authorization-header"><h2 id="terminal-authorization-title">Autorizar terminal assistido</h2><button type="button" data-terminal-authorization-dismiss aria-label="Fechar autorização">×</button></header>
-            <div data-terminal-authorization-options>
-                <p class="install-muted">A autorização dura o período selecionado. Cada sessão de terminal expira em até {{ terminal_session_limit_minutes }} minutos, independentemente dessa validade, e ainda exige consentimento individual no Tray.</p>
-                <form data-terminal-authorization-form>
-                    <label>Duração da autorização
-                        <select data-terminal-authorization-duration required>
-                            <option value="15">15 minutos</option>
-                            <option value="30" selected>30 minutos</option>
-                            <option value="60">60 minutos</option>
-                        </select>
-                    </label>
-                    <footer><button type="button" data-terminal-authorization-close>Cancelar</button><button class="install-button install-primary" type="submit">Continuar</button></footer>
-                </form>
-            </div>
             <div data-terminal-authorization-wait hidden role="status" aria-live="polite">
+                <p class="install-muted">Cada sessão exige consentimento individual no Tray e expira automaticamente em até {{ terminal_session_limit_minutes }} minutos.</p>
                 <p class="install-muted" data-terminal-authorization-state>Solicitando autorização...</p>
                 <p class="install-muted">Aprove o pedido no Tray da sessão Windows correta. Esta janela pode ser cancelada a qualquer momento.</p>
                 <footer><button type="button" data-terminal-authorization-cancel>Cancelar sessão</button></footer>

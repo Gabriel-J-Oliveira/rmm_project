@@ -18,13 +18,9 @@
     if (!csrfInput) return;
     const csrf = csrfInput.value;
     const authorizationModal = panel.querySelector('[data-terminal-authorization-modal]');
-    const authorizationForm = panel.querySelector('[data-terminal-authorization-form]');
-    const authorizationOptions = panel.querySelector('[data-terminal-authorization-options]');
     const authorizationWait = panel.querySelector('[data-terminal-authorization-wait]');
     const authorizationState = panel.querySelector('[data-terminal-authorization-state]');
-    const authorizationDuration = panel.querySelector('[data-terminal-authorization-duration]');
     const authorizationCancel = panel.querySelector('[data-terminal-authorization-cancel]');
-    const authorizationClose = panel.querySelector('[data-terminal-authorization-close]');
     const authorizationDismiss = panel.querySelector('[data-terminal-authorization-dismiss]');
     if (authorizationModal.parentElement !== document.body) document.body.appendChild(authorizationModal);
     let session = null, socket = null, terminal = null, fit = null, timer = null, observer = null;
@@ -232,7 +228,6 @@
         generation++; ready = false; clearTimeout(timer); clearTimeout(resizeTimer);
         clearTimeout(noticeTimer); closeMenu();
         authorizationModal.hidden = true;
-        authorizationOptions.hidden = false;
         authorizationWait.hidden = true;
         observer?.disconnect(); observer = null;
         const id = session?.session_id;
@@ -369,21 +364,13 @@
         } catch (_) { if (gen===generation) end('Falha ao consultar o estado do consentimento.'); }
     }
     function openAuthorizationDialog() {
-        if (panel.dataset.inlineAuthorization !== 'true') {
-            submitAuthorization(null);
-            return;
-        }
-        authorizationOptions.hidden = false;
-        authorizationWait.hidden = true;
-        authorizationModal.hidden = false;
-        authorizationDuration.focus();
+        submitAuthorization();
     }
     function closeAuthorizationDialog() {
         authorizationModal.hidden = true;
         restoreFocus();
     }
     function showAuthorizationWait(text) {
-        authorizationOptions.hidden = true;
         authorizationWait.hidden = false;
         authorizationState.textContent = text;
         authorizationModal.hidden = false;
@@ -392,16 +379,13 @@
     function closeAuthorizationWait() {
         authorizationModal.hidden = true;
         authorizationWait.hidden = true;
-        authorizationOptions.hidden = false;
     }
-    authorizationClose.addEventListener('click', closeAuthorizationDialog);
     authorizationCancel.addEventListener('click', () => end('Cancelado'));
     authorizationDismiss.addEventListener('click', () => {
         if (!authorizationWait.hidden) end('Cancelado');
         else closeAuthorizationDialog();
     });
-    async function submitAuthorization(minutes) {
-        if (minutes !== null && ![15,30,60].includes(minutes)) return;
+    async function submitAuthorization() {
         persistShell();
         shell?.classList.add('is-terminal-active');
         showAuthorizationWait('Solicitando autorização...');
@@ -413,7 +397,6 @@
         const gen=++generation, at=performance.now();
         try {
             const payload = {type:'request',protocol:1,mode:'conpty'};
-            if (minutes !== null) payload.authorization_minutes = minutes;
             const value = await request(panel.dataset.requestUrl,payload);
             if (gen !== generation) { cancel(value.session_id); return; }
             session=value; metric('request_to_authorized',performance.now()-at);
@@ -421,11 +404,6 @@
             poll(gen);
         } catch (_) { if(gen===generation) end('Não foi possível solicitar a autorização.'); }
     }
-    authorizationForm.addEventListener('submit', event => {
-        event.preventDefault();
-        if (!authorizationForm.reportValidity()) return;
-        submitAuthorization(Number(authorizationDuration.value));
-    });
     start.addEventListener('click', openAuthorizationDialog);
     stop.addEventListener('click',() => end('Encerrado'));
     closeButton?.addEventListener('click', () => end('Encerrado'));

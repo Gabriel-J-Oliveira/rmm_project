@@ -243,12 +243,12 @@ def validate_reference(value):
 
 def validate_dispatch(job, value):
     script = resolve(value['script_id'], value['script_version'])
-    if not getattr(settings, 'NIGHTOWL_APPROVED_SCRIPTS_ENABLED', False):
-        raise ValueError('approved_scripts_disabled')
     try:
         occurrence = job.automation_occurrence
     except ObjectDoesNotExist:
         occurrence = None
+    if occurrence is not None and not getattr(settings, 'NIGHTOWL_APPROVED_SCRIPTS_ENABLED', False):
+        raise ValueError('approved_scripts_disabled')
     if occurrence is not None and not script.automation_approved:
         raise ValueError('script_automation_not_approved')
     from .automation import endpoint_identity
@@ -433,9 +433,8 @@ class ApprovedScriptBatchExecuteView(APIView):
         data = request.data if isinstance(request.data, dict) else {}
         if set(data) != {'endpoint_ids', 'script'} or not isinstance(data.get('endpoint_ids'), list) or not 1 <= len(data['endpoint_ids']) <= 50:
             return Response({'error': 'invalid_request'}, status=400)
-        if (not request.user.is_active or not is_nightowl_technical_user(request.user)
-                or not request.user.has_perm('agents.add_agentjob')
-                or not request.user.has_perm('agents.execute_approvedscriptversion')):
+        from config.authz import has_homologated_operations_access
+        if (not request.user.is_active or not has_homologated_operations_access(request.user)):
             return Response({'error': 'script_execution_forbidden'}, status=403)
         try:
             reference = validate_reference(data['script'])
@@ -475,9 +474,9 @@ class ApprovedScriptEndpointsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if (not request.user.is_active or not is_nightowl_technical_user(request.user)
-                or not request.user.has_perm('agents.view_agentmachine')
-                or not request.user.has_perm('agents.execute_approvedscriptversion')):
+        from config.authz import has_homologated_operations_access
+        if (not request.user.is_active or not has_homologated_operations_access(request.user)
+                or not request.user.has_perm('agents.view_agentmachine')):
             return Response({'error': 'script_execution_forbidden'}, status=403)
         query = str(request.query_params.get('q', '')).strip()[:120]
         if len(query) < 2:

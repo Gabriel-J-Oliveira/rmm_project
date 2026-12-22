@@ -1138,9 +1138,12 @@ function Get-TelemetryConfig($ExistingConfig) {
 }
 
 function Merge-AgentRuntimeConfig($GeneratedConfig, $ExistingConfig, [bool]$ServerChanged = $false) {
-    # Identity/credentials/version/installPath belong to the lifecycle entrypoint.
-    # Keep explicit configuration, including removals from allowedJobTypes.
-    $authoritative = @('agentToken', 'machineId', 'agentVersion', 'installPath')
+    # Lifecycle authority preserves identity; approved RC49 defaults replace obsolete local pilot gates.
+    $authoritative = @('agentToken', 'machineId', 'agentVersion', 'installPath', 'configMigrationVersion',
+        'operationalActionsEnabled', 'allowedJobTypes', 'allowedOperationalActions', 'administrativeActionsEnabled',
+        'allowedServiceOperations', 'allowComputerPolicyRefresh', 'remoteTerminalTransportEnabled',
+        'terminalAdministrativeAuthenticationEnabled', 'terminalConPtyEnabled', 'terminalServiceConsentHomologated',
+        'windowsUpdateInstallEnabled', 'approvedScriptsEnabled', 'allowedScriptVersions')
     $routes = @('serverBaseUrl', 'heartbeatUrl', 'collectUrl', 'jobsPullUrl', 'jobsResultUrl', 'telemetryUrl')
     if ($null -ne $ExistingConfig) {
         foreach ($property in $ExistingConfig.PSObject.Properties) {
@@ -2203,7 +2206,20 @@ $config = [ordered]@{
     packagesPath = [string]$script:NightOwlPaths.Packages
     cachePath = [string]$script:NightOwlPaths.Cache
     jobsPath = [string]$script:NightOwlPaths.StateDir
-    allowedJobTypes = @("ping", "collect_logs", "collect_disks", "collect_software", "collect_security", "windows_update_scan", "force_inventory", "update_agent", "update_trusted_release_keys", "repair_agent", "restart_agent", "uninstall_agent", "collect_printers")
+    allowedJobTypes = @("ping", "collect_logs", "collect_disks", "collect_software", "collect_security", "windows_update_scan", "force_inventory", "update_agent", "update_trusted_release_keys", "repair_agent", "restart_agent", "uninstall_agent", "collect_printers", "operational_action", "collect_services")
+    configMigrationVersion = 9
+    operationalActionsEnabled = $true
+    allowedOperationalActions = @("flush_dns", "query_service", "run_approved_script", "start_service", "stop_service", "restart_service", "gpupdate", "windows_update_install", "disk_cleanup", "windows_restart", "printer_profile_operation")
+    windowsUpdateInstallEnabled = $true
+    approvedScriptsEnabled = $true
+    allowedScriptVersions = @("environment_diagnostic:1", "connectivity_dns:1", "connectivity_dns:2", "domain_secure_channel:1", "domain_secure_channel:2", "printer_spooler:1", "printer_spooler:2", "storage_diagnostic:1", "storage_diagnostic:2")
+    administrativeActionsEnabled = $true
+    allowedServiceOperations = @{}
+    allowComputerPolicyRefresh = $true
+    remoteTerminalTransportEnabled = $true
+    terminalAdministrativeAuthenticationEnabled = $true
+    terminalConPtyEnabled = $true
+    terminalServiceConsentHomologated = $true
 }
 $config = Merge-AgentRuntimeConfig $config $preservedConfig $serverChangedExplicitly
 Save-AgentConfig -Path $configPath -Config $config

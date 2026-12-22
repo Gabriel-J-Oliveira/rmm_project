@@ -14,13 +14,13 @@ from agents.models import AgentMachine
 
 class ApprovedScriptLibraryGateTests(TestCase):
     @override_settings(NIGHTOWL_APPROVED_SCRIPTS_ENABLED=False)
-    def test_manual_execution_form_is_hidden_when_global_gate_is_closed(self):
+    def test_manual_execution_form_uses_central_permission_not_automation_flag(self):
         user = get_user_model().objects.create_superuser('script-library-gate', password='synthetic-only')
         self.client.force_login(user)
         response = self.client.get(reverse('approved-script-library'))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'Biblioteca de scripts aprovados')
-        self.assertNotContains(response, 'data-script-run-form')
+        self.assertContains(response, 'data-script-run-form')
 
 
 @override_settings(NIGHTOWL_APPROVED_SCRIPTS_ENABLED=True)

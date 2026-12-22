@@ -89,17 +89,18 @@ class PrinterCampaignServiceTests(TestCase):
             concurrency_limit=concurrency, confirmation=True, reason='Test campaign confirmation')
 
     @override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=())
-    def test_empty_allowlist_blocks_campaign_preflight(self):
+    def test_removed_endpoint_allowlist_does_not_block_explicit_campaign_cohort(self):
         result = preview_printer_campaign(self.operator, profile_id=self.profile.pk, revision=1,
             operation='install', endpoint_ids=[str(self.machine.pk)])
-        self.assertEqual(result['summary'], {'blocked': 1})
-        self.assertEqual(result['targets'][0]['reason_code'], 'printer_endpoint_not_allowed')
+        self.assertEqual(result['summary'], {'ready': 1})
+        self.assertEqual(result['targets'][0]['endpoint_uuid'], str(self.machine.pk))
 
     @override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=('00000000-0000-0000-0000-000000000000',))
-    def test_unselected_endpoint_is_not_eligible_by_hostname_or_machine_id(self):
+    def test_explicit_campaign_cohort_uses_selected_endpoint_identity(self):
         result = preview_printer_campaign(self.operator, profile_id=self.profile.pk, revision=1,
             operation='install', endpoint_ids=[str(self.machine.pk)])
-        self.assertEqual(result['targets'][0]['state'], PrinterOperationCampaignTarget.STATE_BLOCKED)
+        self.assertEqual(result['targets'][0]['state'], PrinterOperationCampaignTarget.STATE_READY)
+        self.assertEqual(result['targets'][0]['endpoint_uuid'], str(self.machine.pk))
 
     @override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=('00000000-0000-0000-0000-000000000000',))
     def test_ambiguous_machine_identity_is_blocked(self):
@@ -281,11 +282,13 @@ class PrinterCampaignServiceTests(TestCase):
             with self.assertRaisesRegex(PrinterCampaignError, 'printer_campaign_request_id_conflict'):
                 self.create_campaign(request_id=request_id, scheduled_at=(timezone.now() + timedelta(hours=2)).isoformat())
 
-    def test_revoked_endpoint_allowlist_blocks_unqueued_campaign_target(self):
+    def test_capability_revocation_blocks_unqueued_campaign_target(self):
         with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=self.allowlist):
             campaign, _ = self.create_campaign()
-            with override_settings(NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=()):
-                process_printer_campaigns(dry_run=False)
+            snapshot = self.machine.inventory_snapshots.filter(raw_payload__snapshot_source='heartbeat').latest('collected_at')
+            snapshot.raw_payload['agent']['capabilities'] = ['jobs_protocol_v2']
+            snapshot.save(update_fields=['raw_payload'])
+            process_printer_campaigns(dry_run=False)
             target = campaign.targets.get()
             self.assertEqual(target.state, PrinterOperationCampaignTarget.STATE_BLOCKED)
             self.assertIsNone(target.current_job_id)

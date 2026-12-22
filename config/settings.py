@@ -13,7 +13,6 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 import environ
 import os
 from django.core.exceptions import ImproperlyConfigured
-from agents.service_collection_policy import parse_endpoint_uuid_allowlist
 from config.runtime_environment import load_runtime_environment
 
 from pathlib import Path
@@ -363,11 +362,6 @@ AUTHENTICATION_BACKENDS = [
 LOGIN_URL = '/accounts/login/'
 LOGIN_REDIRECT_URL = '/tickets/'
 LOGOUT_REDIRECT_URL = '/accounts/login/'
-NIGHTOWL_TECHNICAL_USERNAMES = {
-    item.strip().casefold()
-    for item in env.list('NIGHTOWL_TECHNICAL_USERNAMES', default=['gabriel.oliveira'])
-    if item.strip()
-}
 NIGHTOWL_SOFTWARE_INVENTORY_STALE_HOURS = env.int('NIGHTOWL_SOFTWARE_INVENTORY_STALE_HOURS', default=24)
 ACCESS_INVENTORY_ALLOWED_OUS = {
     item.strip().casefold()
@@ -478,21 +472,8 @@ NIGHTOWL_TELEMETRY_RETENTION_DAYS = {
 # Closed operational catalog, explicitly opt-in on both backend and agent.
 NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED = env.bool('NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', default=False)
 # Internal Windows service enumeration remains explicitly opt-in on the backend.
-NIGHTOWL_SERVICE_COLLECTION_ENABLED = env.bool('NIGHTOWL_SERVICE_COLLECTION_ENABLED', default=False)
 NIGHTOWL_PRINTER_INVENTORY_ENABLED = env.bool('NIGHTOWL_PRINTER_INVENTORY_ENABLED', default=False)
 NIGHTOWL_PRINTER_OPERATIONS_ENABLED = env.bool('NIGHTOWL_PRINTER_OPERATIONS_ENABLED', default=False)
-try:
-    NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS = parse_endpoint_uuid_allowlist(
-        env.list('NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS', default=[]))
-except ValueError as exc:
-    raise ImproperlyConfigured(
-        'NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS must contain only valid UUIDs.') from exc
-try:
-    NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS = parse_endpoint_uuid_allowlist(
-        env.list('NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS', default=[]))
-except ValueError as exc:
-    raise ImproperlyConfigured(
-        'NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS must contain only valid UUIDs.') from exc
 # RC49-08D: printer campaigns remain fail-closed independently of individual
 # printer actions. Recurring processing uses the existing maintenance runner.
 NIGHTOWL_PRINTER_CAMPAIGNS_ENABLED = env.bool('NIGHTOWL_PRINTER_CAMPAIGNS_ENABLED', default=False)
@@ -512,33 +493,12 @@ NIGHTOWL_PRINTER_CAMPAIGNS_MAX_ADDITIONAL_RETRIES = env.int('NIGHTOWL_PRINTER_CA
 NIGHTOWL_PRINTER_CAMPAIGNS_RETRY_DELAYS_SECONDS = env.list(
     'NIGHTOWL_PRINTER_CAMPAIGNS_RETRY_DELAYS_SECONDS', default=['900', '3600', '14400'])
 NIGHTOWL_PRINTER_CAMPAIGNS_TIMEZONE = env('NIGHTOWL_PRINTER_CAMPAIGNS_TIMEZONE', default='America/Sao_Paulo')
-# Optional fail-closed pilot restriction; existing installations retain their policy.
-NIGHTOWL_OPERATIONAL_ACTION_SCOPED_ONLY = env.bool('NIGHTOWL_OPERATIONAL_ACTION_SCOPED_ONLY', default=False)
-NIGHTOWL_OPERATIONAL_ACTION_SCOPES = env.json('NIGHTOWL_OPERATIONAL_ACTION_SCOPES', default={})
-# Windows Update installation is opt-in and independently endpoint-scoped.
+# Windows Update installation keeps a global emergency kill switch; operator access is Django RBAC.
 NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED = env.bool('NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED', default=False)
-try:
-    NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS = parse_endpoint_uuid_allowlist(
-        env.list('NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS', default=[]))
-except ValueError as exc:
-    raise ImproperlyConfigured(
-        'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS must contain only valid UUIDs.') from exc
-# RC49-04D is opt-in and endpoint-scoped; the empty default is fail-closed.
+# RC49-04D remains opt-in through its global emergency switch.
 NIGHTOWL_DISK_CLEANUP_ENABLED = env.bool('NIGHTOWL_DISK_CLEANUP_ENABLED', default=False)
-try:
-    NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS = parse_endpoint_uuid_allowlist(
-        env.list('NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS', default=[]))
-except ValueError as exc:
-    raise ImproperlyConfigured(
-        'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS must contain only valid UUIDs.') from exc
-# RC49-04E is opt-in; an empty endpoint allowlist keeps reboot execution disabled.
+# RC49-04E remains opt-in through its global emergency switch.
 NIGHTOWL_WINDOWS_RESTART_ENABLED = env.bool('NIGHTOWL_WINDOWS_RESTART_ENABLED', default=False)
-try:
-    NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS = parse_endpoint_uuid_allowlist(
-        env.list('NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS', default=[]))
-except ValueError as exc:
-    raise ImproperlyConfigured(
-        'NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS must contain only valid UUIDs.') from exc
 NIGHTOWL_WINDOWS_RESTART_CONCURRENCY = env.int('NIGHTOWL_WINDOWS_RESTART_CONCURRENCY', default=5)
 if not 1 <= NIGHTOWL_WINDOWS_RESTART_CONCURRENCY <= 5:
     raise ImproperlyConfigured('NIGHTOWL_WINDOWS_RESTART_CONCURRENCY must be between 1 and 5.')
@@ -548,19 +508,5 @@ if not 1 <= NIGHTOWL_WINDOWS_RESTART_RECONCILIATION_HOURS <= 168:
     raise ImproperlyConfigured('NIGHTOWL_WINDOWS_RESTART_RECONCILIATION_HOURS must be between 1 and 168.')
 
 # D.1 relay is process-local; deployment must explicitly assert one ASGI process.
-NIGHTOWL_TERMINAL_ENABLED = env.bool('NIGHTOWL_TERMINAL_ENABLED', default=False)
 NIGHTOWL_TERMINAL_SINGLE_PROCESS = env.bool('NIGHTOWL_TERMINAL_SINGLE_PROCESS', default=False)
 NIGHTOWL_TERMINAL_TEST_LOOPBACK = False
-NIGHTOWL_TERMINAL_CONPTY_ENABLED = env.bool('NIGHTOWL_TERMINAL_CONPTY_ENABLED', default=False)
-NIGHTOWL_TERMINAL_BROWSER_ENABLED = env.bool('NIGHTOWL_TERMINAL_BROWSER_ENABLED', default=False)
-NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED = env.bool('NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED', default=False)
-NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY = env.bool('NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY', default=True)
-# OS identities allowed to administer the narrowly scoped ConPTY grant command.
-NIGHTOWL_TERMINAL_GRANT_ADMIN_USERS = {
-    item.strip().casefold()
-    for item in env.list('NIGHTOWL_TERMINAL_GRANT_ADMIN_USERS', default=[])
-    if item.strip()
-}
-NIGHTOWL_ADMIN_ACTIONS_ENABLED = env.bool('NIGHTOWL_ADMIN_ACTIONS_ENABLED', default=False)
-NIGHTOWL_ADMIN_ACTION_SCOPES = env.json('NIGHTOWL_ADMIN_ACTION_SCOPES', default={})
-NIGHTOWL_SERVICE_CONTROL_ENABLED = env.bool('NIGHTOWL_SERVICE_CONTROL_ENABLED', default=False)

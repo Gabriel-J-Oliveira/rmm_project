@@ -69,6 +69,8 @@ class SoftwarePackageApiTests(TransactionTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='nightowl-private-packages-')
         self.settings_override = override_settings(
+            SECURE_SSL_REDIRECT=False,
+            SESSION_COOKIE_SECURE=False,
             NIGHTOWL_SOFTWARE_PACKAGE_STORAGE_ROOT=Path(self.temp.name) / 'private-store',
             NIGHTOWL_SOFTWARE_PACKAGE_STORAGE_CONFIGURED=True,
             NIGHTOWL_SOFTWARE_PACKAGE_MAX_UPLOAD_BYTES=1024 * 1024,
@@ -180,14 +182,15 @@ class SoftwarePackageApiTests(TransactionTestCase):
         }, HTTP_X_CSRFTOKEN=token)
         self.assertEqual(allowed.status_code, 201, allowed.content)
 
-    def test_technical_user_without_package_permissions_cannot_mutate(self):
+    def test_homologated_operator_can_view_packages_but_cannot_mutate_without_catalog_permissions(self):
         user = get_user_model().objects.create_user('software-uploader')
+        user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
         with override_settings(NIGHTOWL_TECHNICAL_USERNAMES={'software-uploader'}):
             client = Client()
             client.force_login(user)
-            self.assertEqual(client.get(reverse('software-packages-data')).status_code, 403)
+            self.assertEqual(client.get(reverse('software-packages-data')).status_code, 200)
             package, _ = self.create_package()
-            self.assertEqual(client.get(reverse('software-package-detail', kwargs={'pk': package.pk})).status_code, 403)
+            self.assertEqual(client.get(reverse('software-package-detail', kwargs={'pk': package.pk})).status_code, 200)
             user.user_permissions.add(Permission.objects.get(codename='view_softwarepackagerecord'))
             self.assertEqual(client.get(reverse('software-packages-data')).status_code, 200)
             self.assertEqual(client.get(reverse('software-package-detail', kwargs={'pk': package.pk})).status_code, 200)
@@ -229,6 +232,7 @@ class SoftwarePackageApiTests(TransactionTestCase):
     def test_edit_approval_revocation_and_delete_use_distinct_permissions(self):
         package, _ = self.create_package()
         user = get_user_model().objects.create_user('software-lifecycle-operator')
+        user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
         with override_settings(NIGHTOWL_TECHNICAL_USERNAMES={'software-lifecycle-operator'}):
             client = Client()
             client.force_login(user)
@@ -392,27 +396,27 @@ class SoftwarePackageApiTests(TransactionTestCase):
     def test_profile_configuration_has_separate_permissions_and_csrf(self):
         package, _ = self.create_package()
         user = get_user_model().objects.create_user('software-profile-operator')
-        with override_settings(NIGHTOWL_TECHNICAL_USERNAMES={'software-profile-operator'}):
-            client = Client(enforce_csrf_checks=True)
-            client.force_login(user)
-            client.get(reverse('software-inventory'))
-            body = {'revision': 1, 'reason': 'Profile config', 'execution_profile': valid_msi_profile()}
-            url = reverse('software-package-profile', kwargs={'pk': package.pk})
-            self.assertEqual(client.post(url, data=json.dumps(body), content_type='application/json').status_code, 403)
-            user.user_permissions.add(Permission.objects.get(codename='configure_softwarepackageprofile'))
-            token = client.cookies['csrftoken'].value
-            self.assertEqual(client.post(url, data=json.dumps(body), content_type='application/json').status_code, 403)
-            configured = client.post(url, data=json.dumps(body), content_type='application/json', HTTP_X_CSRFTOKEN=token)
-            self.assertEqual(configured.status_code, 200, configured.content)
-            approve_url = reverse('software-package-profile-approve', kwargs={'pk': package.pk})
-            self.assertEqual(client.post(approve_url, data=json.dumps({'revision': 2, 'reason': 'No grant'}),
-                content_type='application/json', HTTP_X_CSRFTOKEN=token).status_code, 403)
-            user.user_permissions.add(Permission.objects.get(codename='approve_softwarepackageprofile'))
-            package.refresh_from_db()
-            denied_by_package_state = client.post(approve_url,
-                data=json.dumps({'revision': package.revision, 'reason': 'Package remains draft'}),
-                content_type='application/json', HTTP_X_CSRFTOKEN=token)
-            self.assertEqual(denied_by_package_state.status_code, 409)
+        user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(user)
+        client.get(reverse('software-inventory'))
+        body = {'revision': 1, 'reason': 'Profile config', 'execution_profile': valid_msi_profile()}
+        url = reverse('software-package-profile', kwargs={'pk': package.pk})
+        self.assertEqual(client.post(url, data=json.dumps(body), content_type='application/json').status_code, 403)
+        user.user_permissions.add(Permission.objects.get(codename='configure_softwarepackageprofile'))
+        token = client.cookies['csrftoken'].value
+        self.assertEqual(client.post(url, data=json.dumps(body), content_type='application/json').status_code, 403)
+        configured = client.post(url, data=json.dumps(body), content_type='application/json', HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(configured.status_code, 200, configured.content)
+        approve_url = reverse('software-package-profile-approve', kwargs={'pk': package.pk})
+        self.assertEqual(client.post(approve_url, data=json.dumps({'revision': 2, 'reason': 'No grant'}),
+            content_type='application/json', HTTP_X_CSRFTOKEN=token).status_code, 403)
+        user.user_permissions.add(Permission.objects.get(codename='approve_softwarepackageprofile'))
+        package.refresh_from_db()
+        denied_by_package_state = client.post(approve_url,
+            data=json.dumps({'revision': package.revision, 'reason': 'Package remains draft'}),
+            content_type='application/json', HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(denied_by_package_state.status_code, 409)
 
     def test_invalid_shell_like_or_msi_arguments_are_rejected_without_profile_change(self):
         package, _ = self.create_package()
@@ -585,20 +589,47 @@ class SoftwarePackageApiTests(TransactionTestCase):
             pull = agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2')
         self.assertEqual(len(pull.json()['jobs']), 1)
 
-    def test_software_operation_api_requires_its_explicit_operator_permission(self):
+    def test_software_operation_api_uses_homologated_operator_permission(self):
         from uuid import uuid4
-        user = get_user_model().objects.create_user('limited-software-operator')
+        user = get_user_model().objects.create_user('limited-software-operator', is_staff=True)
+        user.user_permissions.add(Permission.objects.get(codename='execute_softwarepackageoperation'))
         client = Client()
         client.force_login(user)
+        package = self._approved_profile_package()
+        endpoint = self._endpoint_with_software_capability()
         url = reverse('api-software-operation-create', kwargs={
-            'package_id': uuid4(), 'endpoint_id': uuid4(),
+            'package_id': package.pk, 'endpoint_id': endpoint.pk,
         })
-        with override_settings(NIGHTOWL_TECHNICAL_USERNAMES={'limited-software-operator'}):
+        body = {'request_id': str(uuid4()), 'operation': 'install'}
+        with override_settings(NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True):
             response = client.post(url, json.dumps({
-                'request_id': str(uuid4()), 'operation': 'install',
+                **body,
             }), content_type='application/json')
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 403, response.get('Location', response.content))
         self.assertEqual(AgentJob.objects.count(), 0)
+        user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
+        with override_settings(NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True):
+            response = client.post(url, json.dumps(body), content_type='application/json')
+        self.assertEqual(response.status_code, 202, response.content)
+
+    def test_homologated_operator_can_run_manual_software_operation_and_revocation_is_rechecked(self):
+        from uuid import uuid4
+        package = self._approved_profile_package()
+        endpoint = self._endpoint_with_software_capability()
+        operator = get_user_model().objects.create_user('homologated-software-operator')
+        operator.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
+        with override_settings(NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True):
+            operation, created = create_software_operation_job(
+                operator, endpoint.pk, package.pk, 'install', str(uuid4()),
+            )
+            self.assertTrue(created)
+            self.assertEqual(operation.authorization, 'agents.use_homologated_operations')
+            operator.user_permissions.clear()
+            agent = Client(HTTP_AUTHORIZATION=f'Bearer {endpoint.test_agent_token}')
+            self.assertEqual(agent.get(reverse('agent-jobs-pull'), HTTP_X_NIGHTOWL_JOB_PROTOCOL='2').json()['jobs'], [])
+        operation.job.refresh_from_db()
+        self.assertEqual(operation.job.status, AgentJob.STATUS_CANCELLED)
+        self.assertEqual(operation.job.error_code, 'SOFTWARE_OPERATION_AUTHORIZATION_REVOKED')
 
     def test_agent_download_is_streamed_private_and_scoped_to_the_job_endpoint(self):
         from uuid import uuid4
@@ -691,7 +722,7 @@ class SoftwarePackageApiTests(TransactionTestCase):
         package = self._approved_profile_package()
         endpoint = self._endpoint_with_software_capability()
         operator = get_user_model().objects.create_user('software-operation-revocable')
-        operator.user_permissions.add(Permission.objects.get(codename='execute_softwarepackageoperation'))
+        operator.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
         operator = get_user_model().objects.get(pk=operator.pk)
         with override_settings(NIGHTOWL_TECHNICAL_USERNAMES={'software-operation-revocable'}):
             with override_settings(NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True):
@@ -884,18 +915,19 @@ class SoftwarePackageApiTests(TransactionTestCase):
         self.assertTrue(first['package']['profile_approved_at'])
         self.assertEqual(first['package']['profile_approved_by'], str(self.operator.pk))
         self.assertEqual(first['operator']['id'], str(self.operator.pk))
-        self.assertEqual(first['operator']['authorization'], 'agents.execute_softwarepackageoperation')
+        self.assertEqual(first['operator']['authorization'], 'agents.use_homologated_operations')
         self.assertEqual(AgentJob.objects.count(), before)
 
     def test_operation_snapshot_requires_explicit_permission_and_configured_operation(self):
         from uuid import uuid4
         package = self._approved_profile_package()
         endpoint = self._endpoint_with_software_capability()
-        user = get_user_model().objects.create_user('software-operation-operator')
+        user = get_user_model().objects.create_user('software-operation-operator', is_staff=True)
+        user.user_permissions.add(Permission.objects.get(codename='execute_softwarepackageoperation'))
         with override_settings(NIGHTOWL_TECHNICAL_USERNAMES={'software-operation-operator'}):
             with self.assertRaises(PermissionDenied):
                 prepare_software_operation_snapshot(user, endpoint.pk, package.pk, 'install', str(uuid4()))
-            user.user_permissions.add(Permission.objects.get(codename='execute_softwarepackageoperation'))
+            user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
             user = get_user_model().objects.get(pk=user.pk)
             with override_settings(NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True):
                 with self.assertRaises(SoftwareOperationBlocked) as unconfigured:

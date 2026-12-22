@@ -1,5 +1,7 @@
 # NightOwl — Handoff RC49.2 (12/12/2026)
 
+> **Registro histórico.** Consulte o [estado operacional vigente](estado-operacional.md) para decisões e prioridades atuais.
+
 ### Fechamento do terminal: histórico e PiP (15/12/2026)
 
 - PR #120 integrada na main e implantada no SHA `0ce501e71a53b9cae2b39b951cc191deb84dc169`; HEAD `0b311637924425158403b5d68aff17b02782e142`, 23/23 checks aprovados.
@@ -26,7 +28,7 @@
 - O piloto UUID `c97045f2-35ff-48f1-afa5-095173fbb3dd`, Machine ID `1eca4af2-4950-4a2d-9b9f-fa7010a62464`, ainda reportava RC49.3. O avaliador oficial, com a release publicada apenas em memoria, retornou `eligible` para dois endpoints ativos no canal development, incluindo o piloto.
 - Rollout 0% nao restringe a selecao manual explicita. Como o outro endpoint tambem seria elegivel, a despausa global nao garante isolamento. A release nao foi despausada e nenhum job foi criado. A homologacao humana da RC49.5 permanece NO-GO ate existir um escopo exclusivo verificavel pelo mecanismo autorizado.
 
-> Ponto de entrada atual para novos chats e Codex. Substitui como fotografia de andamento os handoffs de 27/11, que permanecem históricos. Não é autorização automática para alterações operacionais.
+> Contexto de retomada registrado em 12/12/2026. Os handoffs de 27/11 são referências anteriores.
 > GitHub verificado em 12/12/2026: main funcional `b7f28df39d3eb8cf309abbfba2f1af3ef9763326`, merge da #114. Commits documentais posteriores não significam deploy. Estado operacional abaixo provém dos retornos do Codex e dos testes humanos; não foi inspecionado diretamente nesta atualização.
 
 ## 1. Objetivo, decisões e forma de trabalho

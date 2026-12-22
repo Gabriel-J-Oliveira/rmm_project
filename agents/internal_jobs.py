@@ -5,10 +5,9 @@ from datetime import timedelta
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access
 from .models import AgentMachine, AgentJob, InventorySnapshot, AuditEvent, SoftwarePackageOperation
 from .services import create_audit_event
-from .service_collection_policy import service_collection_endpoint_allowed
 
 SOFTWARE_OPERATION_CAPABILITIES = {
     'install': 'software_msi_install:1',
@@ -347,18 +346,16 @@ def validate_internal_completion(job,result):
 
 @transaction.atomic
 def create_internal_job(operator, endpoint_id, kind, payload, *, request_id=''):
-    if not is_nightowl_technical_user(operator) or not operator.has_perm('agents.add_agentjob'):
+    if not has_homologated_operations_access(operator):
         raise PermissionError('job_creation_forbidden')
-    flag = {'collect_services': 'NIGHTOWL_SERVICE_COLLECTION_ENABLED',
-            'collect_printers': 'NIGHTOWL_PRINTER_INVENTORY_ENABLED'}.get(kind, 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED')
-    if not getattr(settings,flag,False):
+    # Service inventory is a read-only manual operation governed by central
+    # operator RBAC and the real agent capability. Keep separate deployment
+    # switches for printer/software operations, which have other contracts.
+    flag = {'collect_printers': 'NIGHTOWL_PRINTER_INVENTORY_ENABLED'}.get(
+        kind, None if kind == 'collect_services' else 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED')
+    if flag and not getattr(settings, flag, False):
         raise ValueError('internal_job_disabled')
     endpoint=AgentMachine.objects.select_for_update().get(pk=endpoint_id)
-    if kind == 'collect_services':
-        allowed, reason_code = service_collection_endpoint_allowed(
-            endpoint.pk, getattr(settings, 'NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS', ()))
-        if not allowed:
-            raise ValueError('service_collection_' + reason_code)
     if (endpoint.has_terminal_lifecycle or not endpoint.machine_id or
         AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count()!=1):
         raise ValueError('identity_unavailable')

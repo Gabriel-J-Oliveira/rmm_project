@@ -133,6 +133,14 @@ def _update_agent_dispatch_block_reason(job, endpoint, release, campaigns, waves
 
     automatic_rollout = source == 'rollout_campaign'
     manual = source == 'manual_panel'
+    manual_operator_authorized = False
+    if manual:
+        from django.contrib.auth import get_user_model
+        from config.authz import has_homologated_operations_access
+        actor = get_user_model().objects.filter(username=job.created_by, is_active=True).first()
+        manual_operator_authorized = has_homologated_operations_access(actor)
+        if not manual_operator_authorized:
+            return 'manual_operator_unauthorized'
     if source == 'update_policy' and payload.get('force'):
         return 'update_override_invalid'
     if automatic_rollout:
@@ -189,6 +197,7 @@ def _update_agent_dispatch_block_reason(job, endpoint, release, campaigns, waves
             for_agent=True,
             explicit_release=release,
             allow_downgrade=manual and payload.get('force') is True,
+            manual_operator_authorized=manual_operator_authorized,
             automatic_rollout=automatic_rollout,
             campaign_selection=False,
             freshness_seconds=campaign.freshness_seconds if automatic_rollout else 900,
@@ -1538,6 +1547,37 @@ class AgentJobsPullView(APIView):
         for job in jobs:
             if job.pk in deferred_automation_job_ids:
                 continue
+            job_payload = job.payload if isinstance(job.payload, dict) else {}
+            required_operator_permission = job_payload.get('_operator_permission')
+            if required_operator_permission == 'agents.use_homologated_operations':
+                from django.contrib.auth import get_user_model
+                from config.authz import has_homologated_operations_access
+                actor = get_user_model().objects.filter(
+                    username=job.created_by, is_active=True,
+                ).first()
+                if not has_homologated_operations_access(actor):
+                    job.status = AgentJob.STATUS_CANCELLED
+                    job.finished_at = now
+                    job.error_code = 'OPERATOR_AUTHORIZATION_REVOKED'
+                    job.error_message = 'A autorização do operador foi revogada antes do despacho.'
+                    job.save(update_fields=[
+                        'status', 'finished_at', 'error_code', 'error_message', 'updated_at',
+                    ])
+                    create_audit_event(
+                        event_type='job.cancelled',
+                        title='Job manual cancelado por revogação de autorização',
+                        description='A autorização RBAC do operador deixou de ser válida antes do pull.',
+                        severity=AuditEvent.SEVERITY_WARNING,
+                        actor_type=AuditEvent.ACTOR_SYSTEM,
+                        actor_name='Sistema',
+                        endpoint=machine,
+                        metadata={
+                            'job_id': str(job.pk),
+                            'job_type': job.job_type,
+                            'reason_code': 'operator_authorization_revoked',
+                        },
+                    )
+                    continue
             from .restart_management import has_active_restart, job_mutates_endpoint
             if job_mutates_endpoint(job) and has_active_restart(machine):
                 continue
@@ -1670,7 +1710,8 @@ class AgentJobsPullView(APIView):
                 from .internal_jobs import validate_internal_payload
                 from .software_operation_contract import validate_software_operation_dispatch
                 try:
-                    validate_internal_payload(job.job_type, job.payload)
+                    from .lifecycle_jobs import job_contract_parameters
+                    validate_internal_payload(job.job_type, job_contract_parameters(job))
                     validate_software_operation_dispatch(job, endpoint=machine)
                 except (PermissionError, ValueError) as exc:
                     code = getattr(exc, 'code', '')
@@ -1744,7 +1785,7 @@ class AgentJobsPullView(APIView):
                   or (job.job_type == 'install_software'
                       and not (isinstance(job.payload, dict) and job.payload.get('schema_version') == 2))):
                 from .internal_jobs import validate_internal_payload, internal_capability, required_internal_capability
-                flag = ({'collect_services': 'NIGHTOWL_SERVICE_COLLECTION_ENABLED',
+                flag = ({'collect_services': None,
                          AgentJob.TYPE_COLLECT_PRINTERS: 'NIGHTOWL_PRINTER_INVENTORY_ENABLED'}
                         .get(job.job_type, 'NIGHTOWL_SOFTWARE_INSTALL_ENABLED'))
                 if job.job_type == AgentJob.TYPE_COLLECT_PRINTERS:
@@ -1769,12 +1810,13 @@ class AgentJobsPullView(APIView):
                                       'reason_code': str(exc)[:100]})
                         continue
                 if job.job_type == 'collect_services':
-                    from .service_collection_policy import service_collection_endpoint_allowed
-                    allowed, _ = service_collection_endpoint_allowed(
-                        machine.pk, getattr(settings, 'NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS', ()))
+                    from django.contrib.auth import get_user_model
+                    from config.authz import has_homologated_operations_access
+                    actor = get_user_model().objects.filter(username=job.created_by, is_active=True).first()
                     identity_unique = bool(machine.machine_id) and AgentMachine.objects.filter(
                         machine_id__iexact=machine.machine_id).count() == 1
-                    if (not getattr(settings, flag, False) or not allowed or not identity_unique
+                    if (not has_homologated_operations_access(actor) or (flag and not getattr(settings, flag, False))
+                            or not identity_unique
                             or machine.has_terminal_lifecycle):
                         job.status = AgentJob.STATUS_CANCELLED
                         job.error_code = 'SERVICE_COLLECTION_AUTHORIZATION_REVOKED'
@@ -1788,10 +1830,11 @@ class AgentJobsPullView(APIView):
                                       'reason_code': 'service_collection_authorization_revoked'})
                         continue
                 try:
-                    if (not getattr(settings,flag,False) or
+                    if ((flag and not getattr(settings, flag, False)) or
                             not internal_capability(machine,required_internal_capability(job.job_type,job.payload))):
                         raise ValueError('internal_job_disabled')
-                    validate_internal_payload(job.job_type,job.payload)
+                    from .lifecycle_jobs import job_contract_parameters
+                    validate_internal_payload(job.job_type, job_contract_parameters(job))
                 except ValueError:
                     job.status=AgentJob.STATUS_UNSUPPORTED
                     job.error_code='INTERNAL_CAPABILITY_DISABLED'
@@ -1806,7 +1849,8 @@ class AgentJobsPullView(APIView):
                 from .telemetry_configuration import telemetry_capability, validate_configuration
                 try:
                     compatible, _ = telemetry_capability(machine)
-                    validate_configuration(job.payload)
+                    from .lifecycle_jobs import job_contract_parameters
+                    validate_configuration(job_contract_parameters(job))
                     if not compatible:
                         raise ValueError('Unsupported telemetry configuration.')
                 except ValueError:

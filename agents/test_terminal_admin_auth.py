@@ -23,19 +23,16 @@ from .models import (AgentMachine, AssetAgentLink, AssetRecord, AuditEvent, Inve
                      PhysicalAsset, TerminalAccessGrant, AdminTerminalAccessGrant, TerminalSession)
 from .terminal_test_harness import LoopbackASGI, WSClient
 from .test_terminal_transport import fixture
-from .admin_terminal_grants import change_admin_terminal_grant
 
 
 def enable_admin(machine, operator):
-    AdminTerminalAccessGrant.objects.update_or_create(operator=operator, endpoint=machine, defaults={
-        'enabled': True, 'expires_at': timezone.now() + timedelta(minutes=30), 'created_by': operator, 'machine_id': machine.machine_id,
-        'reason': 'Synthetic admin-auth test', 'approval_ref': 'TEST-ADMIN-AUTH'})
-    operator.user_permissions.add(Permission.objects.get(
-        content_type__app_label='agents', content_type__model='terminalsession',
-        codename='open_admin_terminalsession'))
+    operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+        codename='use_homologated_operations'))
     snapshot = InventorySnapshot.objects.get(machine=machine)
     snapshot.raw_payload['agent']['capabilities'].append('remote_terminal_admin_auth:1')
     snapshot.save(update_fields=['raw_payload'])
+    for cache in ('_perm_cache', '_user_perm_cache', '_group_perm_cache'):
+        operator.__dict__.pop(cache, None)
 
 
 def accept_admin_credentials(info):
@@ -44,109 +41,12 @@ def accept_admin_credentials(info):
     sessions.accept_admin_auth_attempt(info['session_id'])
 
 
-@override_settings(NIGHTOWL_TERMINAL_ENABLED=True, NIGHTOWL_TERMINAL_SINGLE_PROCESS=True, NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=True)
+@override_settings(NIGHTOWL_TERMINAL_ENABLED=True, NIGHTOWL_TERMINAL_SINGLE_PROCESS=True,
+    NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=True, NIGHTOWL_TERMINAL_CONPTY_ENABLED=True,
+    NIGHTOWL_TERMINAL_BROWSER_ENABLED=True)
 class AdminAuthControlTests(TestCase):
-    @override_settings(NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY=False)
-    def test_persistent_grant_survives_session_close_without_pilot_fields(self):
-        machine, _, operator = fixture('persistent-admin-grant')
-        enable_admin(machine, operator)
-        AdminTerminalAccessGrant.objects.all().delete()
-        manager = get_user_model().objects.create_user('persistent-grant-manager', is_staff=True)
-        manager.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
-            content_type__model='terminalsession', codename='manage_admin_terminal_grant'))
-        data = dict(actor=manager, endpoint_id=machine.pk, beneficiary=operator.username, reason='Test authorization')
-        grant = change_admin_terminal_grant(action='grant', **data)
-        self.assertIsNone(grant['expires_at'])
-        self.client.force_login(manager)
-        url = reverse('terminal-admin-grant', args=[machine.pk])
-        self.assertTrue(self.client.get(url, {'beneficiary': operator.username}).json()['grant_current'])
-        with override_settings(NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY=True):
-            with patch.multiple('agents.terminal_grants', PILOT_ENDPOINT_ID=machine.pk, PILOT_OPERATOR_USERNAME=operator.username):
-                self.assertFalse(self.client.get(url).json()['grant_current'])
-            with self.assertRaises(PermissionError):
-                sessions.create_session(operator, machine.pk, 'admin_auth')
-        for _ in range(2):
-            session = sessions.create_session(operator, machine.pk, 'admin_auth')
-            self.assertIsNotNone(TerminalSession.objects.get(pk=session['session_id']).expires_at)
-            sessions.close_session(session['session_id'], 'test_closed')
-        change_admin_terminal_grant(action='revoke', **data)
-        with self.assertRaises(PermissionError):
-            sessions.create_session(operator, machine.pk, 'admin_auth')
-
-    def test_admin_grant_lifecycle_is_audited_independent_and_closes_session(self):
-        machine, _, operator = fixture('admin-grant-lifecycle')
-        enable_admin(machine, operator)
-        AdminTerminalAccessGrant.objects.all().delete()
-        manager = get_user_model().objects.create_user('grant-manager', is_staff=True)
-        manager.user_permissions.add(Permission.objects.get(
-            content_type__app_label='agents', content_type__model='terminalsession',
-            codename='manage_admin_terminal_grant'))
-        self.client.force_login(manager)
-        url = reverse('terminal-admin-grant', args=[machine.pk])
-        binding = dict(PILOT_ENDPOINT_ID=machine.pk, PILOT_MACHINE_ID=machine.machine_id.lower(),
-            PILOT_OPERATOR_USERNAME=operator.username.lower())
-        data = dict(machine_id=machine.machine_id, reason='Human pilot validation', approval_ref='TEST-RC49-1')
-        with patch.multiple('agents.terminal_grants', **binding):
-            detail = self.client.get(reverse('endpoint-detail', args=[machine.pk]))
-            self.assertContains(detail, reverse('dashboard:endpoint-terminal-grants', args=[machine.pk]))
-            self.assertNotContains(detail, 'data-admin-grant')
-            grant_page = self.client.get(reverse('dashboard:endpoint-terminal-grants', args=[machine.pk]))
-            self.assertContains(grant_page, 'data-admin-grant')
-            csrf_client = Client(enforce_csrf_checks=True)
-            csrf_client.force_login(manager)
-            self.assertEqual(csrf_client.post(url, dict(data, action='grant', ttl_minutes=20),
-                content_type='application/json', secure=True).status_code, 403)
-            operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
-                content_type__model='terminalsession', codename='manage_admin_terminal_grant'))
-            with self.assertRaises(PermissionDenied):
-                change_admin_terminal_grant(actor=operator, endpoint_id=machine.pk, action='grant',
-                    ttl_minutes=20, **data)
-            self.assertEqual(self.client.post(url, dict(data, action='grant', ttl_minutes=61), content_type='application/json', secure=True).status_code, 400)
-            response = self.client.post(url, dict(data, action='grant', ttl_minutes=20), content_type='application/json', secure=True)
-        self.assertEqual(response.status_code, 200)
-        info = response.json()
-        self.assertTrue(AdminTerminalAccessGrant.objects.get(pk=info['grant_id']).enabled)
-        conpty = TerminalAccessGrant.objects.get(endpoint=machine, operator=operator)
-        conpty.enabled, conpty.allow_conpty = True, True
-        conpty.save(update_fields=['enabled', 'allow_conpty'])
-        session = sessions.create_session(operator, machine.pk, 'admin_auth')
-        with patch.multiple('agents.terminal_grants', **binding):
-            self.assertEqual(self.client.post(url, dict(data, action='revoke'), content_type='application/json', secure=True).status_code, 200)
-        self.assertFalse(AdminTerminalAccessGrant.objects.get(pk=info['grant_id']).enabled)
-        conpty.refresh_from_db()
-        self.assertTrue(conpty.allow_conpty, 'admin revoke must preserve the independent ConPTY grant')
-        self.assertEqual(TerminalSession.objects.get(pk=session['session_id']).status, 'cancelled')
-        audits = set(AuditEvent.objects.filter(endpoint=machine).values_list('event_type', flat=True))
-        self.assertTrue({'terminal.admin_grant_granted', 'terminal.admin_grant_revoked'} <= audits)
-
-    def test_admin_grant_requires_manager_and_bounded_ttl(self):
-        machine, _, operator = fixture('admin-grant-permission')
-        for ttl in (0, 61, True):
-            with self.assertRaises(PermissionDenied):
-                change_admin_terminal_grant(actor=operator, endpoint_id=machine.pk, machine_id=machine.machine_id,
-                    action='grant', ttl_minutes=ttl, reason='Test', approval_ref='TEST')
-        operator.user_permissions.add(Permission.objects.get(
-            content_type__app_label='agents', content_type__model='terminalsession',
-            codename='manage_admin_terminal_grant'))
-        with self.assertRaises(PermissionDenied):
-            change_admin_terminal_grant(actor=operator, endpoint_id=machine.pk, machine_id='wrong',
-                action='grant', ttl_minutes=10, reason='Test', approval_ref='TEST')
-
-    def test_secondary_grant_page_requires_explicit_management_permission(self):
-        machine, _, operator = fixture('grant-page-access-control')
-        self.client.force_login(operator)
-        response = self.client.get(reverse('dashboard:endpoint-terminal-grants', args=[machine.pk]))
-        self.assertEqual(response.status_code, 403)
-
-    def test_conpty_grant_does_not_authorize_admin_auth_or_dashboard_gate(self):
+    def test_central_permission_authorizes_both_modes_without_endpoint_grants(self):
         machine, _, operator = fixture('admin-auth-separated-grants')
-        grant = TerminalAccessGrant.objects.get(endpoint=machine, operator=operator)
-        grant.allow_conpty = grant.allow_admin_auth = True
-        grant.save(update_fields=['allow_conpty', 'allow_admin_auth'])
-        snapshot = InventorySnapshot.objects.get(machine=machine)
-        snapshot.raw_payload['agent']['capabilities'].append('remote_terminal_admin_auth:1')
-        snapshot.save(update_fields=['raw_payload'])
-
         self.client.force_login(operator)
         response = self.client.get(reverse('endpoint-detail', args=[machine.pk]))
         self.assertFalse(response.context['terminal_admin_auth_available'])
@@ -154,51 +54,31 @@ class AdminAuthControlTests(TestCase):
             sessions.create_session(operator, machine.pk, 'admin_auth')
 
         enable_admin(machine, operator)
-        operator.user_permissions.add(Permission.objects.get(
-            content_type__app_label='agents', content_type__model='terminalsession',
-            codename='open_admin_terminalsession'))
+        snapshot = InventorySnapshot.objects.get(machine=machine)
+        snapshot.raw_payload['agent']['capabilities'].append('remote_terminal_conpty:1')
+        snapshot.save(update_fields=['raw_payload'])
         response = self.client.get(reverse('endpoint-detail', args=[machine.pk]))
         self.assertTrue(response.context['terminal_admin_auth_available'])
-        sessions.close_session(
-            sessions.create_session(operator, machine.pk, 'admin_auth')['session_id'],
-            'synthetic_test_closed')
+        self.assertTrue(response.context['terminal_available'])
+        for mode in ('conpty', 'admin_auth'):
+            session = sessions.create_session(operator, machine.pk, mode,
+                consent_required=mode == 'conpty')
+            self.assertIsNotNone(TerminalSession.objects.get(pk=session['session_id']))
+            sessions.close_session(session['session_id'], 'synthetic_test_closed')
 
-    def test_admin_permission_is_explicit_and_scope_bound(self):
+    def test_central_permission_is_explicit_and_not_endpoint_scoped(self):
         machine, _, operator = fixture('admin-auth-permission-required')
-        grant = TerminalAccessGrant.objects.get(endpoint=machine, operator=operator)
-        enable_admin(machine, operator)
         snapshot = InventorySnapshot.objects.get(machine=machine)
-        snapshot.raw_payload['agent']['capabilities'].append('remote_terminal_admin_auth:1')
-        snapshot.save(update_fields=['raw_payload'])
-        operator.user_permissions.remove(Permission.objects.get(
-            content_type__app_label='agents', content_type__model='terminalsession',
-            codename='open_admin_terminalsession'))
-
         with self.assertRaises(PermissionError):
             sessions.create_session(operator, machine.pk, 'admin_auth')
-
-        admin = get_user_model().objects.create_superuser('admin-no-explicit-permission', password='synthetic-only')
-        AdminTerminalAccessGrant.objects.create(operator=admin, endpoint=machine, created_by=admin, machine_id=machine.machine_id,
-            reason='Synthetic', approval_ref='TEST', expires_at=timezone.now() + timedelta(minutes=30))
-        with self.assertRaises(PermissionError):
-            sessions.create_session(admin, machine.pk, 'admin_auth')
-
-        operator.user_permissions.add(Permission.objects.get(
-            content_type__app_label='agents', content_type__model='terminalsession',
-            codename='open_admin_terminalsession'))
+        enable_admin(machine, operator)
         info = sessions.create_session(operator, machine.pk, 'admin_auth')
         sessions.close_session(info['session_id'], 'synthetic_test_closed')
 
         other_machine, _, other_operator = fixture('admin-auth-wrong-scope')
         enable_admin(other_machine, other_operator)
-        other_operator.user_permissions.add(Permission.objects.get(
-            content_type__app_label='agents', content_type__model='terminalsession',
-            codename='open_admin_terminalsession'))
-        other_snapshot = InventorySnapshot.objects.get(machine=other_machine)
-        other_snapshot.raw_payload['agent']['capabilities'].append('remote_terminal_admin_auth:1')
-        other_snapshot.save(update_fields=['raw_payload'])
-        with self.assertRaises(PermissionError):
-            sessions.create_session(operator, other_machine.pk, 'admin_auth')
+        other_info = sessions.create_session(other_operator, other_machine.pk, 'admin_auth')
+        sessions.close_session(other_info['session_id'], 'synthetic_test_closed')
 
         wrong_operator = get_user_model().objects.create_user('wrong-admin-operator', is_staff=True,
             password='synthetic-only')
@@ -214,43 +94,33 @@ class AdminAuthControlTests(TestCase):
         with self.assertRaises(PermissionError):
             sessions.create_session(operator, machine.pk, 'admin_auth')
 
-        grant = TerminalAccessGrant.objects.get(endpoint=machine, operator=operator)
-        grant.allow_conpty = True
-        grant.save(update_fields=['allow_conpty'])
         snapshot.raw_payload['agent']['capabilities'].append('remote_terminal_conpty:1')
         snapshot.save(update_fields=['raw_payload'])
         with override_settings(NIGHTOWL_TERMINAL_CONPTY_ENABLED=True):
             self.assertIsNone(sessions.validate_mode(operator, machine, 'conpty'))
 
-    def test_admin_requires_own_grant_capability_flag_and_valid_identity(self):
+    def test_admin_session_revalidates_permission_capability_flag_and_identity(self):
         machine, _, operator = fixture('admin-auth-revalidation')
         enable_admin(machine, operator)
         info = sessions.create_session(operator, machine.pk, 'admin_auth')
-        grant = TerminalAccessGrant.objects.get(endpoint=machine, operator=operator)
-
-        admin_grant = AdminTerminalAccessGrant.objects.get(endpoint=machine, operator=operator)
-        admin_grant.enabled = False
-        admin_grant.save(update_fields=['enabled'])
+        operator.user_permissions.clear()
         with self.assertRaises(PermissionError):
             sessions.check_live(info['session_id'])
-        admin_grant.enabled = True
-        admin_grant.expires_at = timezone.now() - timedelta(seconds=1)
-        admin_grant.save(update_fields=['enabled', 'expires_at'])
-        with self.assertRaises(PermissionError):
-            sessions.check_live(info['session_id'])
-
-        admin_grant.expires_at = timezone.now() + timedelta(minutes=30)
-        admin_grant.save(update_fields=['expires_at'])
+        enable_admin(machine, operator)
         machine.machine_id = str(uuid.uuid4())
         machine.save(update_fields=['machine_id'])
         with self.assertRaises(PermissionError):
             sessions.check_live(info['session_id'])
 
-    def test_admin_grant_does_not_authorize_conpty_without_conpty_grant(self):
-        machine, _, operator = fixture('admin-grant-not-conpty')
+    def test_central_permission_authorizes_assisted_mode_without_conpty_grant(self):
+        machine, _, operator = fixture('central-permission-no-conpty-grant')
         enable_admin(machine, operator)
-        with self.assertRaises(PermissionError):
-            sessions.create_session(operator, machine.pk, 'conpty')
+        snapshot = InventorySnapshot.objects.get(machine=machine)
+        snapshot.raw_payload['agent']['capabilities'].append('remote_terminal_conpty:1')
+        snapshot.save(update_fields=['raw_payload'])
+        session = sessions.create_session(operator, machine.pk, 'conpty', consent_required=True)
+        self.assertEqual(session['status'], 'awaiting_consent')
+        sessions.close_session(session['session_id'], 'synthetic_cancelled', 'cancelled')
 
     def test_admin_auth_rejects_missing_or_ambiguous_endpoint_identity(self):
         machine, _, operator = fixture('admin-auth-identity-required')
@@ -293,7 +163,6 @@ class AdminAuthControlTests(TestCase):
         self.assertContains(self.client.get(url), 'data-terminal-open disabled')
         machine.status = 'online'
         machine.save(update_fields=['status'])
-        TerminalAccessGrant.objects.filter(endpoint=machine, operator=operator).update(allow_conpty=True)
         snapshot = InventorySnapshot.objects.get(machine=machine)
         snapshot.raw_payload['agent']['capabilities'].remove('remote_terminal_transport:1')
         snapshot.save(update_fields=['raw_payload'])
@@ -307,7 +176,6 @@ class AdminAuthControlTests(TestCase):
         enable_admin(machine, operator)
         machine.status = 'online'
         machine.save(update_fields=['status'])
-        TerminalAccessGrant.objects.filter(endpoint=machine, operator=operator).update(allow_conpty=True)
         snapshot = InventorySnapshot.objects.get(machine=machine)
         snapshot.raw_payload['agent']['capabilities'].append('remote_terminal_conpty:1')
         snapshot.save(update_fields=['raw_payload'])
@@ -432,19 +300,21 @@ class AdminAuthControlTests(TestCase):
         machine, _, operator = fixture('admin-auth-owner')
         enable_admin(machine, operator)
         _, _, other = fixture('admin-auth-other')
+        other.user_permissions.clear()
+        for cache in ('_perm_cache', '_user_perm_cache', '_group_perm_cache'):
+            other.__dict__.pop(cache, None)
         self.client.force_login(other)
         response = self.client.post(reverse('terminal-session-request', args=[machine.pk]),
             {'type':'request','protocol':1,'mode':'admin_auth'}, content_type='application/json', secure=True)
         self.assertEqual(response.status_code, 403)
         self.assertFalse(TerminalSession.objects.exists())
 
-    def test_grant_flag_capability_and_one_use_tickets(self):
+    def test_admin_capability_and_one_use_tickets_ignore_homologation_flag(self):
         machine, _, operator = fixture('admin-auth-control')
         with self.assertRaises(PermissionError): sessions.create_session(operator, machine.pk, 'admin_auth')
         enable_admin(machine, operator)
         with override_settings(NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=False):
-            with self.assertRaises(PermissionError): sessions.create_session(operator, machine.pk, 'admin_auth')
-        info = sessions.create_session(operator, machine.pk, 'admin_auth')
+            info = sessions.create_session(operator, machine.pk, 'admin_auth')
         self.assertTrue(info['execution'])
         sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
         with self.assertRaises(PermissionError): sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
@@ -453,99 +323,21 @@ class AdminAuthControlTests(TestCase):
 
 
 @override_settings(NIGHTOWL_TERMINAL_ENABLED=True, NIGHTOWL_TERMINAL_SINGLE_PROCESS=True,
-    NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=True, NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY=True,
+    NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=True,
     NIGHTOWL_TERMINAL_CONPTY_ENABLED=True, NIGHTOWL_TERMINAL_BROWSER_ENABLED=True)
 class InlineTerminalAuthorizationTests(TestCase):
     def setUp(self):
         self.machine, _, self.operator = fixture('inline-terminal')
-        self.operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
-            content_type__model='terminalsession', codename='self_manage_conpty_terminal_grant'))
-        self.admin_permission = Permission.objects.get(content_type__app_label='agents',
-            content_type__model='terminalsession', codename='open_admin_terminalsession')
+        enable_admin(self.machine, self.operator)
         snapshot = InventorySnapshot.objects.get(machine=self.machine)
         snapshot.raw_payload['agent']['capabilities'].extend([
             'remote_terminal_conpty:1', 'remote_terminal_admin_auth:1'])
         snapshot.save(update_fields=['raw_payload'])
-        self.pilot_patches = [
-            patch.multiple('agents.assisted_terminal_grants', PILOT_ENDPOINT_ID=self.machine.pk,
-                PILOT_MACHINE_ID=self.machine.machine_id, PILOT_OPERATOR_USERNAME=self.operator.username),
-            patch.multiple('agents.terminal_grants', PILOT_ENDPOINT_ID=self.machine.pk,
-                PILOT_MACHINE_ID=self.machine.machine_id, PILOT_OPERATOR_USERNAME=self.operator.username),
-        ]
-        for patcher in self.pilot_patches:
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-    def test_assisted_request_issues_selected_short_grant_and_still_waits_for_consent(self):
-        url = reverse('terminal-session-request', args=[self.machine.pk])
-        self.client.force_login(self.operator)
-        response = self.client.post(url, {'type':'request','protocol':1,'mode':'conpty',
-            'authorization_minutes':30}, content_type='application/json', secure=True)
-        self.assertEqual(response.status_code, 201, response.content)
-        info = response.json()
-        session = TerminalSession.objects.get(pk=info['session_id'])
-        grant = TerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
-        self.assertEqual(info['status'], 'awaiting_consent')
-        self.assertIsNotNone(session.consent_deadline)
-        self.assertEqual(session.grant_ttl_minutes, 30)
-        self.assertTrue(grant.allow_conpty)
-        self.assertFalse(grant.allow_admin_auth)
-        self.assertGreater(grant.expires_at, timezone.now() + timedelta(minutes=29))
-        self.assertFalse('credential' in info)
-        audit = AuditEvent.objects.filter(endpoint=self.machine,
-            event_type='terminal.conpty_grant_granted').first()
-        if audit is None:
-            audit = AuditEvent.objects.filter(endpoint=self.machine,
-                event_type='terminal.conpty_grant_renewed').latest('created_at')
-        self.assertEqual(str(audit.metadata['session_id']), str(session.pk))
-
-    def test_inline_assisted_grant_ends_with_session_and_new_session_gets_new_binding(self):
-        url = reverse('terminal-session-request', args=[self.machine.pk])
-        self.client.force_login(self.operator)
-        response = self.client.post(url, {'type':'request','protocol':1,'mode':'conpty',
-            'authorization_minutes':15}, content_type='application/json', secure=True)
-        session_id = response.json()['session_id']
-        grant = TerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
-        self.assertEqual(str(grant.inline_session_id), session_id)
-        sessions.close_session(session_id, 'operator_cancelled', 'cancelled')
-        grant.refresh_from_db()
-        first_expiry = grant.expires_at
-        session = TerminalSession.objects.get(pk=session_id)
-        self.assertLessEqual(first_expiry, session.closed_at)
-        self.assertEqual(session.inline_authorization_state, 'expired')
-        sessions.close_session(session_id, 'late_duplicate_close', 'closed')
-        grant.refresh_from_db()
-        self.assertEqual(grant.expires_at, first_expiry)
-
-        next_response = self.client.post(url, {'type':'request','protocol':1,'mode':'conpty',
-            'authorization_minutes':15}, content_type='application/json', secure=True)
-        self.assertEqual(next_response.status_code, 201, next_response.content)
-        grant.refresh_from_db()
-        self.assertEqual(str(grant.inline_session_id), next_response.json()['session_id'])
-        self.assertGreater(grant.expires_at, timezone.now())
-
-    def test_independent_assisted_grant_is_not_rebound_or_expired_by_inline_session(self):
-        grant = TerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
-        grant.allow_conpty = True
-        grant.expires_at = timezone.now() + timedelta(minutes=50)
-        grant.inline_session_id = None
-        grant.save(update_fields=['allow_conpty', 'expires_at', 'inline_session_id'])
-        original_expiry = grant.expires_at
-        session = sessions.create_session(self.operator, self.machine.pk, 'conpty',
-            consent_required=True, authorization_minutes=15)
-        row = TerminalSession.objects.get(pk=session['session_id'])
-        grant.refresh_from_db()
-        self.assertIsNone(grant.inline_session_id)
-        self.assertEqual(grant.expires_at, original_expiry)
-        self.assertEqual(row.inline_authorization_state, 'independent_preserved')
-        sessions.close_session(row.pk, 'operator_cancelled', 'cancelled')
-        grant.refresh_from_db()
-        self.assertEqual(grant.expires_at, original_expiry)
 
     def test_consent_security_identity_matches_process_token_with_account_enrichment(self):
         self.client.force_login(self.operator)
         info = self.client.post(reverse('terminal-session-request', args=[self.machine.pk]), {
-            'type':'request', 'protocol':1, 'mode':'conpty', 'authorization_minutes':15,
+            'type':'request', 'protocol':1, 'mode':'conpty',
         }, content_type='application/json', secure=True).json()
         tray_identity = {'sid':'S-1-5-21-1-2-3-1001', 'windows_session_id':2,
             'integrity':8192, 'elevated':False}
@@ -600,7 +392,7 @@ class InlineTerminalAuthorizationTests(TestCase):
         self.client.force_login(self.operator)
         request_url = reverse('terminal-session-request', args=[self.machine.pk])
         response = self.client.post(request_url, {'type':'request','protocol':1,'mode':'conpty',
-            'authorization_minutes':15}, content_type='application/json', secure=True)
+            }, content_type='application/json', secure=True)
         self.assertEqual(response.status_code, 201, response.content)
         session_id = response.json()['session_id']
         identity = {'sid':'S-1-5-21-1-2-3-1001','windows_session_id':2,
@@ -612,7 +404,7 @@ class InlineTerminalAuthorizationTests(TestCase):
         outsider = get_user_model().objects.create_user('terminal-history-outsider', is_staff=True)
         self.client.force_login(outsider)
         rejected = self.client.post(request_url, {'type':'request','protocol':1,'mode':'conpty',
-            'authorization_minutes':15}, content_type='application/json', secure=True)
+            }, content_type='application/json', secure=True)
         self.assertEqual(rejected.status_code, 403)
         self.assertEqual(AuditEvent.objects.filter(endpoint=self.machine, event_type='terminal.rejected').count(), 1)
 
@@ -623,7 +415,7 @@ class InlineTerminalAuthorizationTests(TestCase):
         session_row = next(row for row in rows if row['sessionId'] == session_id)
         rejection_row = next(row for row in rows if row['isAttempt'])
         self.assertEqual(session_row['windowsAccount'], 'PILOT\\user')
-        self.assertEqual(session_row['authorizationState'], 'expired')
+        self.assertEqual(session_row['authorizationState'], 'not_applicable')
         self.assertTrue(any(item['event'] == 'Terminal pronto' for item in session_row['timeline']))
         self.assertEqual(rejection_row['mode'], 'conpty')
         self.assertEqual(rejection_row['status'], 'rejected')
@@ -634,35 +426,17 @@ class InlineTerminalAuthorizationTests(TestCase):
         hidden_payload = self.client.get(reverse('api-endpoint-detail', args=[self.machine.pk]), secure=True).json()
         self.assertEqual(hidden_payload['terminal_sessions'], [])
 
-    def test_assisted_inline_denial_or_invalid_duration_creates_no_grant(self):
+    def test_assisted_request_requires_central_permission_and_rejects_grant_fields(self):
         url = reverse('terminal-session-request', args=[self.machine.pk])
         self.client.force_login(self.operator)
-        invalid = self.client.post(url, {'type':'request','protocol':1,'mode':'conpty',
-            'authorization_minutes':20}, content_type='application/json', secure=True)
-        self.operator.user_permissions.remove(Permission.objects.get(content_type__app_label='agents',
-            content_type__model='terminalsession', codename='self_manage_conpty_terminal_grant'))
-        denied = self.client.post(url, {'type':'request','protocol':1,'mode':'conpty',
-            'authorization_minutes':15}, content_type='application/json', secure=True)
-        self.assertEqual(invalid.status_code, 409)
-        self.assertEqual(denied.status_code, 403)
-        self.assertFalse(TerminalAccessGrant.objects.get(endpoint=self.machine,
-            operator=self.operator).allow_conpty)
+        self.assertEqual(self.client.post(url, {'type':'request','protocol':1,'mode':'conpty',
+            'authorization_minutes':15}, content_type='application/json', secure=True).status_code, 409)
+        self.operator.user_permissions.clear()
+        self.assertEqual(self.client.post(url, {'type':'request','protocol':1,'mode':'conpty'},
+            content_type='application/json', secure=True).status_code, 403)
         self.assertFalse(TerminalSession.objects.exists())
-
-    def test_explicitly_revoked_grants_are_not_recreated_inline(self):
-        conpty = TerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
-        conpty.enabled = False
-        conpty.save(update_fields=['enabled'])
-        url = reverse('terminal-session-request', args=[self.machine.pk])
-        self.client.force_login(self.operator)
-        response = self.client.post(url, {'type':'request','protocol':1,'mode':'conpty',
-            'authorization_minutes':15}, content_type='application/json', secure=True)
-        self.assertEqual(response.status_code, 403)
-        self.assertFalse(TerminalSession.objects.exists())
-        self.assertFalse(TerminalAccessGrant.objects.get(pk=conpty.pk).enabled)
 
     def test_dashboard_allows_pilot_inline_modes_without_preexisting_grant(self):
-        self.operator.user_permissions.add(self.admin_permission)
         self.machine.status = AgentMachine.STATUS_ONLINE
         self.machine.save(update_fields=['status'])
         TerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).delete()
@@ -670,30 +444,25 @@ class InlineTerminalAuthorizationTests(TestCase):
         response = self.client.get(reverse('endpoint-detail', args=[self.machine.pk]))
         self.assertTrue(response.context['terminal_available'], response.context['terminal_conpty_unavailable_reason'])
         self.assertTrue(response.context['terminal_admin_auth_available'], response.context['terminal_admin_auth_unavailable_reason'])
-        self.assertContains(response, reverse('dashboard:endpoint-terminal-grants', args=[self.machine.pk]))
         self.assertNotContains(response, 'data-conpty-grant')
-        grant_page = self.client.get(reverse('dashboard:endpoint-terminal-grants', args=[self.machine.pk]))
-        self.assertContains(grant_page, 'data-conpty-grant')
-        self.assertFalse(AdminTerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).exists())
+        self.assertNotContains(response, 'terminal-grants')
 
     def test_mode_availability_is_read_only_and_reports_independent_modes(self):
         from .terminal_sessions import mode_availability
 
-        self.operator.user_permissions.add(self.admin_permission)
-        TerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).delete()
         assisted = mode_availability(self.operator, self.machine, 'conpty')
         administrative = mode_availability(self.operator, self.machine, 'admin_auth')
         self.assertTrue(assisted['available'], assisted)
         self.assertTrue(administrative['available'], administrative)
-        self.assertTrue(assisted['inline_authorization'])
-        self.assertTrue(administrative['inline_authorization'])
-        self.assertFalse(TerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).exists())
-        self.assertFalse(AdminTerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).exists())
+        TerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).delete()
+        self.assertFalse(TerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator,
+            enabled=True).exists())
+        self.assertFalse(AdminTerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator,
+            enabled=True).exists())
 
     def test_mode_availability_keeps_admin_independent_when_conpty_capability_is_missing(self):
         from .terminal_sessions import mode_availability
 
-        self.operator.user_permissions.add(self.admin_permission)
         snapshot = InventorySnapshot.objects.get(machine=self.machine)
         snapshot.raw_payload['agent']['capabilities'].remove('remote_terminal_conpty:1')
         snapshot.save(update_fields=['raw_payload'])
@@ -704,35 +473,8 @@ class InlineTerminalAuthorizationTests(TestCase):
         self.assertIn('remote_terminal_conpty:1', assisted['reason'])
         self.assertTrue(administrative['available'], administrative)
 
-    def test_assisted_grant_manager_without_self_service_permission_is_not_offered_inline(self):
-        from . import assisted_terminal_grants
-        self.operator.user_permissions.remove(Permission.objects.get(content_type__app_label='agents',
-            content_type__model='terminalsession', codename='self_manage_conpty_terminal_grant'))
-        self.operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
-            content_type__model='terminalsession', codename='manage_conpty_terminal_grant'))
-        self.operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
-            content_type__model='terminalsession', codename='open_terminalsession'))
-        self.assertTrue(assisted_terminal_grants.can_manage_assisted_grant(self.operator, self.machine.pk))
-        self.assertFalse(assisted_terminal_grants.can_issue_inline_assisted_grant(self.operator, self.machine.pk))
-
-    def test_admin_revocation_blocks_another_inline_attempt(self):
-        self.operator.user_permissions.add(self.admin_permission)
-        AdminTerminalAccessGrant.objects.create(operator=self.operator, endpoint=self.machine,
-            machine_id=self.machine.machine_id, enabled=False, created_by=self.operator,
-            reason='revoked', approval_ref='test-revocation')
-        with self.assertRaises(PermissionError):
-            sessions.create_session(self.operator, self.machine.pk, 'admin_auth', authorization_minutes=15)
-        self.assertFalse(TerminalSession.objects.exists())
-
-    def _create_inline_admin_session(self, minutes=15):
-        self.operator.user_permissions.add(self.admin_permission)
-        return sessions.create_session(self.operator, self.machine.pk, 'admin_auth',
-            authorization_minutes=minutes)
-
-    def test_admin_grant_is_consolidated_only_after_accepted_windows_auth_and_elevated_identity(self):
-        info = self._create_inline_admin_session(30)
-        self.assertFalse(AdminTerminalAccessGrant.objects.filter(endpoint=self.machine,
-            operator=self.operator).exists())
+    def test_admin_terminal_requires_windows_auth_before_ready_and_stores_no_grant(self):
+        info = sessions.create_session(self.operator, self.machine.pk, 'admin_auth')
         sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
         sessions.begin_admin_auth_attempt(info['session_id'])
         sessions.accept_admin_auth_attempt(info['session_id'])
@@ -741,97 +483,27 @@ class InlineTerminalAuthorizationTests(TestCase):
         sessions.mark_ready(info['session_id'], identity)
         session = TerminalSession.objects.get(pk=info['session_id'])
         self.assertEqual(session.admin_auth_attempt_status, 'succeeded')
-        grant = AdminTerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
-        self.assertTrue(grant.enabled)
-        self.assertEqual(grant.machine_id, self.machine.machine_id)
-        self.assertEqual(grant.reason, 'inline_windows_auth_success')
-        self.assertEqual(grant.approval_ref, f"terminal-session:{info['session_id']}")
-        self.assertGreater(grant.expires_at, timezone.now() + timedelta(minutes=29))
-        self.assertEqual(str(grant.inline_session_id), str(info['session_id']))
-        self.assertEqual(session.inline_authorization_state, 'active')
+        self.assertEqual(session.inline_authorization_state, 'not_applicable')
+        self.assertFalse(AdminTerminalAccessGrant.objects.filter(endpoint=self.machine,
+            operator=self.operator, enabled=True).exists())
         audit = AuditEvent.objects.filter(endpoint=self.machine,
-            event_type='terminal.admin_grant_granted').latest('created_at')
-        self.assertEqual(audit.metadata['authentication_result'], 'accepted')
+            event_type='terminal.admin_authentication_succeeded').latest('created_at')
+        self.assertEqual(audit.metadata['result'], 'accepted')
         self.assertNotIn('password', audit.metadata)
         sessions.close_session(info['session_id'], 'operator_closed')
         self.assertFalse(AuditEvent.objects.filter(endpoint=self.machine,
             event_type='terminal.admin_authentication_indeterminate',
             metadata__session_id=str(info['session_id'])).exists())
 
-    def test_inline_admin_grant_expires_on_close_and_late_close_cannot_expire_next_session(self):
-        AdminTerminalAccessGrant.objects.filter(endpoint=self.machine, operator=self.operator).delete()
-
-        def authenticate_inline():
-            info = self._create_inline_admin_session(15)
-            sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
-            sessions.begin_admin_auth_attempt(info['session_id'])
-            sessions.accept_admin_auth_attempt(info['session_id'])
-            sessions.mark_ready(info['session_id'], {'sid':'S-1-5-21-1-2-3-1001',
-                'windows_session_id':2, 'integrity':12288, 'elevated':True,
-                'account_name':'PILOT\\admin'})
-            return info['session_id']
-
-        first_id = authenticate_inline()
-        grant = AdminTerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
-        self.assertEqual(str(grant.inline_session_id), first_id)
-        sessions.close_session(first_id, 'operator_closed')
-        grant.refresh_from_db()
-        self.assertLessEqual(grant.expires_at, TerminalSession.objects.get(pk=first_id).closed_at)
-        self.assertEqual(TerminalSession.objects.get(pk=first_id).inline_authorization_state, 'expired')
-
-        second_id = authenticate_inline()
-        grant.refresh_from_db()
-        second_expiry = grant.expires_at
-        self.assertEqual(str(grant.inline_session_id), second_id)
-        sessions.close_session(first_id, 'late_duplicate_close')
-        grant.refresh_from_db()
-        self.assertEqual(str(grant.inline_session_id), second_id)
-        self.assertEqual(grant.expires_at, second_expiry)
-
-    def test_revocation_via_grant_interface_blocks_inline_then_explicit_restore_allows_it(self):
-        self.operator.user_permissions.add(self.admin_permission)
-        self.client.force_login(self.operator)
-        self_url = reverse('terminal-conpty-grant', args=[self.machine.pk])
-        grant = TerminalAccessGrant.objects.get(endpoint=self.machine, operator=self.operator)
-        grant.enabled, grant.allow_conpty = True, True
-        grant.save(update_fields=['enabled', 'allow_conpty'])
-        revoke = self.client.post(self_url, {
-            'action': 'revoke', 'machine_id': self.machine.machine_id,
-            'reason': 'Revogação de teste', 'approval_ref': 'TEST-REVOKE-THEN-INLINE'
-        }, content_type='application/json', secure=True)
-        self.assertEqual(revoke.status_code, 200, revoke.content)
-        grant.refresh_from_db()
-        self.assertFalse(grant.enabled)
-        self.assertFalse(grant.allow_conpty)
-
-        request_url = reverse('terminal-session-request', args=[self.machine.pk])
-        denied = self.client.post(request_url, {'type': 'request', 'protocol': 1,
-            'mode': 'conpty', 'authorization_minutes': 15}, content_type='application/json', secure=True)
-        self.assertEqual(denied.status_code, 403)
-        self.assertFalse(TerminalSession.objects.filter(mode='conpty').exists())
-
-        restored = self.client.post(self_url, {
-            'action': 'grant', 'machine_id': self.machine.machine_id, 'ttl_minutes': 30,
-            'reason': 'Restauração explicitamente autorizada',
-            'approval_ref': 'TEST-REVOKE-THEN-INLINE'
-        }, content_type='application/json', secure=True)
-        self.assertEqual(restored.status_code, 200, restored.content)
-        allowed = self.client.post(request_url, {'type': 'request', 'protocol': 1,
-            'mode': 'conpty', 'authorization_minutes': 15}, content_type='application/json', secure=True)
-        self.assertEqual(allowed.status_code, 201, allowed.content)
-        grant.refresh_from_db()
-        self.assertTrue(grant.enabled)
-        self.assertTrue(grant.allow_conpty)
-
     def test_rejected_cancelled_and_unconfirmed_admin_auth_do_not_create_grant(self):
-        rejected = self._create_inline_admin_session()
+        rejected = sessions.create_session(self.operator, self.machine.pk, 'admin_auth')
         sessions.consume_ticket(rejected['session_id'], 'operator', rejected['credential'], transport.OWNER)
         sessions.begin_admin_auth_attempt(rejected['session_id'])
         sessions.reject_admin_auth_attempt(rejected['session_id'], 'credentials_rejected')
         self.assertFalse(AdminTerminalAccessGrant.objects.filter(endpoint=self.machine,
             operator=self.operator).exists())
 
-        unconfirmed = self._create_inline_admin_session()
+        unconfirmed = sessions.create_session(self.operator, self.machine.pk, 'admin_auth')
         sessions.consume_ticket(unconfirmed['session_id'], 'operator', unconfirmed['credential'], transport.OWNER)
         sessions.begin_admin_auth_attempt(unconfirmed['session_id'])
         with self.assertRaises(PermissionError):
@@ -849,19 +521,21 @@ class InlineTerminalAuthorizationTests(TestCase):
         machine, _, operator = fixture('admin-auth-owner')
         enable_admin(machine, operator)
         _, _, other = fixture('admin-auth-other')
+        other.user_permissions.clear()
+        for cache in ('_perm_cache', '_user_perm_cache', '_group_perm_cache'):
+            other.__dict__.pop(cache, None)
         self.client.force_login(other)
         response = self.client.post(reverse('terminal-session-request', args=[machine.pk]),
             {'type':'request','protocol':1,'mode':'admin_auth'}, content_type='application/json', secure=True)
         self.assertEqual(response.status_code, 403)
         self.assertFalse(TerminalSession.objects.exists())
 
-    def test_grant_flag_capability_and_one_use_tickets(self):
+    def test_admin_capability_and_one_use_tickets(self):
         machine, _, operator = fixture('admin-auth-control')
         with self.assertRaises(PermissionError): sessions.create_session(operator, machine.pk, 'admin_auth')
         enable_admin(machine, operator)
         with override_settings(NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED=False):
-            with self.assertRaises(PermissionError): sessions.create_session(operator, machine.pk, 'admin_auth')
-        info = sessions.create_session(operator, machine.pk, 'admin_auth')
+            info = sessions.create_session(operator, machine.pk, 'admin_auth')
         self.assertTrue(info['execution'])
         sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
         with self.assertRaises(PermissionError): sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
@@ -900,12 +574,7 @@ class AdminAuthIntegrationTests(TransactionTestCase):
     async def test_simulated_process_identity_and_io_after_authentication(self):
         machine, token, operator = await sync_to_async(fixture)('admin-auth-ready')
         await sync_to_async(enable_admin)(machine, operator)
-        pilot_context = patch.multiple('agents.terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
-            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME=operator.username)
-        pilot_context.start()
-        self.addCleanup(pilot_context.stop)
-        info = await sync_to_async(sessions.create_session)(operator, machine.pk, 'admin_auth',
-            authorization_minutes=30)
+        info = await sync_to_async(sessions.create_session)(operator, machine.pk, 'admin_auth')
         response = await sync_to_async(Client(HTTP_AUTHORIZATION='Bearer ' + token).post)(reverse('terminal-agent-poll'),
             {'machine_id': machine.machine_id}, content_type='application/json', secure=True)
         agent_info = response.json()['session']
@@ -923,14 +592,8 @@ class AdminAuthIntegrationTests(TransactionTestCase):
             ready_identity = (await browser.until('ready'))['identity']
             self.assertEqual(ready_identity, {**identity, 'account_name': '', 'display_name': ''})
             await agent.until('ready')
-            grant = await sync_to_async(AdminTerminalAccessGrant.objects.get)(
-                endpoint=machine, operator=operator)
-            self.assertTrue(grant.enabled)
-            self.assertEqual(grant.approval_ref, 'TEST-ADMIN-AUTH')
-            self.assertEqual(grant.reason, 'Synthetic admin-auth test')
-            self.assertIsNone(grant.inline_session_id)
             session = await sync_to_async(TerminalSession.objects.get)(pk=info['session_id'])
-            self.assertEqual(session.inline_authorization_state, 'independent_preserved')
+            self.assertEqual(session.inline_authorization_state, 'not_applicable')
             await browser.binary(0, 1, b'synthetic-input')
             self.assertEqual((await agent.read())[9:], b'synthetic-input')
             await agent.binary(1, 1, b'synthetic-output')
@@ -1091,7 +754,16 @@ class AdminAuthIntegrationTests(TransactionTestCase):
                         await browser.close()
                     else:
                         await browser.control({'type': 'close'})
-                        self.assertEqual((await browser.until('closed'))['code'], 'peer_closed')
+                        close_code = (await browser.until('closed'))['code']
+                        self.assertIn(close_code, ('peer_closed', 'session_expired_or_revoked'))
+                        rejected_session = await sync_to_async(TerminalSession.objects.get)(pk=info['session_id'])
+                        self.assertEqual(rejected_session.status, 'cancelled')
+                        self.assertEqual(rejected_session.reason, auth_result['reason'])
+                        self.assertEqual(rejected_session.admin_auth_attempt_status, 'rejected')
+                        rejection_audit = await sync_to_async(lambda: AuditEvent.objects.filter(
+                            event_type='terminal.admin_authentication_failed',
+                            metadata__session_id=str(info['session_id'])).values('metadata').get())()
+                        self.assertEqual(rejection_audit['metadata']['reason'], auth_result['reason'])
                         await browser.close()
                     output, error = await asyncio.wait_for(process.communicate(), 15)
                     self.assertEqual(process.returncode, 0, error.decode(errors='replace'))
@@ -1170,40 +842,18 @@ class AdminAuthVisualBrowserTests(LiveServerTestCase):
         enable_admin(machine, operator)
         machine.status = AgentMachine.STATUS_ONLINE
         machine.save(update_fields=['status'])
-        operator.user_permissions.add(*Permission.objects.filter(content_type__app_label='agents',
-            content_type__model='terminalsession', codename__in=(
-                'open_terminalsession', 'self_manage_conpty_terminal_grant')))
         snapshot = InventorySnapshot.objects.get(machine=machine)
         snapshot.raw_payload['agent']['capabilities'].append('remote_terminal_conpty:1')
         snapshot.save(update_fields=['raw_payload'])
-        pilot_context = patch.multiple('agents.terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
-            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME=operator.username)
-        assisted_context = patch.multiple('agents.assisted_terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
-            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME=operator.username)
-        pilot_context.start()
-        assisted_context.start()
-        self.addCleanup(pilot_context.stop)
-        self.addCleanup(assisted_context.stop)
         self.client.force_login(operator)
         endpoint_page = self.client.get(reverse('endpoint-detail', args=[machine.pk]))
         self.assertContains(endpoint_page, 'data-terminal-open')
         self.assertNotContains(endpoint_page, 'data-terminal-open disabled')
-        grant_manager = get_user_model().objects.create_user('conpty-visual-manager', is_staff=True)
-        grant_manager.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
-            content_type__model='terminalsession', codename='manage_conpty_terminal_grant'))
-        grant_client = Client()
-        grant_client.force_login(grant_manager)
-        with override_settings(NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY=True):
-            grant_url = reverse('dashboard:endpoint-terminal-grants', args=[machine.pk])
-            grant_page = grant_client.get(grant_url)
-        self.assertContains(grant_page, 'data-conpty-grant')
         completed = subprocess.run(
             ['node', str(Path(__file__).resolve().parent.parent / 'tests/frontend/test_terminal_admin_visual.cjs')],
             env={**os.environ, 'NIGHTOWL_E2E_SERVER': self.live_server_url,
                  'NIGHTOWL_E2E_SESSION': self.client.cookies['sessionid'].value,
-                 'NIGHTOWL_E2E_MANAGER_SESSION': grant_client.cookies['sessionid'].value,
-                 'NIGHTOWL_E2E_ENDPOINT': str(machine.pk),
-                 'NIGHTOWL_E2E_GRANTS_URL': grant_url}, capture_output=True, text=True, timeout=120)
+                 'NIGHTOWL_E2E_ENDPOINT': str(machine.pk)}, capture_output=True, text=True, timeout=120)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertFalse(TerminalSession.objects.exists(), 'Visual preview must not create a terminal session.')
         print(completed.stdout.strip())
