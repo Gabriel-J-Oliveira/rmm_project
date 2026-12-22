@@ -161,25 +161,99 @@ try {
     $config.read_error = if ($configLocation -eq 'inaccessible') {'CONFIG_PATH_QUERY_FAILED'} else {'CONFIG_QUERY_FAILED'}
     Set-CollectionStatus 'agent_configuration' 'partial' $config.read_error
 }
-$backend = @{ host=([uri]$backendUrl).DnsSafeHost; dns='UNKNOWN'; https='UNKNOWN'; tls='UNKNOWN'; http_status=$null }
+$backend = @{ host=([uri]$backendUrl).DnsSafeHost; dns='UNKNOWN'; https='UNKNOWN'; tls='UNKNOWN';
+    http_status=$null; redirected=$false; redirect_target_scheme=''; redirect_target_host=''; error_code=''; exception_type='' }
 try {
     [void][System.Net.Dns]::GetHostAddresses($backend.host)
     $backend.dns='RESOLVED'
 } catch { $backend.dns='FAILED' }
+$response = $null
 try {
-    $response = Invoke-WebRequest -Uri $backendUrl -Method Get -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 8 -ErrorAction Stop
+    $request = [System.Net.HttpWebRequest]::Create([uri]$backendUrl)
+    $request.Method = 'GET'
+    $request.Timeout = 8000
+    $request.ReadWriteTimeout = 8000
+    $request.AllowAutoRedirect = $false
+    $request.UserAgent = 'NightOwl-Agent-Diagnostic/1.0'
+    try { $response = [System.Net.HttpWebResponse]$request.GetResponse() }
+    catch [System.Net.WebException] {
+        if ($_.Exception.Response -is [System.Net.HttpWebResponse]) {
+            $response = [System.Net.HttpWebResponse]$_.Exception.Response
+        } else { throw }
+    }
     $backend.https='REACHABLE'; $backend.tls='VALID'; $backend.http_status=[int]$response.StatusCode
+    $backend.redirected=($backend.http_status -ge 300 -and $backend.http_status -lt 400)
+    if ($backend.redirected -and $response.Headers['Location']) {
+        try {
+            $redirectTarget = [uri]::new([uri]$backendUrl, [string]$response.Headers['Location'])
+            $backend.redirect_target_scheme=$redirectTarget.Scheme.ToLowerInvariant()
+            $backend.redirect_target_host=$redirectTarget.DnsSafeHost
+        } catch { $backend.error_code='BACKEND_REDIRECT_LOCATION_INVALID' }
+    }
+    if ($backend.redirected) {
+        Set-CollectionStatus 'backend_https' 'partial' 'BACKEND_HTTP_REDIRECT'
+    } elseif ($backend.http_status -ge 500) {
+        Set-CollectionStatus 'backend_https' 'partial' 'BACKEND_HTTP_SERVER_ERROR'
+    } else { Set-CollectionStatus 'backend_https' 'complete' }
 } catch {
-    $status = 0
-    try { $status = [int]$_.Exception.Response.StatusCode } catch { }
-    if ($status -gt 0) { $backend.https='REACHABLE'; $backend.tls='VALID'; $backend.http_status=$status }
-    elseif ($_.Exception.ToString() -match '(?i)certificate|trust|ssl|tls') { $backend.https='FAILED'; $backend.tls='INVALID' }
-    else { $backend.https='FAILED'; $backend.tls='UNKNOWN' }
+    $rootException=$_.Exception
+    $leafException=$rootException
+    $webException=$null
+    $socketException=$null
+    while ($leafException) {
+        if ($leafException -is [System.Net.WebException]) { $webException=$leafException }
+        if ($leafException -is [System.Net.Sockets.SocketException]) { $socketException=$leafException }
+        if ($leafException.InnerException) { $leafException=$leafException.InnerException } else { break }
+    }
+    $backend.exception_type=$leafException.GetType().Name.ToUpperInvariant()
+    if ($webException -and $webException.Response -is [System.Net.HttpWebResponse]) {
+        $response=[System.Net.HttpWebResponse]$webException.Response
+        $backend.https='REACHABLE'; $backend.tls='VALID'; $backend.http_status=[int]$response.StatusCode
+        $backend.redirected=($backend.http_status -ge 300 -and $backend.http_status -lt 400)
+        if ($backend.redirected -and $response.Headers['Location']) {
+            try {
+                $redirectTarget = [uri]::new([uri]$backendUrl, [string]$response.Headers['Location'])
+                $backend.redirect_target_scheme=$redirectTarget.Scheme.ToLowerInvariant()
+                $backend.redirect_target_host=$redirectTarget.DnsSafeHost
+            } catch { $backend.error_code='BACKEND_REDIRECT_LOCATION_INVALID' }
+        }
+        if ($backend.redirected) { Set-CollectionStatus 'backend_https' 'partial' 'BACKEND_HTTP_REDIRECT' }
+        elseif ($backend.http_status -ge 500) { Set-CollectionStatus 'backend_https' 'partial' 'BACKEND_HTTP_SERVER_ERROR' }
+        else { Set-CollectionStatus 'backend_https' 'complete' }
+    } elseif ($webException) {
+        switch ([string]$webException.Status) {
+            'TrustFailure' { $backend.error_code='BACKEND_TLS_VALIDATION_FAILED'; $backend.tls='INVALID' }
+            'SecureChannelFailure' { $backend.error_code='BACKEND_TLS_HANDSHAKE_FAILED'; $backend.tls='INVALID' }
+            'NameResolutionFailure' { $backend.error_code='BACKEND_DNS_FAILED' }
+            'ProxyNameResolutionFailure' { $backend.error_code='BACKEND_PROXY_DNS_FAILED' }
+            'ConnectFailure' { $backend.error_code='BACKEND_CONNECT_FAILED' }
+            'Timeout' { $backend.error_code='BACKEND_TIMEOUT' }
+            default { $backend.error_code='BACKEND_WEB_REQUEST_FAILED' }
+        }
+        $backend.https='FAILED'
+        Set-CollectionStatus 'backend_https' 'failed' $backend.error_code
+    } elseif ($socketException) {
+        switch ([string]$socketException.SocketErrorCode) {
+            'HostNotFound' { $backend.error_code='BACKEND_DNS_FAILED' }
+            'ConnectionRefused' { $backend.error_code='BACKEND_CONNECT_FAILED' }
+            'TimedOut' { $backend.error_code='BACKEND_TIMEOUT' }
+            default { $backend.error_code='BACKEND_SOCKET_FAILED' }
+        }
+        $backend.https='FAILED'; Set-CollectionStatus 'backend_https' 'failed' $backend.error_code
+    } elseif ($leafException -is [System.InvalidOperationException]) {
+        $backend.error_code='BACKEND_PROBE_INVALID_OPERATION'
+        $backend.https='FAILED'; Set-CollectionStatus 'backend_https' 'failed' $backend.error_code
+    } else {
+        $backend.error_code='BACKEND_PROBE_FAILED'
+        $backend.https='FAILED'; Set-CollectionStatus 'backend_https' 'failed' $backend.error_code
+    }
+} finally {
+    if ($response) { $response.Close() }
 }
 if ($backend.dns -eq 'RESOLVED' -and $backend.https -eq 'REACHABLE') {
-    Set-CollectionStatus 'backend_connectivity' 'complete'
+    Set-CollectionStatus 'backend_connectivity' $(if ($backend.redirected -or $backend.http_status -ge 500) {'partial'} else {'complete'}) $(if ($backend.redirected) {'BACKEND_HTTP_REDIRECT'} elseif ($backend.http_status -ge 500) {'BACKEND_HTTP_SERVER_ERROR'} else {''})
 } else {
-    Set-CollectionStatus 'backend_connectivity' 'partial' 'BACKEND_CONNECTIVITY_INCOMPLETE'
+    Set-CollectionStatus 'backend_connectivity' 'partial' $(if ($backend.error_code) {$backend.error_code} else {'BACKEND_CONNECTIVITY_INCOMPLETE'})
 }
 $events = @()
 try {
@@ -287,15 +361,17 @@ def sanitize_diagnostics(data, *, expected_machine_id):
     def safe_value(key, value):
         if key in ('message', 'provider', 'event', 'level', 'error_code', 'timestamp', 'time'):
             return text(value, 320)
-        if key in ('present', 'valid', 'json_valid', 'machine_id_matches', 'token_present', 'backend_host_matches',
+        if key in ('present', 'valid', 'json_valid', 'machine_id_matches', 'token_present', 'backend_host_matches', 'redirected',
                    'identity_present', 'identity_valid', 'identity_machine_id_matches'):
             return value if type(value) is bool else None
         if key in ('pid', 'exit_code', 'service_exit_code', 'id', 'http_status'):
             return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
         if key == 'sha256':
             return value.lower() if isinstance(value, str) and re.fullmatch(r'[a-fA-F0-9]{64}', value) else ''
-        if key in ('name', 'state', 'start_mode', 'log', 'signature_status', 'file_version', 'product_version', 'signer', 'read_error', 'dns', 'https', 'tls', 'config_location'):
+        if key in ('name', 'state', 'start_mode', 'log', 'signature_status', 'file_version', 'product_version', 'signer', 'read_error', 'dns', 'https', 'tls', 'config_location', 'redirect_target_scheme', 'exception_type'):
             return text(value, 160)
+        if key == 'error_code':
+            return value if isinstance(value, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', value) else ''
         return None
 
     def safe_items(value, fields):
@@ -353,8 +429,9 @@ def sanitize_diagnostics(data, *, expected_machine_id):
     if config.get('parse_error'):
         result['configuration']['parse_error'] = 'CONFIG_JSON_INVALID'
     backend = data.get('backend') if isinstance(data.get('backend'), dict) else {}
-    result['backend'] = {key: text(backend.get(key), 160) if key == 'host' else safe_value(key, backend.get(key))
-                         for key in ('host','dns','https','tls','http_status') if key in backend}
+    result['backend'] = {key: text(backend.get(key), 160) if key in ('host','redirect_target_host') else safe_value(key, backend.get(key))
+                         for key in ('host','dns','https','tls','http_status','redirected','redirect_target_scheme',
+                                     'redirect_target_host','error_code','exception_type') if key in backend}
     raw_logs = data.get('logs') if isinstance(data.get('logs'), dict) else {}
     for name in ('agent','updater'):
         log = raw_logs.get(name) if isinstance(raw_logs.get(name), dict) else {}

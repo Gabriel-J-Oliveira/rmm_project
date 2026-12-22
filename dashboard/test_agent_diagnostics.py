@@ -80,6 +80,10 @@ class AgentDiagnosticTests(TestCase):
         self.assertIn("NightOwl\\Config\\agent.config.json", script)
         self.assertIn("$legacyConfigPath = Join-Path $agentRoot 'agent.config.json'", script)
         self.assertIn("agent.version.json", script)
+        self.assertIn('[System.Net.HttpWebRequest]::Create([uri]$backendUrl)', script)
+        self.assertIn('$request.AllowAutoRedirect = $false', script)
+        self.assertNotIn('Invoke-WebRequest -Uri $backendUrl', script)
+        self.assertIn('BACKEND_PROBE_INVALID_OPERATION', script)
         self.assertNotIn('token_value=', script)
         self.assertNotIn('Start-Service', script)
         self.assertNotIn('Restart-Service', script)
@@ -126,6 +130,26 @@ class AgentDiagnosticTests(TestCase):
         self.assertTrue(result['collection_status'])
         self.assertIn('agent_configuration', {item['category'] for item in result['collection_status']})
         self.assertNotIn('agentToken', executed.stdout)
+        self.assertIn(result['backend']['error_code'], ('BACKEND_CONNECT_FAILED','BACKEND_TIMEOUT'))
+        self.assertEqual(result['backend']['tls'], 'UNKNOWN')
+
+    def test_backend_probe_details_are_whitelisted_and_sanitized(self):
+        payload = self.payload()
+        payload['backend'].update({
+            'redirected': True,
+            'redirect_target_scheme': 'https',
+            'redirect_target_host': 'canonical.example.test',
+            'error_code': 'BACKEND_HTTP_REDIRECT',
+            'exception_type': 'InvalidOperationException',
+            'raw_exception': 'Bearer very-secret',
+        })
+        result = sanitize_diagnostics(payload, expected_machine_id=self.machine.machine_id)
+        self.assertEqual(result['backend']['redirected'], True)
+        self.assertEqual(result['backend']['redirect_target_host'], 'canonical.example.test')
+        self.assertEqual(result['backend']['error_code'], 'BACKEND_HTTP_REDIRECT')
+        self.assertEqual(result['backend']['exception_type'], 'InvalidOperationException')
+        self.assertNotIn('raw_exception', str(result))
+        self.assertNotIn('very-secret', str(result))
 
     def test_sanitization_redacts_sensitive_text_and_limits_to_whitelisted_fields(self):
         result = sanitize_diagnostics(self.payload(), expected_machine_id=self.machine.machine_id)
@@ -207,7 +231,7 @@ class AgentDiagnosticTests(TestCase):
     def test_worker_and_status_api_preserve_sanitized_remote_failure_context(self):
         from dashboard.remote_install_preflight import ProbeFailure
         queued = diagnose_agent(self.machine, self.actor, 'fixture-admin', 'fixture-password')
-        failure = ProbeFailure('REMOTE_POWERSHELL_SYNTAX_ERROR', stage='REMOTE_PARSE',
+        failure = ProbeFailure('REMOTE_POWERSHELL_SYNTAX_ERROR', stage='REMOTE_PARSE', exception='RuntimeError',
             remote_exit_code=1, remote_error_category='POWERSHELL_SYNTAX',
             remote_stderr='ParserError; NIGHTOWL_AGENT_TOKEN=must-not-persist')
         with mock.patch('dashboard.remote_install_preflight._winrm_probe', side_effect=failure):
@@ -217,12 +241,14 @@ class AgentDiagnosticTests(TestCase):
         self.assertEqual(persisted_failure['stage'], 'REMOTE_PARSE')
         self.assertEqual(persisted_failure['category'], 'POWERSHELL_SYNTAX')
         self.assertEqual(persisted_failure['remote_exit_code'], 1)
+        self.assertEqual(persisted_failure['exception_type'], 'RuntimeError')
         self.assertNotIn('must-not-persist', str(job.diagnostics))
         client = Client()
         client.force_login(self.actor)
         response = client.get(reverse('agent-recovery-status', args=[self.machine.pk]), secure=True)
         self.assertEqual(response.json()['latest_diagnostic']['failure']['stage'], 'REMOTE_PARSE')
         self.assertEqual(response.json()['latest_diagnostic']['failure']['remote_exit_code'], 1)
+        self.assertEqual(response.json()['latest_diagnostic']['failure']['exception_type'], 'RuntimeError')
         self.assertNotIn('must-not-persist', response.content.decode())
 
     def test_http_diagnostic_is_staff_https_and_does_not_wait_for_remote_job(self):

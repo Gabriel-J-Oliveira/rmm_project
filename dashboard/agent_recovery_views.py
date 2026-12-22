@@ -176,6 +176,9 @@ def recovery_status(request, pk):
             value = raw_failure.get(key)
             if isinstance(value, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', value):
                 failure[key] = value
+        exception_type = raw_failure.get('exception_type')
+        if isinstance(exception_type, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,79}', exception_type):
+            failure['exception_type'] = exception_type
         exit_code = raw_failure.get('remote_exit_code')
         if type(exit_code) is int and 0 <= exit_code <= 2**31 - 1:
             failure['remote_exit_code'] = exit_code

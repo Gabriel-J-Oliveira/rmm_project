@@ -316,6 +316,8 @@ def run_agent_diagnostic(job_id, username, password):
         failure = {'code': code}
         if isinstance(exc.stage, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', exc.stage):
             failure['stage'] = exc.stage
+        if isinstance(exc.exception_type, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,79}', exc.exception_type):
+            failure['exception_type'] = exc.exception_type
         if type(exc.remote_exit_code) is int:
             failure['remote_exit_code'] = exc.remote_exit_code
         if isinstance(exc.remote_error_category, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', exc.remote_error_category):
