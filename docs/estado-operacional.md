@@ -1,6 +1,6 @@
 # NightOwl — estado operacional vigente
 
-**Referência operacional atualizada em 22/12/2026**, com base na main `1c867f41a35a580d0f909cec64033812c0530951` e em verificações de deploy/publicação feitas nesta data. A homologação humana do terminal permanece encerrada em 16/12/2026; REC-02 ainda aguarda homologação em endpoint após atualização autorizada. Para ações futuras, confirme o estado no destino e aplique a decisão explícita mais recente do responsável.
+**Referência operacional atualizada em 22/12/2026**, com base na main `8a178736124002de737c3dd583c91f5aead43f91` e em verificações de deploy/publicação da RC49.7 feitas nesta data. A main também contém a PR #131, integrada após o deploy aqui registrado; não há evidência nesta atualização de que a PR #131 tenha sido implantada em produção. A homologação humana do terminal permanece encerrada em 16/12/2026; REC-02 ainda aguarda homologação em endpoint após atualização autorizada. Para ações futuras, confirme o estado no destino e aplique a decisão explícita mais recente do responsável.
 
 ## Prioridade e estado registrado
 
@@ -12,7 +12,7 @@
 
 ## Estado verificado em 22/12/2026
 
-- **Backend:** produção implantada no merge commit `1c867f41a35a580d0f909cec64033812c0530951` (inclui PRs #129 e #130). `manage.py check` passou, `migrate --plan` vazio. `nightowl.service`, `nightowl-terminal.service`, Nginx e PostgreSQL estavam ativos; zero sessões e conexões do relay antes do restart do backend. O relay não foi reiniciado. O único item local não rastreado confirmado no checkout foi `/opt/nightowl/certs/`, preservado.
+- **Backend:** última implantação verificada foi o merge commit `1c867f41a35a580d0f909cec64033812c0530951` (PRs #129 e #130). A main de código avançou para `8a178736124002de737c3dd583c91f5aead43f91` com a PR #131; deploy dessa mudança não está confirmado neste registro. No deploy de `1c867f41`, `manage.py check` passou, `migrate --plan` estava vazio, `nightowl.service`, `nightowl-terminal.service`, Nginx e PostgreSQL estavam ativos; zero sessões/conexões do relay antes do restart do backend. O relay não foi reiniciado. O único item local não rastreado confirmado no checkout foi `/opt/nightowl/certs/`, preservado.
 - **Medição DB-01:** o comando somente leitura `report_database_growth --hours 24 --statement-timeout-ms 5000` concluiu; as consultas terminaram em 353,22 ms (auditoria), 84,54 ms (snapshots) e 5,67 ms (tamanhos de relações). O timer diário correspondente foi instalado e está `active/enabled`, com próxima execução indicada para 23/12/2026 às 00:10 -03.
 - **RC49.7:** versão `0.1.1.0-rc49.7`, canal `development`, `status=paused`, `rollout_paused=true`, `rollout_percentage=0`, `mandatory=false`, assinatura válida e key ID `nightowl-release-2026-02`. ZIP SHA-256 `aaeffc818c92d2ffaafb176bae63dbc85915ec619dfbb4fbd8a7541883c1c3d0`; manifesto SHA-256 `697e8d67e41461a8a6c324e9f5a403b308507332d3f4fb4f09a6fadd10026d37`. Não há campanha ou job associado à nova release.
 - **Agentes/configuração:** nenhum endpoint foi atualizado. A publicação não alterou a configuração operacional v9, nem iniciou distribuição automática. A release está disponível para a seleção manual autorizada existente.
