@@ -9,7 +9,7 @@ namespace NightOwl.Agent.Windows.Services;
 
 public sealed class ConfigService
 {
-    internal const int CurrentConfigMigrationVersion = 10;
+    internal const int CurrentConfigMigrationVersion = 11;
     private const string UpdateTrustedReleaseKeysJobType = "update_trusted_release_keys";
     private const string UninstallAgentJobType = "uninstall_agent";
     private const string RepairAgentJobType = "repair_agent";
@@ -263,6 +263,16 @@ public sealed class ConfigService
             config.AllowedJobTypes ??= new List<string>();
             AddDefault(config.AllowedJobTypes, "install_software", addedAllowedJobTypes);
             workingVersion = 10;
+        }
+        if (workingVersion < 11)
+        {
+            // Central publisher-policy synchronization is not an endpoint-specific opt-in.
+            // It only installs an identity-bound trust policy; it does not authorize MSI/EXE
+            // operations. Server flag, RBAC, signed policy, package/profile approval and the
+            // operation capabilities remain independent gates.
+            config.AllowedJobTypes ??= new List<string>();
+            AddDefault(config.AllowedJobTypes, "sync_software_publisher_policy", addedAllowedJobTypes);
+            workingVersion = 11;
         }
         config.ConfigMigrationVersion = Math.Max(workingVersion, CurrentConfigMigrationVersion);
         return new ConfigMigrationResult(

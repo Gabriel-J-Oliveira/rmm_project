@@ -1,1 +1,7 @@
-{"schema_version":1,"purpose":"nightowl.software-publisher-policy-trust-root","keys":{}}
+{
+  "schema_version": 1,
+  "purpose": "nightowl.software-publisher-policy-trust-root",
+  "keys": {
+    "nightowl-publisher-policy-20261222-01": "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAxic07pBkORsMjxE7sKx/\ni/Qalgb2F3cX6N3989hVq6TJn5plEzJ2h3djyuYJINPii8qGNl544SfpKX0ZJQsh\ngv8Luh9cfDUa/CA++LqSrC+IqxBwgpAc7HKSyxu3OsPhlpdS4b+JuovU7CLSM5Ld\n0ivH4P01JGuli4Oph4U5YTZm6OHTB421iHRtzGazR0z7E7GgIECrh83FL1gyYlnI\n3lYKBMkJgWTSLxkM+oyY7s3McUs3vAdkfYTXYGb/DO+Op13Raj6u8XdsCyl5B2gp\nak6AFSnaBWvgUWZliTg/XZTcuFnkpciByyLj8Yw80xBibIgIFUrqaHPRU4+QUPn9\n867n/OPrsgztdNhN3GxlplKqNMszm/3vHTIkghq85bknwWppIvQnuCYDKLn1vJzm\ncKn6+ilEi8fkwlZGQCI8X5MLgm/3rLMFyZV8GO1nHUIyV7V4HUHM0WMunfszOKL1\n24eLGbIC28mHrpPzi36I9rvk8UVx9f+Z925THYaQb42XAgMBAAE=\n-----END PUBLIC KEY-----"
+  }
+}

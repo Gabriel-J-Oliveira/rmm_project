@@ -1,4 +1,5 @@
 import json
+import tempfile
 import uuid
 from datetime import timedelta
 
@@ -52,6 +53,32 @@ class PublisherPolicyContractTests(TestCase):
             validate_internal_payload('sync_software_publisher_policy', invalid)
         tampered = {**envelope, 'payload': {**payload, 'sequence': 2}}
         self.assertFalse(verify_policy_signature(tampered, public_pem))
+
+    @override_settings(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SIGNING_KEY_ID='test-publisher-key',
+                       NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PEM='')
+    def test_protected_env_escaped_newlines_sign_with_matching_public_key(self):
+        from django.test import override_settings as override
+        escaped_pem = self.private_pem.replace('\n', r'\n')
+        with override(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PEM=escaped_pem):
+            envelope = sign_policy_payload(build_policy_payload(self.machine, 1))
+        public_pem = self.private_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        self.assertTrue(verify_policy_signature(envelope, public_pem))
+
+    @override_settings(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_SIGNING_KEY_ID='test-publisher-key',
+                       NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PEM='',
+                       NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PATH='')
+    def test_protected_key_file_signs_with_matching_public_key(self):
+        from django.test import override_settings as override
+        with tempfile.TemporaryDirectory() as directory:
+            key_path = f'{directory}/publisher-policy-private.pem'
+            with open(key_path, 'w', encoding='ascii') as handle:
+                handle.write(self.private_pem)
+            with override(NIGHTOWL_SOFTWARE_PUBLISHER_POLICY_PRIVATE_KEY_PATH=key_path):
+                envelope = sign_policy_payload(build_policy_payload(self.machine, 1))
+        public_pem = self.private_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        self.assertTrue(verify_policy_signature(envelope, public_pem))
 
     def test_policy_revision_content_cannot_be_updated_or_deleted(self):
         now = timezone.now()
