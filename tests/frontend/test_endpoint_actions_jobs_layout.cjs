@@ -15,6 +15,7 @@ assert(actions.includes('data-endpoint-actions-critical'));
 assert(actions.includes('data-approved-scripts-placement'));
 assert(actions.includes('data-endpoint-jobs-scroll'));
 assert(actions.includes('data-winrm-check'));
+assert(actions.includes('data-winrm-diagnose-open'));
 assert(actions.includes('data-winrm-recovery-open'));
 assert(actions.includes('data-winrm-compact-agent'));
 assert(actions.includes('data-winrm-compact-last-test'));

@@ -413,6 +413,10 @@
                             {% else %}<button class="endpoint-quick-action-button" type="button" disabled title="Dispon&iacute;vel somente para operador autorizado em conex&atilde;o HTTPS."><i data-lucide="network"></i><span>Testar WinRM</span></button><small>Indispon&iacute;vel para este operador</small>{% endif %}
                         </div>
                         <div class="endpoint-quick-action-item">
+                            <button class="endpoint-quick-action-button" type="button" data-winrm-diagnose-open {% if not winrm_observability_available %}disabled{% endif %} title="{% if not winrm_observability_available %}Dispon&iacute;vel somente para operador autorizado em conex&atilde;o HTTPS.{% else %}Coleta remota somente leitura; funciona com o agente online ou offline.{% endif %}"><i data-lucide="stethoscope"></i><span>Diagnosticar agente</span></button>
+                            {% if not winrm_observability_available %}<small>Indispon&iacute;vel para este operador</small>{% endif %}
+                        </div>
+                        <div class="endpoint-quick-action-item">
                             <button class="endpoint-quick-action-button" type="button" data-winrm-recovery-open disabled title="Aguardando valida&ccedil;&atilde;o de elegibilidade pelo backend."><i data-lucide="radio-tower"></i><span>Reativar agente</span></button>
                             <small data-winrm-recovery-reason>{% if winrm_recovery_available %}Confirmando elegibilidade segura...{% else %}Somente endpoint offline eleg&iacute;vel, com identidade &iacute;ntegra e sem opera&ccedil;&atilde;o conflitante.{% endif %}</small>
                         </div>
@@ -453,17 +457,15 @@
                             </div>
                         </section>
                     </details>
-                    {% if winrm_recovery_available %}
-                    <div class="install-credential-overlay winrm-credential-overlay" data-recovery-modal hidden><section class="install-credential-modal" role="dialog" aria-modal="true" aria-label="Recuperar agente"><h2>Recuperar agente</h2><form data-winrm-recovery action="{% url 'agent-offline-recovery' endpoint.id %}" method="post" autocomplete="off">
+                    <div class="install-credential-overlay winrm-credential-overlay" data-recovery-modal hidden><section class="install-credential-modal" role="dialog" aria-modal="true" aria-label="Acesso administrativo WinRM"><h2 data-winrm-modal-title>Acesso administrativo WinRM</h2><form data-winrm-recovery action="{% url 'agent-offline-recovery' endpoint.id %}" data-recovery-url="{% url 'agent-offline-recovery' endpoint.id %}" data-diagnose-url="{% url 'agent-offline-diagnose' endpoint.id %}" method="post" autocomplete="off">
                         {% csrf_token %}
                         <label>Conta conhecida <select data-recovery-known><option value="">Usar outra conta</option></select></label>
                         <label>Conta administrativa <input name="username" required maxlength="256" autocomplete="username"></label>
                         <label>Senha <input name="password" type="password" required maxlength="512" autocomplete="new-password"></label>
-                        <label><input name="restart_running" type="checkbox"> Permitir reiniciar servi&ccedil;o em execu&ccedil;&atilde;o</label>
-                        <footer><button type="button" data-recovery-cancel>Cancelar</button><button type="submit">Recuperar agente</button></footer>
+                        <label data-winrm-restart-option><input name="restart_running" type="checkbox"> Permitir reiniciar servi&ccedil;o em execu&ccedil;&atilde;o</label>
+                        <footer><button type="button" data-recovery-cancel>Cancelar</button><button type="submit" data-winrm-submit>Recuperar agente</button></footer>
                         <p role="status" data-winrm-recovery-status></p>
                     </form></section></div>
-                    {% endif %}
                     {% endif %}
                 </section>
                 <div class="endpoint-action-groups" data-endpoint-actions-core></div>
