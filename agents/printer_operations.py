@@ -14,7 +14,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access, is_nightowl_operator
 from .internal_jobs import internal_capability
 from .models import AgentJob, AgentMachine, AuditEvent, AgentJobResultReceipt
 from .printer_profiles import PrinterProfileError, approved_printer_profile_snapshot
@@ -29,24 +29,16 @@ UNCERTAIN = {AgentJob.STATUS_TIMED_OUT, AgentJob.STATUS_INTERRUPTED, AgentJob.ST
 
 
 def _authorized_operator(operator, *, read=False):
-    return bool(operator and operator.is_active and is_nightowl_technical_user(operator)
+    if has_homologated_operations_access(operator):
+        return True
+    return bool(operator and operator.is_active and is_nightowl_operator(operator)
                 and (operator.has_perm('agents.view_agentmachine') and operator.has_perm('agents.view_agentjob')
-                     and operator.has_perm('agents.view_printerprofile') if read
-                     else operator.has_perm('agents.add_agentjob'))
-                and (read or operator.has_perm('agents.change_agentmachine')
-                     and operator.has_perm('agents.view_printerprofile')))
+                     and operator.has_perm('agents.view_printerprofile') if read else False))
 
 
-def _endpoint_allowed(endpoint):
-    if not getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ENABLED', False):
+def _endpoint_allowed(endpoint, *, manual=False):
+    if not manual and not getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ENABLED', False):
         return False, 'printer_operations_disabled'
-    allowed_ids = getattr(settings, 'NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS', ())
-    try:
-        allowed = {str(uuid.UUID(str(value))) for value in allowed_ids}
-    except (ValueError, TypeError, AttributeError):
-        return False, 'printer_operations_configuration_invalid'
-    if not allowed or str(endpoint.pk) not in allowed:
-        return False, 'printer_endpoint_not_allowed'
     machine_id = str(endpoint.machine_id or '')
     if not machine_id or AgentMachine.objects.filter(machine_id__iexact=machine_id).count() != 1:
         return False, 'printer_identity_ambiguous'
@@ -162,13 +154,16 @@ def validate_printer_dispatch(job, *, creating=False):
     if (not _authorized_operator(operator, read=read_only_verify)
             or params.get('operator_snapshot') != job.created_by):
         raise ValueError('printer_operator_authorization_revoked')
-    if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
+    policy_context = isinstance(job.payload, dict) and 'policy_context' in job.payload
+    if policy_context and not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
         raise ValueError('operational_actions_disabled')
     # Scoped-only deployments still bind read-only verification to the same
     # endpoint/operator/action tuple; the operation value remains `verify`.
-    from .operational_actions import authorize_scope
-    authorize_scope(operator, endpoint, ACTION_ID, params)
-    allowed, reason = _endpoint_allowed(endpoint)
+    if not read_only_verify:
+        from .operational_actions import authorize_scope
+        authorize_scope(operator, endpoint, ACTION_ID, params,
+                        policy_context='policy_context' in job.payload)
+    allowed, reason = _endpoint_allowed(endpoint, manual=not policy_context)
     if not allowed:
         raise ValueError(reason)
     _validate_profile_binding(job)
@@ -224,11 +219,9 @@ def create_printer_operation_job(operator, endpoint_id, profile_id, revision, op
             status__in=ACTIVE).count()
         if active_printer_jobs >= campaign_limits['global_concurrency']:
             raise ValueError('printer_global_concurrency_limit')
-    allowed, reason = _endpoint_allowed(endpoint)
+    allowed, reason = _endpoint_allowed(endpoint, manual=not read_only_campaign_verification)
     if not allowed:
         raise ValueError(reason)
-    if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
-        raise ValueError('operational_actions_disabled')
     # A read-only verification is the only safe way to reconcile an uncertain
     # mutation. It may run while a conflict receipt exists, but never authorizes
     # a second state-changing operation.
@@ -470,13 +463,7 @@ class PrinterOperationView(APIView):
                     'result': job.result if job.status == AgentJob.STATUS_COMPLETED else None,
                     'reconciliation_required': bool(unreconciled_printer_operation(endpoint))}
             return _private(Response(body))
-        allowed, reason = _endpoint_allowed(endpoint)
-        if allowed and getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTION_SCOPED_ONLY', False):
-            from .operational_actions import authorize_scope
-            try:
-                authorize_scope(request.user, endpoint, ACTION_ID, {})
-            except PermissionError:
-                allowed, reason = False, 'action_scope_forbidden'
+        allowed, reason = _endpoint_allowed(endpoint, manual=True)
         profiles = []
         if request.user.has_perm('agents.view_printerprofile'):
             from .models import PrinterProfile, PrinterProfileRevision

@@ -12,9 +12,8 @@ internal static class ConPtyTests
     private static void Check(bool value, string code) { if (!value) throw new Exception(code); }
     private static AgentConfig Config()
     {
-        var facts = TerminalIdentity.CurrentFacts();
         return new() { MachineId = Guid.NewGuid().ToString(), TerminalConPtyEnabled = true, RemoteTerminalTransportEnabled = true,
-            TerminalAuthorizedUserSid = facts.Sid, TerminalWindowsSessionId = facts.SessionId };
+            TerminalAuthorizedUserSid = "", TerminalWindowsSessionId = null };
     }
     private static TerminalAuthorization Authorization(AgentConfig config, int seconds = 120) =>
         new(Guid.NewGuid(), config.MachineId, "explicit-local-test-operator", DateTimeOffset.UtcNow.AddSeconds(seconds));
@@ -280,7 +279,7 @@ internal static class ConPtyTests
         {
             using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             await new RemoteTerminalTransport(new AgentApiClient(new NoHttp()), new JsonlLogger(Path.Combine(Path.GetTempPath(), "unused-conpty-test.jsonl")))
-                .ConnectAsync(config, session, stop.Token);
+                .ConnectAsync(config, session, stop.Token, TerminalIdentity.CurrentFacts());
             Console.WriteLine("PASS real ConPTY WebSocket cleanup");
         }
         finally { foreach (string file in new[] { receipt, receipt + ".used" }) if (File.Exists(file)) File.Delete(file); }

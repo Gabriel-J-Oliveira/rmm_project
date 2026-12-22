@@ -165,7 +165,7 @@ Ha auditoria para:
 
 - A area visual de anexos do detalhe tecnico ainda possui partes mockadas no frontend, como preview/download simulados em alguns botoes.
 - Acoes RMM como acesso remoto e algumas acoes rapidas ainda podem exibir fallback/mock em vez de integracao real.
-- Nao existe RBAC por grupo AD nesta fase; a regra MVP continua sendo tecnico/admin por `is_staff`, `is_superuser` ou `NIGHTOWL_TECHNICAL_USERNAMES`.
+- Registro historico: o fallback temporario por `NIGHTOWL_TECHNICAL_USERNAMES` foi removido pela autorizacao operacional persistente. O estado atual usa `agents.use_homologated_operations` para operacoes manuais; regras de politicas/campanhas permanecem separadas.
 - `/media/` foi removido da allowlist do middleware, mas em producao o Nginx tambem deve evitar servir uploads sensiveis diretamente sem passar pela rota protegida ou por regra equivalente.
 - Deduplicacao de e-mail outbound ainda e por janela recente, evento, ticket, destinatario e template; nao ha `event_id` transacional persistente por acao.
 - Inbound e-mail faz limpeza basica de corpo/assinatura, mas assinaturas HTML complexas e imagens inline ainda podem exigir refinamento.

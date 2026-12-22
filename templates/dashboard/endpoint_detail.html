@@ -481,7 +481,6 @@
                 </section>
                 <div data-endpoint-actions-critical></div>
                 {% if terminal_available %}<details class="endpoint-terminal-disclosure" data-terminal-conpty-panel data-terminal-shell><summary>Terminal PowerShell assistido</summary>{% include 'dashboard/endpoint_terminal.html' %}</details><button type="button" class="terminal-session-dock" data-terminal-dock hidden>Terminal assistido conectado <span aria-hidden="true">↗</span></button>{% endif %}
-                {% if terminal_grant_management_available %}<a class="endpoint-terminal-grant-link" href="{% url 'dashboard:endpoint-terminal-grants' endpoint.pk %}">Gerenciar autorizações de terminal</a>{% endif %}
             </div>
             <aside class="panel endpoint-dense-card endpoint-jobs-panel" aria-labelledby="endpoint-jobs-title">
                 <header class="endpoint-jobs-header"><h2 id="endpoint-jobs-title"><i data-lucide="history"></i>&Uacute;ltimos jobs</h2><button type="button" data-refresh-endpoint aria-label="Atualizar jobs"><i data-lucide="refresh-ccw"></i></button></header>

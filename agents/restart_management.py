@@ -15,7 +15,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access, is_nightowl_operator
 from .internal_jobs import internal_capability
 from .models import (AgentJob, AgentMachine, AuditEvent, EndpointRestartAttempt,
                      EndpointRestartIntent, InventorySnapshot)
@@ -65,13 +65,10 @@ def normalize_parameters(value, *, policy=False):
     return params
 
 
-def endpoint_allowed(endpoint, *, require_capability=True):
-    if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
+def endpoint_allowed(endpoint, *, require_capability=True, manual=False):
+    if not manual and (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
             or not getattr(settings, 'NIGHTOWL_WINDOWS_RESTART_ENABLED', False)):
         return False, 'restart_disabled'
-    allowed = {str(value) for value in getattr(settings, 'NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS', ())}
-    if str(endpoint.pk) not in allowed:
-        return False, 'endpoint_not_allowed'
     if (not endpoint.is_active or endpoint.has_terminal_lifecycle or not endpoint.machine_id
             or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).exclude(pk=endpoint.pk).exists()):
         return False, 'identity_unavailable'
@@ -95,13 +92,17 @@ def endpoint_allowed(endpoint, *, require_capability=True):
         return False, 'machine_type_unconfirmed'
     if require_capability and not internal_capability(endpoint, 'windows_restart:1'):
         return False, 'restart_capability_unconfirmed'
-    # The empty allowlist is the default exclusion for servers, labs and protected endpoints.
     return True, ''
 
 
 def _authorize(user, permission):
-    if (not user or not user.is_active or not is_nightowl_technical_user(user)
-            or not user.has_perm('agents.add_agentjob') or not user.has_perm(permission)):
+    if not user or not user.is_active or not is_nightowl_operator(user):
+        raise PermissionError('restart_forbidden')
+    if permission == 'agents.request_endpoint_restart':
+        allowed = has_homologated_operations_access(user)
+    else:
+        allowed = user.has_perm('agents.add_agentjob') and user.has_perm(permission)
+    if not allowed:
         raise PermissionError('restart_forbidden')
 
 
@@ -170,11 +171,16 @@ def _next_window_start(intent, at):
 
 def _actor_for(intent):
     actor = get_user_model().objects.filter(pk=intent.actor_id).first()
-    if (not actor or not actor.is_active or actor.get_username() != intent.actor_snapshot
-            or not actor.has_perm('agents.add_agentjob')
-            or not actor.has_perm('agents.request_endpoint_restart')):
+    if not actor or not actor.is_active or actor.get_username() != intent.actor_snapshot:
         return None
-    return actor
+    if intent.policy_context:
+        from config.authz import has_policy_execution_access
+        if has_policy_execution_access(actor, (
+                'agents.add_automationdefinition', 'agents.request_endpoint_restart')):
+            return actor
+    elif has_homologated_operations_access(actor):
+        return actor
+    return None
 
 
 def _approver_for(intent):
@@ -193,7 +199,7 @@ def _make_job(intent, phase, actor, *, now=None):
     now = now or timezone.now()
     if intent.machine_id_snapshot != intent.endpoint.machine_id:
         raise ValueError('identity_unavailable')
-    allowed, reason = endpoint_allowed(intent.endpoint)
+    allowed, reason = endpoint_allowed(intent.endpoint, manual=not bool(intent.policy_context))
     if not allowed:
         raise ValueError(reason)
     actor = actor or _actor_for(intent)
@@ -336,9 +342,10 @@ def _bind_policy_occurrence(intent, job):
     revision = IntelligentExecutionPolicyRevision.objects.filter(
         policy_id=(occurrence.snapshot or {}).get('policy_id'), revision=occurrence.revision).first()
     actor = _actor_for(intent)
+    from config.authz import has_policy_execution_access
     if (not revision or revision.action_id != 'windows_restart' or revision.action_version != 1
-            or not actor or not actor.has_perm('agents.add_automationdefinition')
-            or not actor.has_perm('agents.execute_policy')
+            or not actor or not has_policy_execution_access(actor, (
+                'agents.add_automationdefinition', 'agents.request_endpoint_restart'))
             or (intent.maintenance_authorized and not actor.has_perm('agents.control_endpoint_restart'))
             or _policy_action_reason(actor, intent.endpoint, action)):
         raise ValueError('restart_policy_authorization_changed')
@@ -368,7 +375,13 @@ def create_restart_intent(user, endpoint_id, value, request_id, *, policy_contex
         raise ValueError('restart_request_id_invalid') from None
     if str(request_uuid) != str(request_id).lower():
         raise ValueError('restart_request_id_invalid')
-    _authorize(user, 'agents.request_endpoint_restart')
+    if policy_context:
+        from config.authz import has_policy_execution_access
+        if not has_policy_execution_access(user, (
+                'agents.add_automationdefinition', 'agents.request_endpoint_restart')):
+            raise PermissionError('restart_policy_authorization_changed')
+    else:
+        _authorize(user, 'agents.request_endpoint_restart')
     if params['maintenance_authorized'] and not user.has_perm('agents.control_endpoint_restart'):
         raise PermissionError('restart_maintenance_authorization_forbidden')
     endpoint = AgentMachine.objects.select_for_update().filter(pk=endpoint_id).first()
@@ -390,7 +403,7 @@ def create_restart_intent(user, endpoint_id, value, request_id, *, policy_contex
         if (not user.has_perm('agents.add_automationdefinition')
                 or not user.has_perm('agents.execute_policy')):
             raise PermissionError('restart_policy_authorization_changed')
-    allowed, reason = endpoint_allowed(endpoint)
+    allowed, reason = endpoint_allowed(endpoint, manual=not bool(policy_context))
     if not allowed:
         raise ValueError(reason)
     existing = EndpointRestartIntent.objects.filter(endpoint=endpoint,
@@ -455,7 +468,7 @@ def validate_job_dispatch(job, *, creating=False):
     actor = _actor_for(intent)
     if not actor:
         raise ValueError('restart_actor_not_authorized')
-    allowed, reason = endpoint_allowed(job.endpoint)
+    allowed, reason = endpoint_allowed(job.endpoint, manual=not bool(job.payload.get('policy_context')))
     if not allowed:
         raise ValueError(reason)
     if context['phase'] == 'execute':
@@ -962,7 +975,7 @@ def approve_restart_intent(user, intent_id, reason):
         raise EndpointRestartIntent.DoesNotExist
     if intent.status != EndpointRestartIntent.STATUS_PENDING_APPROVAL or intent.expires_at <= timezone.now():
         raise ValueError('restart_approval_not_available')
-    allowed, error = endpoint_allowed(intent.endpoint)
+    allowed, error = endpoint_allowed(intent.endpoint, manual=not bool(intent.policy_context))
     if not allowed:
         raise ValueError(error)
     intent.approved_by = user
@@ -997,7 +1010,7 @@ class RestartManagementView(APIView):
                          'status': intent.status, 'expires_at': intent.expires_at.isoformat()}, status=201)
 
     def get(self, request, endpoint_id):
-        if not (request.user.is_active and is_nightowl_technical_user(request.user)
+        if not (request.user.is_active and is_nightowl_operator(request.user)
                 and request.user.has_perm('agents.view_agentmachine')):
             return Response({'error': 'restart_forbidden'}, status=403)
         endpoint = AgentMachine.objects.filter(pk=endpoint_id).first()

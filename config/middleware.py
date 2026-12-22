@@ -2,7 +2,7 @@ from django.conf import settings
 from django.contrib.auth.views import redirect_to_login
 from django.shortcuts import redirect
 
-from .authz import is_access_inventory_user, is_nightowl_technical_user
+from .authz import is_access_inventory_user, is_nightowl_operator, is_nightowl_technical_user
 
 
 class LoginRequiredMiddleware:
@@ -41,6 +41,15 @@ class LoginRequiredMiddleware:
         '/access-inventory/',
         '/api/access-inventory/',
     )
+    OPERATOR_PREFIXES = (
+        '/endpoints/',
+        '/api/endpoints/',
+        '/software/',
+        '/api/software/packages/',
+    )
+    AUTHENTICATED_API_PREFIXES = (
+        '/api/software/packages/',
+    )
 
     def __init__(self, get_response):
         self.get_response = get_response
@@ -53,7 +62,10 @@ class LoginRequiredMiddleware:
         if user and user.is_authenticated:
             if self._is_access_inventory_allowed(path, user, request):
                 return self.get_response(request)
-            if self._is_requester_allowed(path) or is_nightowl_technical_user(user):
+            if (self._is_requester_allowed(path) or is_nightowl_technical_user(user)
+                    or any(path.startswith(prefix) for prefix in self.AUTHENTICATED_API_PREFIXES)
+                    or (is_nightowl_operator(user)
+                        and (path == '/' or any(path.startswith(prefix) for prefix in self.OPERATOR_PREFIXES)))):
                 return self.get_response(request)
             return redirect('requester-ticket-list')
         return redirect_to_login(request.get_full_path(), login_url=settings.LOGIN_URL)

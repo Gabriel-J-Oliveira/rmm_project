@@ -249,16 +249,20 @@ class RolloutDispatchTests(TestCase):
         self.assertEqual(audit.metadata['target_id'], str(target.pk))
 
     def test_explicit_manual_release_with_zero_rollout_is_delivered(self):
+        from django.contrib.auth.models import Permission
         release = self.release
         release.rollout_percentage = 0
         release.save(update_fields=['rollout_percentage'])
+        self.actor.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+            codename='use_homologated_operations'))
         decision = evaluate_agent_update_eligibility(
-            self.machine, manual=True, explicit_release=release,
+            self.machine, manual=True, explicit_release=release, manual_operator_authorized=True,
         )
         self.assertTrue(decision.eligible, decision.reason_code)
         job = AgentJob.objects.create(
             endpoint=self.machine, agent_release=release, job_type=AgentJob.TYPE_UPDATE_AGENT,
             status=AgentJob.STATUS_QUEUED,
+            created_by=self.actor.get_username(),
             payload=build_update_agent_job_payload(
                 self.machine, decision, source='manual_panel', manual_explicit=True,
             ),

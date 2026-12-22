@@ -2,24 +2,34 @@ from django.conf import settings
 from django.db.models import Q
 
 
-def normalized_username(user):
-    if not user or not getattr(user, 'is_authenticated', False):
-        return ''
-    return str(user.get_username() or '').strip().casefold()
+HOMOLOGATED_OPERATIONS_PERMISSION = 'agents.use_homologated_operations'
+
+
+def has_homologated_operations_access(user):
+    """One persistent Django RBAC permission for approved NightOwl operations."""
+    return bool(user and getattr(user, 'is_authenticated', False)
+                and getattr(user, 'is_active', False)
+                and user.has_perm(HOMOLOGATED_OPERATIONS_PERMISSION))
+
+
+def has_policy_execution_access(user, permissions=()):
+    """Keep policy execution separately governed from manual operator access."""
+    return bool(user and getattr(user, 'is_active', False)
+                and user.has_perm('agents.add_agentjob')
+                and user.has_perm('agents.execute_policy')
+                and all(user.has_perm(permission) for permission in permissions))
+
+
+def is_nightowl_operator(user):
+    """Technical staff or a user explicitly authorized for homologated operations."""
+    return is_nightowl_technical_user(user) or has_homologated_operations_access(user)
 
 
 def is_nightowl_technical_user(user):
-    """MVP rule: staff/superusers plus configured usernames can access technical areas."""
+    """Django staff and superusers may access technical administration surfaces."""
     if not user or not getattr(user, 'is_authenticated', False):
         return False
-    if getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False):
-        return True
-    allowed = {
-        str(username or '').strip().casefold()
-        for username in getattr(settings, 'NIGHTOWL_TECHNICAL_USERNAMES', set())
-        if str(username or '').strip()
-    }
-    return normalized_username(user) in allowed
+    return bool(getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False))
 
 
 def can_uninstall_agent(user):

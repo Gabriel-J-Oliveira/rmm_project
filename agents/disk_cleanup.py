@@ -13,6 +13,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from config.authz import has_homologated_operations_access
 from .internal_jobs import internal_capability
 from .models import AgentJob, AgentMachine, AuditEvent
 from .services import create_audit_event
@@ -138,13 +139,8 @@ def validate_preview_binding(job):
 
 def validate_dispatch(job, *, creating=False):
     params = normalize_parameters(job.payload.get('parameters') if isinstance(job.payload, dict) else None)
-    if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
-        raise ValueError('operational_actions_disabled')
-    if not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False):
-        raise ValueError('disk_cleanup_disabled')
-    allowed = {str(value) for value in getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS', ())}
-    if str(job.endpoint_id) not in allowed:
-        raise ValueError('disk_cleanup_endpoint_not_allowed')
+    if params['mode'] == 'policy':
+        validate_policy_parameters(params)
     if not internal_capability(job.endpoint, 'disk_cleanup:1'):
         raise ValueError('action_capability_unconfirmed')
     context = job.payload.get('policy_context') if isinstance(job.payload, dict) else None
@@ -410,10 +406,9 @@ class DiskCleanupView(APIView):
     permission_classes = [IsAuthenticated]
 
     def _endpoint(self, request, endpoint_id):
-        from config.authz import is_nightowl_technical_user
-        if (not request.user.is_active or not is_nightowl_technical_user(request.user)
-                or not request.user.has_perm('agents.view_agentmachine')
-                or not request.user.has_perm('agents.add_agentjob')):
+        from config.authz import has_homologated_operations_access, is_nightowl_operator
+        if (not request.user.is_active or not is_nightowl_operator(request.user)
+                or not has_homologated_operations_access(request.user)):
             return None, Response({'error': 'disk_cleanup_forbidden'}, status=403)
         endpoint = AgentMachine.objects.filter(pk=endpoint_id).first()
         if endpoint is None:
@@ -425,18 +420,11 @@ class DiskCleanupView(APIView):
         if denied:
             return denied
         if not job_id:
-            allowed = {str(value) for value in getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS', ())}
             reason = ''
-            if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
-                reason = 'operational_actions_disabled'
-            elif not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False):
-                reason = 'disk_cleanup_disabled'
-            elif str(endpoint.pk) not in allowed:
-                reason = 'endpoint_not_allowed'
-            elif not internal_capability(endpoint, 'disk_cleanup:1'):
+            if not internal_capability(endpoint, 'disk_cleanup:1'):
                 reason = 'action_capability_unconfirmed'
             enabled = not reason
-            can_preview = enabled and request.user.has_perm('agents.add_agentjob')
+            can_preview = enabled and has_homologated_operations_access(request.user)
             history = []
             recent = AgentJob.objects.filter(endpoint=endpoint, created_by=request.user.get_username(),
                 job_type=AgentJob.TYPE_OPERATIONAL_ACTION, payload__action_id='disk_cleanup').order_by(
@@ -466,7 +454,7 @@ class DiskCleanupView(APIView):
                              'enabled': enabled, 'reason': reason,
                              'capability': internal_capability(endpoint, 'disk_cleanup:1'),
                              'can_preview': can_preview,
-                             'can_execute': can_preview and request.user.has_perm('agents.change_agentmachine'),
+                             'can_execute': can_preview and has_homologated_operations_access(request.user),
                              'history': history})
         job = AgentJob.objects.filter(pk=job_id, endpoint=endpoint, created_by=request.user.get_username(),
             job_type=AgentJob.TYPE_OPERATIONAL_ACTION, payload__action_id='disk_cleanup').first()
@@ -512,12 +500,8 @@ class DiskCleanupView(APIView):
             endpoint_identity(endpoint)
             if not known_v2(endpoint):
                 return Response({'error': 'jobs_v2_capability_unconfirmed'}, status=409)
-            if (not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False)
-                    or not getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ENABLED', False)):
-                return Response({'error': 'disk_cleanup_disabled'}, status=409)
-            allowed = {str(value) for value in getattr(settings, 'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS', ())}
-            if str(endpoint.pk) not in allowed or not internal_capability(endpoint, 'disk_cleanup:1'):
-                return Response({'error': 'disk_cleanup_endpoint_not_allowed'}, status=409)
+            if not internal_capability(endpoint, 'disk_cleanup:1'):
+                return Response({'error': 'action_capability_unconfirmed'}, status=409)
             if body['action'] == 'preview':
                 if set(body) != {'action', 'request_id', 'parameters'}:
                     raise ValueError('disk_cleanup_invalid_request')
@@ -542,7 +526,8 @@ class DiskCleanupView(APIView):
                 return Response({'job_id': str(job.pk), 'status': job.status}, status=202)
             if set(body) != {'action', 'request_id', 'preview_job_id', 'preview_sha256', 'confirm_cleanup'}:
                 raise ValueError('disk_cleanup_invalid_request')
-            if body.get('confirm_cleanup') is not True or not request.user.has_perm('agents.change_agentmachine'):
+            from config.authz import has_homologated_operations_access
+            if body.get('confirm_cleanup') is not True or not has_homologated_operations_access(request.user):
                 return Response({'error': 'disk_cleanup_confirmation_required'}, status=403)
             preview = AgentJob.objects.select_for_update().filter(pk=body['preview_job_id'], endpoint=endpoint,
                 created_by=request.user.get_username()).first()

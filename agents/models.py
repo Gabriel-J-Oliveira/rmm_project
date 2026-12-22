@@ -80,13 +80,6 @@ class TerminalSession(models.Model):
     agent_ticket_used = models.BooleanField(default=False)
 
     class Meta:
-        permissions = [
-            ('open_terminalsession', 'Open synthetic remote terminal transport'),
-            ('open_admin_terminalsession', 'Open administrative remote terminal session'),
-            ('manage_admin_terminal_grant', 'Grant and revoke administrative remote terminal access'),
-            ('manage_conpty_terminal_grant', 'Grant and revoke assisted ConPTY terminal access'),
-            ('self_manage_conpty_terminal_grant', 'Manage own assisted ConPTY terminal authorization'),
-        ]
         constraints = [
             models.UniqueConstraint(fields=['endpoint'], condition=models.Q(status__in=('awaiting_consent', 'authorized', 'connecting', 'ready')), name='terminal_active_endpoint'),
             models.UniqueConstraint(fields=['operator'], condition=models.Q(status__in=('awaiting_consent', 'authorized', 'connecting', 'ready')), name='terminal_active_operator'),
@@ -251,6 +244,7 @@ class AgentMachine(models.Model):
         permissions = [
             ('uninstall_agent', 'Can authorize NightOwl Agent uninstall'),
             ('purge_agent', 'Can authorize NightOwl Agent purge'),
+            ('use_homologated_operations', 'Can use homologated NightOwl endpoint operations'),
         ]
         indexes = [
             models.Index(fields=['hostname', 'domain']),

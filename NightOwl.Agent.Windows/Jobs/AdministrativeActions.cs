@@ -36,30 +36,20 @@ public sealed class AdministrativeActions
     private static readonly HashSet<string> ProtectedUsers = new(StringComparer.OrdinalIgnoreCase)
     { "administrator", "administrador", "guest", "convidado", "defaultaccount", "wdagutilityaccount", "krbtgt", "system", "localservice", "networkservice" };
 
-    public static bool CanAdvertise(AgentConfig config, string action) => config.AdministrativeActionsEnabled &&
-        (action == "gpupdate" && config.AllowComputerPolicyRefresh || IsService(action) &&
-            config.AllowedServiceOperations is not null && config.AllowedServiceOperations.Any(pair =>
-                SafeService(pair.Key) && pair.Value?.Contains(action, StringComparer.Ordinal) == true));
+    public static bool CanAdvertise(AgentConfig config, string action) =>
+        action == "gpupdate" || IsService(action);
 
     internal static bool SafeService(string name) => Regex.IsMatch(name, @"\A[A-Za-z0-9_.-]{1,128}\z", RegexOptions.CultureInvariant) &&
         !ProtectedServices.Contains(name) && !name.StartsWith("NightOwl", StringComparison.OrdinalIgnoreCase);
 
     internal static void Validate(AgentConfig config, string action, JsonElement parameters)
     {
-        if (!config.AdministrativeActionsEnabled) throw new InvalidOperationException("administrative_actions_disabled");
         if (IsService(action))
         {
             var field = parameters.GetProperty("service_name");
             if (field.ValueKind != JsonValueKind.String || !SafeService(field.GetString()!)) throw new InvalidOperationException("protected_or_invalid_service");
-            var matches = config.AllowedServiceOperations?.Where(pair => pair.Key.Equals(field.GetString(), StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (matches is null || matches.Length != 1 || matches[0].Value?.Contains(action, StringComparer.Ordinal) != true)
-                throw new InvalidOperationException("service_operation_not_authorized");
         }
-        else if (action == "gpupdate")
-        {
-            if (!config.AllowComputerPolicyRefresh) throw new InvalidOperationException("policy_refresh_not_authorized");
-        }
-        else
+        else if (action != "gpupdate")
         {
             var name = parameters.GetProperty("user_name");
             if (name.ValueKind != JsonValueKind.String || !Regex.IsMatch(name.GetString()!, @"\A[A-Za-z][A-Za-z0-9_-]{0,19}\z") || ProtectedUsers.Contains(name.GetString()!))

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
+from django.contrib.auth.models import Permission
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 
@@ -20,7 +21,6 @@ from . import terminal_transport as transport
 
 
 def enable_conpty(machine, operator):
-    TerminalAccessGrant.objects.filter(endpoint=machine, operator=operator).update(allow_conpty=True)
     heartbeat = InventorySnapshot.objects.filter(machine=machine).latest('received_at')
     heartbeat.raw_payload['agent']['capabilities'].append('remote_terminal_conpty:1')
     heartbeat.save(update_fields=['raw_payload'])
@@ -36,11 +36,12 @@ class ConPtyControlTests(TestCase):
     def request(self):
         return self.client.post(self.url, {'type': 'request', 'protocol': 1, 'mode': 'conpty'}, content_type='application/json', secure=True)
 
-    def test_requires_real_flag_scoped_grant_and_capability(self):
+    def test_requires_central_permission_real_capability_and_single_process_relay(self):
         self.assertEqual(self.request().status_code, 403)
         enable_conpty(self.machine, self.operator)
         with override_settings(NIGHTOWL_TERMINAL_CONPTY_ENABLED=False):
-            self.assertEqual(self.request().status_code, 403)
+            self.assertEqual(self.request().status_code, 201)
+        TerminalSession.objects.filter(endpoint=self.machine).update(status='cancelled')
         heartbeat = InventorySnapshot.objects.get(machine=self.machine)
         heartbeat.raw_payload['agent']['capabilities'].remove('remote_terminal_conpty:1')
         heartbeat.save()
@@ -53,7 +54,7 @@ class ConPtyControlTests(TestCase):
         self.assertTrue(info['execution'])
         self.assertEqual(info['machine_id'], self.machine.machine_id)
         self.assertEqual(info['operator_id'], str(self.operator.pk))
-        self.assertEqual(TerminalSession.objects.get().mode, 'conpty')
+        self.assertEqual(TerminalSession.objects.filter(mode='conpty', status='awaiting_consent').count(), 1)
 
     def test_unknown_mode_and_synthetic_compatibility(self):
         response = self.client.post(self.url, {'type': 'request', 'protocol': 1, 'mode': 'arbitrary'}, content_type='application/json', secure=True)
@@ -88,7 +89,10 @@ class ConPtyTransportTests(TransactionTestCase):
             await agent.control({'type': 'process_ready', 'mode': 'conpty', 'execution': True, 'non_system': True})
             self.assertEqual((await operator.until('ready'))['mode'], 'conpty')
             await agent.until('ready')
-            await sync_to_async(TerminalAccessGrant.objects.filter(operator=self.operator).update)(allow_conpty=False)
+            permission = await sync_to_async(Permission.objects.get)(
+                content_type__app_label='agents', codename='use_homologated_operations')
+            await sync_to_async(self.operator.user_permissions.remove)(permission)
+            await sync_to_async(self.operator.refresh_from_db)()
             self.assertEqual((await operator.until('closed'))['code'], 'session_expired_or_revoked')
             await operator.close(); await agent.close()
 

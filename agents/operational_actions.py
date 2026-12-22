@@ -12,9 +12,10 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access, is_nightowl_operator
 from .internal_jobs import internal_capability
 from .models import AgentJob, AgentMachine, AuditEvent
+from .lifecycle_jobs import job_contract_parameters
 from .services import create_audit_event
 from . import administrative_actions as admin
 from .native_actions import OPERATIONAL_ACTIONS, validate_schema
@@ -102,47 +103,43 @@ def validate_payload(payload, *, allow_expired_policy_context=False):
             'parameters': validate_schema(schema, params)}
 
 
-def authorize(operator, action):
-    if (not operator or not operator.is_active or not is_nightowl_technical_user(operator)
-            or not operator.has_perm('agents.add_agentjob') or not operator.has_perm(CATALOG[action][1])):
-        raise PermissionError('action_forbidden')
-
-
-def authorize_scope(operator, endpoint, action, parameters=None):
-    """When enabled, scope every action to an explicit endpoint, identity and operator."""
-    if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTION_SCOPED_ONLY', False):
+def authorize(operator, action, *, policy_context=False):
+    if policy_context:
+        from config.authz import has_policy_execution_access
+        from .native_actions import get_action
+        definition = get_action(action)
+        required = definition.required_permissions if definition else ()
+        if has_policy_execution_access(operator, required):
+            return
+    elif operator and operator.is_active and has_homologated_operations_access(operator):
         return
-    scopes = getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTION_SCOPES', {})
-    scope = scopes.get(str(endpoint.pk)) if isinstance(scopes, dict) else None
-    if (not isinstance(scope, dict) or not {'machine_id', 'operator_ids', 'actions'} <= set(scope)
-            or set(scope) - {'machine_id', 'operator_ids', 'actions', 'scripts'}):
-        raise PermissionError('action_scope_forbidden')
-    if action == 'run_approved_script':
-        scripts = scope.get('scripts')
-        params = parameters if isinstance(parameters, dict) else {}
-        identity = f"{params.get('script_id')}:{params.get('script_version')}:{params.get('sha256')}"
-        if (not isinstance(scripts, list) or not scripts or
-                any(not isinstance(item, str) or not re.fullmatch(r'[a-z0-9_]+:[1-9][0-9]*:[0-9a-f]{64}', item) for item in scripts)
-                or identity not in scripts):
-            raise PermissionError('action_scope_forbidden')
-    operators, actions = scope['operator_ids'], scope['actions']
-    if (not isinstance(scope['machine_id'], str) or not scope['machine_id'] or
-            scope['machine_id'] != endpoint.machine_id or
-            not isinstance(operators, list) or not operators or
-            any(not isinstance(item, str) or not item.isascii() or not item.isdecimal() for item in operators) or
-            not isinstance(actions, list) or not actions or
-            any(not isinstance(item, str) or item not in CATALOG for item in actions) or
-            str(operator.pk) not in operators or action not in actions):
-        raise PermissionError('action_scope_forbidden')
+    raise PermissionError('action_forbidden')
+
+
+def authorize_scope(operator, endpoint, action, parameters=None, *, policy_context=False):
+    """Use the persistent operator RBAC manually and policy RBAC for scheduled execution."""
+    if policy_context:
+        from config.authz import has_policy_execution_access
+        from .native_actions import get_action
+        definition = get_action(action)
+        required = definition.required_permissions if definition else ()
+        if has_policy_execution_access(operator, required):
+            return
+    elif operator and operator.is_active and has_homologated_operations_access(operator):
+        return
+    raise PermissionError('action_forbidden')
 
 
 def validate_dispatch(job, *, creating=False):
-    payload = validate_payload(job.payload)
+    payload = validate_payload(job_contract_parameters(job))
     operator = get_user_model().objects.filter(username=job.created_by).first()
-    authorize(operator, payload['action_id'])
-    if not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
+    authorize(operator, payload['action_id'], policy_context='policy_context' in job.payload)
+    # Manual requests use the central homologated-operations permission. Keep
+    # the deployment switch only for scheduled policy execution.
+    if 'policy_context' in job.payload and not getattr(settings, 'NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED', False):
         raise ValueError('operational_actions_disabled')
-    authorize_scope(operator, job.endpoint, payload['action_id'], payload['parameters'])
+    authorize_scope(operator, job.endpoint, payload['action_id'], payload['parameters'],
+                    policy_context='policy_context' in job.payload)
     if payload['action_id'] != 'windows_restart':
         from .restart_management import has_active_restart, job_mutates_endpoint
         if job_mutates_endpoint(job) and has_active_restart(job.endpoint):
@@ -150,9 +147,6 @@ def validate_dispatch(job, *, creating=False):
     if payload['action_id'] in admin.PERMISSIONS:
         admin.validate_dispatch(job, operator, creating)
     if payload['action_id'] == 'disk_cleanup':
-        if (payload['parameters']['mode'] in {'execute', 'policy'}
-                and not operator.has_perm('agents.change_agentmachine')):
-            raise PermissionError('action_forbidden')
         from .disk_cleanup import validate_dispatch as validate_disk_cleanup_dispatch
         validate_disk_cleanup_dispatch(job, creating=creating)
     endpoint = job.endpoint
@@ -240,16 +234,17 @@ def validate_completion(job, result):
     if not isinstance(job.payload, dict):
         raise ValueError('invalid_action_envelope')
     # A revoked script cannot start again, but its final evidence must still ACK.
-    if job.payload.get('action_id') == 'run_approved_script':
+    contract_payload = job_contract_parameters(job)
+    if contract_payload.get('action_id') == 'run_approved_script':
         from .script_library import validate_completion as validate_script_completion
-        if (set(job.payload) != {'action_id', 'action_version', 'parameters'}
-                or type(job.payload['action_version']) is not int or job.payload['action_version'] != 1):
+        if (set(contract_payload) != {'action_id', 'action_version', 'parameters'}
+                or type(contract_payload['action_version']) is not int or contract_payload['action_version'] != 1):
             raise ValueError('invalid_action_envelope')
         if not isinstance(result, dict) or result.get('machine_id') != job.endpoint.machine_id or result.get('output_truncated'):
             raise ValueError('invalid_action_confirmation')
-        validate_script_completion(job.payload['parameters'], result.get('output'))
+        validate_script_completion(contract_payload['parameters'], result.get('output'))
         return
-    payload = validate_payload(job.payload, allow_expired_policy_context=True)
+    payload = validate_payload(contract_payload, allow_expired_policy_context=True)
     if not isinstance(result, dict) or result.get('machine_id') != job.endpoint.machine_id or result.get('output_truncated'):
         raise ValueError('invalid_action_confirmation')
     output = result.get('output')

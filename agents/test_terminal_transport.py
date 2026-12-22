@@ -6,8 +6,8 @@ import os
 import statistics
 import time
 import uuid
-from datetime import timedelta
 from pathlib import Path
+from datetime import timedelta
 from unittest.mock import patch
 
 from asgiref.sync import sync_to_async
@@ -19,7 +19,7 @@ from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from .models import AgentMachine, InventorySnapshot, AuditEvent, TerminalAccessGrant, TerminalSession
+from .models import AgentMachine, InventorySnapshot, AuditEvent, TerminalSession
 from . import terminal_sessions as sessions
 from . import terminal_transport as transport
 from .terminal_test_harness import LoopbackASGI, WSClient
@@ -28,8 +28,8 @@ from .terminal_test_harness import LoopbackASGI, WSClient
 def fixture(name='terminal'):
     machine, token = AgentMachine.create_with_token(hostname='SYNTHETIC-' + name, machine_id=str(uuid.uuid4()))
     operator = get_user_model().objects.create_user(name, is_staff=True, password='synthetic-only')
-    operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents', codename='open_terminalsession'))
-    TerminalAccessGrant.objects.create(operator=operator, endpoint=machine, expires_at=timezone.now() + timedelta(hours=1))
+    operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
+        codename='use_homologated_operations'))
     InventorySnapshot.objects.create(machine=machine, hostname=machine.hostname, collected_at=timezone.now(),
         raw_payload={'snapshot_source': 'heartbeat', 'machine_id': machine.machine_id, 'agent_version': machine.agent_version,
                      'agent': {'capabilities': ['remote_terminal_transport:1']}})
@@ -63,12 +63,13 @@ class TerminalControlTests(TestCase):
             with self.assertRaises(PermissionError):
                 sessions.consume_ticket(info['session_id'], 'operator', info['credential'], transport.OWNER)
 
-    def test_feature_default_disabled_single_process_and_tls_required(self):
-        for config in ({'NIGHTOWL_TERMINAL_ENABLED': False}, {'NIGHTOWL_TERMINAL_SINGLE_PROCESS': False}):
-            with override_settings(**config):
-                self.assertEqual(self.request().status_code, 409)
+    def test_legacy_feature_flag_is_ignored_but_single_process_and_tls_are_required(self):
+        with override_settings(NIGHTOWL_TERMINAL_ENABLED=False):
+            self.assertEqual(self.request().status_code, 201)
+        with override_settings(NIGHTOWL_TERMINAL_SINGLE_PROCESS=False):
+            self.assertEqual(self.request().status_code, 409)
         self.assertEqual(self.client.post(self.url, {'type': 'request', 'protocol': 1}, content_type='application/json').status_code, 403)
-        self.assertFalse(TerminalSession.objects.exists())
+        self.assertEqual(TerminalSession.objects.count(), 1)
 
     def test_auth_csrf_permission_and_endpoint_scope(self):
         self.assertEqual(Client().post(self.url, {}, secure=True).status_code, 403)
@@ -77,10 +78,13 @@ class TerminalControlTests(TestCase):
         self.assertEqual(csrf.post(self.url, {}, secure=True).status_code, 403)
         self.assertEqual(self.agent.post(self.url, {}, secure=True).status_code, 403)
         other, _, other_user = fixture('other')
+        other_user.user_permissions.clear()
+        for cache in ('_perm_cache', '_user_perm_cache', '_group_perm_cache'):
+            other_user.__dict__.pop(cache, None)
         self.client.force_login(other_user)
         self.assertEqual(self.request().status_code, 403)
-        admin = get_user_model().objects.create_superuser('no-grant', password='synthetic-only')
-        self.client.force_login(admin)
+        ordinary_staff = get_user_model().objects.create_user('ordinary-staff', is_staff=True)
+        self.client.force_login(ordinary_staff)
         self.assertEqual(self.request().status_code, 403)
         self.client.force_login(self.operator)
         self.operator.user_permissions.clear()
@@ -111,13 +115,19 @@ class TerminalControlTests(TestCase):
         with self.assertRaises(PermissionError):
             sessions.consume_ticket(session.pk, 'agent', agent_info['credential'], transport.OWNER)
 
-    def test_revoked_grant_identity_expiry_and_cancel(self):
+    def test_revoked_operator_permission_identity_expiry_and_cancel(self):
         info = self.request().json()
         session = TerminalSession.objects.get()
-        TerminalAccessGrant.objects.update(enabled=False)
+        permission = Permission.objects.get(content_type__app_label='agents',
+            codename='use_homologated_operations')
+        self.operator.user_permissions.remove(permission)
+        self.operator.__dict__.pop('_perm_cache', None)
+        self.operator.__dict__.pop('_user_perm_cache', None)
         with self.assertRaises(PermissionError):
             sessions.consume_ticket(session.pk, 'operator', info['credential'], transport.OWNER)
-        TerminalAccessGrant.objects.update(enabled=True)
+        self.operator.user_permissions.add(permission)
+        self.operator.__dict__.pop('_perm_cache', None)
+        self.operator.__dict__.pop('_user_perm_cache', None)
         self.machine.set_agent_token('rotated-synthetic-only')
         self.machine.save()
         with self.assertRaises(PermissionError):
@@ -162,9 +172,8 @@ class TerminalControlTests(TestCase):
         with self.assertRaises(PermissionError):
             sessions.consume_ticket(other_info['session_id'], 'operator', info['credential'], transport.OWNER)
         sessions.close_session(other_info['session_id'], 'synthetic_test_closed')
-        TerminalAccessGrant.objects.create(operator=operator, endpoint=self.machine, expires_at=timezone.now() + timedelta(hours=1))
         with self.assertRaises(IntegrityError):
-            # DB unique constraint is the final admission barrier, including direct callers.
+            # DB uniqueness remains the final admission barrier for active sessions.
             sessions.create_session(operator, self.machine.pk)
 
 
@@ -290,10 +299,14 @@ class TerminalTransportTests(TransactionTestCase):
             self.assertEqual((await operator.until('closed'))['code'], 'session_expired_or_revoked')
             await operator.close(); await agent.close()
 
-    async def test_revoked_endpoint_grant_closes_live_session(self):
+    async def test_revoked_operator_permission_closes_live_session(self):
         async with LoopbackASGI() as server:
             operator, agent = await self.pair(server)
-            await sync_to_async(TerminalAccessGrant.objects.filter(operator=self.operator, endpoint=self.machine).update)(enabled=False)
+            def revoke_operator_permission():
+                permission = Permission.objects.get(content_type__app_label='agents',
+                    codename='use_homologated_operations')
+                self.operator.user_permissions.remove(permission)
+            await sync_to_async(revoke_operator_permission)()
             self.assertEqual((await operator.until('closed'))['code'], 'session_expired_or_revoked')
             await operator.close(); await agent.close()
 

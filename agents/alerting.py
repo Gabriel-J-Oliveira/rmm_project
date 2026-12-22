@@ -3,6 +3,7 @@ from datetime import timedelta
 
 from django.utils import timezone
 from django.conf import settings
+from django.db.models import Count, OuterRef, Subquery
 
 from agents.audit import create_audit_event
 from agents.software_catalog import (
@@ -12,7 +13,9 @@ from agents.software_catalog import (
 )
 from agents.versioning import compare_versions
 
-from .models import AgentMachine, AlertEvent, EndpointAlert
+from .models import AgentMachine, AlertEvent, AlertPolicy, EndpointAlert, InventorySnapshot
+
+_SNAPSHOT_UNSET = object()
 
 
 ANTIVIRUS_SOFTWARE = [
@@ -120,9 +123,10 @@ def audit_alert(alert, event_type, title, description, severity=None, actor_type
     )
 
 
-def evaluate_endpoint(endpoint, options, *, unknown_keys=None):
-    now = timezone.now()
-    snapshot = endpoint.inventory_snapshots.order_by('-received_at').first()
+def evaluate_endpoint(endpoint, options, *, unknown_keys=None, snapshot=_SNAPSHOT_UNSET, evaluated_at=None):
+    now = evaluated_at or timezone.now()
+    if snapshot is _SNAPSHOT_UNSET:
+        snapshot = endpoint.inventory_snapshots.order_by('-received_at').first()
     alerts = []
     if unknown_keys is None:
         unknown_keys = set()
@@ -346,10 +350,13 @@ def apply_alerts_for_endpoint(endpoint, desired_alerts, dry_run=False, *, unknow
         if alert.metadata.get('dedupe_key')
     }
     resolved_by_key = {}
-    for alert in EndpointAlert.objects.filter(endpoint=endpoint, status=EndpointAlert.STATUS_RESOLVED).exclude(source='alert_policy').order_by('-resolved_at', '-updated_at'):
-        dedupe_key = alert.metadata.get('dedupe_key')
-        if dedupe_key and dedupe_key not in resolved_by_key:
-            resolved_by_key[dedupe_key] = alert
+    if desired_alerts:
+        for alert in EndpointAlert.objects.filter(
+            endpoint=endpoint, status=EndpointAlert.STATUS_RESOLVED,
+        ).exclude(source='alert_policy').order_by('-resolved_at', '-updated_at'):
+            dedupe_key = alert.metadata.get('dedupe_key')
+            if dedupe_key and dedupe_key not in resolved_by_key:
+                resolved_by_key[dedupe_key] = alert
 
     for item in desired_alerts:
         alert = existing_by_key.get(item['dedupe_key'])
@@ -458,17 +465,79 @@ def apply_alerts_for_endpoint(endpoint, desired_alerts, dry_run=False, *, unknow
 
 def evaluate_all_alerts(options, dry_run=False):
     from .alert_policy_engine import evaluate_policies
-    from .models import AlertPolicy
 
     result = AlertEvaluationResult()
+    # Use one time boundary for snapshot selection and every subsequent
+    # policy/history query. This prevents a snapshot arriving mid-run from
+    # being combined with a preloaded scope snapshot from an earlier point.
+    evaluated_at = timezone.now()
     policies = list(AlertPolicy.objects.prefetch_related('endpoints'))
-    for endpoint in AgentMachine.objects.filter(is_active=True).iterator(chunk_size=100):
+    needs_collected_snapshot = any(rule.scope in (
+        AlertPolicy.Scope.SERVERS, AlertPolicy.Scope.DESKTOPS,
+    ) for rule in policies)
+
+    # Resolve only candidate primary keys in correlated, ordered index lookups.
+    # A sliced Prefetch becomes a ROW_NUMBER window over full snapshot rows;
+    # PostgreSQL scans and carries wide rows through the window before
+    # retaining one row per machine. The two scalar subqueries below keep that scan to
+    # one index probe per active endpoint. Hydrate the selected models in one
+    # bounded second query so the existing evaluators still receive real rows.
+    latest_received_id = InventorySnapshot.objects.filter(
+        machine_id=OuterRef('pk'), received_at__lte=evaluated_at,
+    ).order_by('-received_at').values('pk')[:1]
+    endpoints_query = AgentMachine.objects.filter(is_active=True).annotate(
+        _alert_latest_received_id=Subquery(latest_received_id),
+    )
+    if needs_collected_snapshot:
+        latest_collected_id = InventorySnapshot.objects.filter(
+            machine_id=OuterRef('pk'), collected_at__lte=evaluated_at,
+        ).order_by('-collected_at', '-received_at').values('pk')[:1]
+        endpoints_query = endpoints_query.annotate(
+            _alert_latest_collected_id=Subquery(latest_collected_id),
+        )
+
+    endpoints = list(endpoints_query)
+    if endpoints and any(rule.metric in ('disk', 'uptime', 'antivirus') for rule in policies):
+        snapshot_counts = dict(InventorySnapshot.objects.filter(
+            machine_id__in=[endpoint.pk for endpoint in endpoints],
+            collected_at__lte=evaluated_at,
+        ).values('machine_id').annotate(total=Count('pk')).values_list('machine_id', 'total'))
+        for endpoint in endpoints:
+            endpoint._alert_snapshot_count = snapshot_counts.get(endpoint.pk, 0)
+    selected_ids = {
+        snapshot_id
+        for endpoint in endpoints
+        for snapshot_id in (
+            endpoint._alert_latest_received_id,
+            getattr(endpoint, '_alert_latest_collected_id', None),
+        )
+        if snapshot_id is not None
+    }
+    snapshots_by_id = {
+        row.pk: row for row in InventorySnapshot.objects.filter(pk__in=selected_ids)
+    } if selected_ids else {}
+
+    for endpoint in endpoints:
         result.endpoints_evaluated += 1
         unknown_keys = set()
-        desired = evaluate_endpoint(endpoint, options, unknown_keys=unknown_keys)
-        managed, counts, actions = evaluate_policies(endpoint, policies, dry_run=dry_run)
+        latest_received_row = snapshots_by_id.get(endpoint._alert_latest_received_id)
+        latest_collected_row = snapshots_by_id.get(
+            getattr(endpoint, '_alert_latest_collected_id', None)
+        )
+        desired = evaluate_endpoint(
+            endpoint, options, unknown_keys=unknown_keys,
+            snapshot=latest_received_row,
+            evaluated_at=evaluated_at,
+        )
+        managed, counts, actions = evaluate_policies(
+            endpoint, policies, dry_run=dry_run,
+            latest_snapshot=latest_collected_row,
+            evaluated_at=evaluated_at,
+        )
         desired = [item for item in desired if item['dedupe_key'] not in managed]
-        endpoint_result = apply_alerts_for_endpoint(endpoint, desired, dry_run=dry_run, unknown_keys=unknown_keys)
+        endpoint_result = apply_alerts_for_endpoint(
+            endpoint, desired, dry_run=dry_run, unknown_keys=unknown_keys,
+        )
         result.created += counts['created']
         result.updated += counts['updated']
         result.resolved += counts['resolved']

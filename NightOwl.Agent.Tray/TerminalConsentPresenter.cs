@@ -13,6 +13,7 @@ internal sealed class TerminalConsentPresenter : IDisposable
     private readonly HashSet<Guid> _reviewed = new();
     private readonly HashSet<string> _loggedStages = new(StringComparer.Ordinal);
     private TerminalConsentRequest? _active;
+    private readonly Dictionary<Guid, TerminalConsentRequest> _approvedReceipts = new();
     private Form? _dialog;
     public TerminalConsentPresenter()
     {
@@ -60,7 +61,7 @@ internal sealed class TerminalConsentPresenter : IDisposable
                 $"Operador: {Label(request.OperatorName)} (ID {Label(request.Authorization.OperatorId)})\n" +
                 $"Endpoint: {Label(request.EndpointName)}\nServidor: {Label(request.ServerOrigin)}\n" +
                 $"Usuário Windows: {Label(WindowsIdentity.GetCurrent().Name)}\n" +
-                $"Sessão Windows: {request.Policy.TerminalWindowsSessionId}; sem elevação administrativa\n" +
+                $"Sessão Windows: {Process.GetCurrentProcess().SessionId}; sem elevação administrativa\n" +
                 $"Válido até: {request.Authorization.ExpiresAt.ToLocalTime():HH:mm:ss}\n" +
                 $"Sessão remota: {request.Authorization.SessionId:D}\n\n" +
                 "O operador poderá executar comandos como este usuário. Você pode revogar pelo menu do Tray." };
@@ -85,7 +86,11 @@ internal sealed class TerminalConsentPresenter : IDisposable
             var current = TerminalConsentRequest.ReadTrusted(NightOwlPaths.Current);
             if (current != request || !current.IsPending) return;
             if (result == DialogResult.Yes)
+            {
                 TerminalUserIdentity.ApproveCurrentUser(current.Policy, current.Authorization, true);
+                _approvedReceipts[current.Authorization.SessionId] = current;
+                _active = null; // Clearing the shared request is not a user revocation.
+            }
             else TerminalUserIdentity.DenyCurrentUser(current.Policy, current.Authorization);
             LogStage("tray.consent.decision_written", request.Authorization.SessionId, request.Policy.TerminalWindowsSessionId,
                 true, true, decision);
@@ -99,10 +104,18 @@ internal sealed class TerminalConsentPresenter : IDisposable
     }
     public void Revoke()
     {
-        try { if (_active is not null) TerminalUserIdentity.RevokeCurrentUser(_active.Policy, _active.Authorization.SessionId); }
+        try
+        {
+            foreach (TerminalConsentRequest receipt in _approvedReceipts.Values)
+                TerminalUserIdentity.RevokeCurrentUser(receipt.Policy, receipt.Authorization.SessionId);
+            if (_active is not null)
+                TerminalUserIdentity.RevokeCurrentUser(_active.Policy, _active.Authorization.SessionId);
+        }
         catch (Exception) { }
-        if (_active is not null)
-            LogStage("tray.consent.revoked", _active.Authorization.SessionId, _active.Policy.TerminalWindowsSessionId,
+        IEnumerable<TerminalConsentRequest> revokedRequests = _approvedReceipts.Values;
+        if (_active is not null) revokedRequests = revokedRequests.Append(_active);
+        foreach (TerminalConsentRequest revoked in revokedRequests)
+            LogStage("tray.consent.revoked", revoked.Authorization.SessionId, revoked.Policy.TerminalWindowsSessionId,
                 true, true, "revoked_or_session_ending");
         if (_dialog is { IsDisposed: false } dialog)
         {
@@ -110,6 +123,7 @@ internal sealed class TerminalConsentPresenter : IDisposable
             catch (InvalidOperationException) { }
         }
         _active = null;
+        _approvedReceipts.Clear();
     }
 
     private void LogStage(string eventType, Guid sessionId, int? configuredSessionId,
@@ -138,15 +152,12 @@ internal sealed class TerminalConsentPresenter : IDisposable
             JsonElement authorization = root.GetProperty("Authorization");
             JsonElement policy = root.GetProperty("Policy");
             if (!Guid.TryParse(authorization.GetProperty("SessionId").GetString(), out sessionId)) return false;
-            if (policy.TryGetProperty("TerminalWindowsSessionId", out JsonElement expectedSession) &&
-                expectedSession.ValueKind == JsonValueKind.Number && expectedSession.TryGetInt32(out int parsedSession))
-            {
-                configuredSessionId = parsedSession;
-                sessionMatches = parsedSession == Process.GetCurrentProcess().SessionId;
-            }
+            configuredSessionId = Process.GetCurrentProcess().SessionId;
+            sessionMatches = configuredSessionId > 0;
             if (policy.TryGetProperty("TerminalAuthorizedUserSid", out JsonElement expectedSid) &&
-                expectedSid.ValueKind == JsonValueKind.String)
+                expectedSid.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(expectedSid.GetString()))
                 sidMatches = expectedSid.GetString() == TerminalUserIdentity.CurrentFacts().Sid;
+            else sidMatches = true; // The per-request receipt binds this Tray's actual logon identity.
             return true;
         }
         catch { return false; }

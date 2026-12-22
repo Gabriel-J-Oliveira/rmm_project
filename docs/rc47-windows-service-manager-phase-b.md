@@ -1,5 +1,7 @@
 # RC47 — Gerenciador de Serviços Windows, Fase B
 
+> **Documentação histórica:** para o modelo atual de autorização operacional, consulte [Autorização permanente do operador RC49](rc49-permanent-operator-authorization.md). A lista de recursos protegidos e as validações do agente continuam vigentes.
+
 ## Escopo
 
 A Fase B acrescenta iniciar, parar e reiniciar serviços elegíveis dentro do modal

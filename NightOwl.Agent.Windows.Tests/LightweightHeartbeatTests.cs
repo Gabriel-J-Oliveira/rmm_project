@@ -99,6 +99,12 @@ internal static class LightweightHeartbeatTests
                 JobsPath = Path.Combine(root, "jobs"), PendingResultsPath = Path.Combine(root, "pending"),
                 HeartbeatUrl = "https://isolated.invalid/heartbeat", CollectUrl = "https://isolated.invalid/collect",
                 JobsPullUrl = "https://isolated.invalid/jobs", JobsResultUrl = "https://isolated.invalid/result",
+                AllowedJobTypes = new() { "force_inventory", "collect_services", "operational_action" },
+                OperationalActionsEnabled = false, AllowedOperationalActions = new(),
+                RemoteTerminalTransportEnabled = true, TerminalAdministrativeAuthenticationEnabled = true,
+                TerminalConPtyEnabled = true, TerminalServiceConsentHomologated = false,
+                TerminalAuthorizedUserSid = "", TerminalWindowsSessionId = null,
+                AdministrativeActionsEnabled = false, AllowComputerPolicyRefresh = false, AllowedServiceOperations = new(),
                 TelemetryEnabled = false,
                 Intervals = new() { HeartbeatSeconds = 5, CollectSeconds = 3600, JobsSeconds = 5 }
             };
@@ -128,6 +134,12 @@ internal static class LightweightHeartbeatTests
             await handler.TwoHeartbeats.Task.WaitAsync(TimeSpan.FromSeconds(15));
             Require(handler.Capabilities.Contains("jobs_protocol_v2") && handler.Capabilities.Contains("job_protocol_v2"),
                 "Real heartbeat loop must emit canonical protocol capability and its legacy alias.");
+            Require(handler.Capabilities.Contains("collect_services_paged:3"),
+                "Real heartbeat must announce paged service schema v3 when collect_services is allowed.");
+            Require(handler.Capabilities.Contains("remote_terminal_conpty:1") && handler.Capabilities.Contains("remote_terminal_admin_auth:1"),
+                "Terminal capabilities must not depend on endpoint-specific SID/session or Tray settings.");
+            Require(handler.Capabilities.Contains("operational_action:start_service:1") && handler.Capabilities.Contains("operational_action:gpupdate:1"),
+                "Homologated manual operations must not depend on automation policy flags.");
             var times = handler.Times.ToArray();
             Require(times.Length >= 2 && times[1] - times[0] >= TimeSpan.FromSeconds(4.5),
                 "Heartbeat interval was ignored or heartbeats stopped behind blocking work.");

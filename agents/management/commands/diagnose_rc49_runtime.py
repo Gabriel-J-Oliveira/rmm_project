@@ -41,27 +41,13 @@ SAFE_BOOLEAN_SETTINGS = (
     'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ENABLED',
     'NIGHTOWL_DISK_CLEANUP_ENABLED',
     'NIGHTOWL_WINDOWS_RESTART_ENABLED',
-    'NIGHTOWL_SERVICE_COLLECTION_ENABLED',
     'NIGHTOWL_APPROVED_SCRIPTS_ENABLED',
     'NIGHTOWL_ROLLOUT_ORCHESTRATOR_ENABLED',
     'NIGHTOWL_ROLLOUT_GOVERNANCE_ENABLED',
     'NIGHTOWL_AUTOMATIC_ROLLOUT_ENABLED',
     'NIGHTOWL_STABLE_DESKTOP_ROLLOUT_ENABLED',
-    'NIGHTOWL_TERMINAL_ENABLED',
-    'NIGHTOWL_TERMINAL_CONPTY_ENABLED',
-    'NIGHTOWL_TERMINAL_BROWSER_ENABLED',
-    'NIGHTOWL_TERMINAL_ADMIN_AUTH_ENABLED',
-    'NIGHTOWL_TERMINAL_ADMIN_PILOT_ONLY',
-    'NIGHTOWL_ADMIN_ACTIONS_ENABLED',
-    'NIGHTOWL_SERVICE_CONTROL_ENABLED',
+    'NIGHTOWL_TERMINAL_SINGLE_PROCESS',
     'AD_COMPUTER_DISCOVERY_ENABLED',
-)
-SAFE_ALLOWLIST_SETTINGS = (
-    'NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS',
-    'NIGHTOWL_WINDOWS_UPDATE_INSTALL_ALLOWED_ENDPOINT_IDS',
-    'NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS',
-    'NIGHTOWL_WINDOWS_RESTART_ALLOWED_ENDPOINT_IDS',
-    'NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS',
 )
 SCHEDULER_UNITS = (
     'nightowl.service', 'nightowl-terminal.service',
@@ -88,13 +74,6 @@ def _safe_flags():
         value = getattr(settings, name, None)
         if type(value) is bool:
             values[name] = value
-    for name in SAFE_ALLOWLIST_SETTINGS:
-        value = getattr(settings, name, None)
-        if value is not None:
-            try:
-                values[name] = {'configured_endpoint_count': len(value)}
-            except TypeError:
-                values[name] = {'configured_endpoint_count': None}
     ad = getattr(settings, 'AD_AUTH_CONFIG', {}) or {}
     values['AD_AUTH_CONFIG'] = {
         'enabled': bool(ad.get('ENABLED')),

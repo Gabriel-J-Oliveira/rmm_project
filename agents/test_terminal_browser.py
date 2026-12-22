@@ -13,7 +13,7 @@ from django.contrib.auth.models import Permission
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
-from .models import TerminalAccessGrant, TerminalSession, AuditEvent
+from .models import TerminalSession, AuditEvent
 from .test_terminal_transport import fixture
 from .test_conpty_sessions import enable_conpty
 from .terminal_test_harness import LoopbackASGI
@@ -100,7 +100,11 @@ class BrowserConsentControlTests(TestCase):
         self.create()
         for identity in ({**IDENTITY,'sid':'S-1-5-18'},{**IDENTITY,'elevated':True},{**IDENTITY,'integrity':12288},{**IDENTITY,'windows_session_id':True}):
             self.assertEqual(self.consent(identity=identity).status_code,409)
-        TerminalAccessGrant.objects.filter(operator=self.operator).update(allow_conpty=False)
+        permission = Permission.objects.get(content_type__app_label='agents',
+            codename='use_homologated_operations')
+        self.operator.user_permissions.remove(permission)
+        for cache in ('_perm_cache', '_user_perm_cache', '_group_perm_cache'):
+            self.operator.__dict__.pop(cache, None)
         self.assertEqual(self.consent().status_code,409)
         response=self.client.post(reverse('terminal-session-cancel',args=[self.info['session_id']]),{'type':'cancel'},secure=True)
         self.assertEqual(response.status_code,200)
@@ -114,7 +118,7 @@ class BrowserConsentControlTests(TestCase):
         self.assertContains(response,'vendor/xterm/xterm.js')
         self.assertNotContains(response,'https://unpkg.com/lucide')
         with override_settings(NIGHTOWL_TERMINAL_BROWSER_ENABLED=False):
-            self.assertNotContains(self.client.get(url),'data-terminal-panel')
+            self.assertContains(self.client.get(url),'data-terminal-panel')
 
 
 @override_settings(NIGHTOWL_TERMINAL_ENABLED=True,NIGHTOWL_TERMINAL_SINGLE_PROCESS=True,NIGHTOWL_TERMINAL_CONPTY_ENABLED=True,
@@ -128,17 +132,9 @@ class TerminalBrowserSmokeTests(TransactionTestCase):
         def setup():
             machine,token,operator=fixture('browser-real-smoke')
             enable_conpty(machine,operator)
-            operator.user_permissions.add(Permission.objects.get(content_type__app_label='agents',
-                content_type__model='terminalsession', codename='self_manage_conpty_terminal_grant'))
             client=Client();client.force_login(operator)
             return machine,token,client.cookies['sessionid'].value
         machine,token,cookie=await sync_to_async(setup)()
-        pilot_context=patch.multiple('agents.terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
-            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME='browser-real-smoke')
-        assisted_context=patch.multiple('agents.assisted_terminal_grants', PILOT_ENDPOINT_ID=machine.pk,
-            PILOT_MACHINE_ID=machine.machine_id, PILOT_OPERATOR_USERNAME='browser-real-smoke')
-        pilot_context.start(); assisted_context.start()
-        self.addCleanup(pilot_context.stop); self.addCleanup(assisted_context.stop)
         root=Path(settings.BASE_DIR)
         dll=root/'NightOwl.Agent.Windows.Tests/bin/Release/net8.0-windows/NightOwl.Agent.Windows.Tests.dll'
         self.assertTrue(dll.exists())
@@ -171,6 +167,9 @@ class TerminalBrowserSmokeTests(TransactionTestCase):
                     self.assertEqual(agent.returncode,0,'Native agent smoke failed; process content withheld')
                     sessions=await sync_to_async(lambda:list(TerminalSession.objects.filter(endpoint=machine)))()
                     self.assertEqual(len(sessions),2)
+                    self.assertEqual(len({session.pk for session in sessions}), 2)
+                    self.assertTrue(all(session.consent_at and session.operator_ticket_used and session.agent_ticket_used
+                        for session in sessions), 'Both fresh terminal sessions must complete consent and consume both tickets.')
                     self.assertTrue(all(session.status in ('closed','cancelled') for session in sessions))
                     event=await sync_to_async(lambda:AuditEvent.objects.filter(event_type='terminal.ready',endpoint=machine).latest('created_at'))()
                     self.assertIn('consent_to_ready_ms',event.metadata)

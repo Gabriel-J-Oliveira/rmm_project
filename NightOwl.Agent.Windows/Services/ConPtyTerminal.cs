@@ -64,6 +64,12 @@ public sealed class ConPtyTerminal : IAsyncDisposable
         int cols, int rows, CancellationToken ct, long maxOutputBytes = MaxOutputBytes, long maxInputBytes = MaxInputBytes)
         => await StartCoreAsync(() => TerminalIdentity.Acquire(config, authorization), authorization, cols, rows, ct, maxOutputBytes, maxInputBytes);
 
+    public static async Task<ConPtyTerminal> StartAsync(AgentConfig config, TerminalAuthorization authorization,
+        TerminalTokenFacts approvedIdentity, int cols, int rows, CancellationToken ct,
+        long maxOutputBytes = MaxOutputBytes, long maxInputBytes = MaxInputBytes)
+        => await StartCoreAsync(() => TerminalIdentity.Acquire(config, authorization, approvedIdentity), authorization,
+            cols, rows, ct, maxOutputBytes, maxInputBytes);
+
     public static async Task<ConPtyTerminal> StartAdministrativeAsync(SafeAccessTokenHandle token, TerminalAuthorization authorization,
         int cols, int rows, CancellationToken ct)
     {

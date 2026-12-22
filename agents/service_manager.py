@@ -3,7 +3,6 @@ import re
 import uuid
 from datetime import timedelta
 
-from django.conf import settings
 from django.core import signing
 from django.db import transaction
 from django.utils import timezone
@@ -12,10 +11,9 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from config.authz import is_nightowl_technical_user
+from config.authz import has_homologated_operations_access, is_nightowl_operator
 from .internal_jobs import create_internal_job, internal_capability, validate_internal_completion
 from .models import AgentJob, AgentMachine
-from .service_collection_policy import service_collection_endpoint_allowed
 from . import administrative_actions as admin
 from .operational_actions import create_action_job, validate_payload as validate_action_payload
 
@@ -37,21 +35,15 @@ FINAL_STATUSES = {
 
 
 def _operator_allowed(user):
-    return bool(user and user.is_active and is_nightowl_technical_user(user)
-                and user.has_perm('agents.view_agentmachine')
-                and user.has_perm('agents.view_agentjob')
-                and user.has_perm('agents.add_agentjob'))
+    return bool(user and user.is_active and is_nightowl_operator(user)
+                and has_homologated_operations_access(user))
+
+
+def _can_collect_services(user):
+    return has_homologated_operations_access(user)
 
 
 def _availability(endpoint):
-    if not getattr(settings, 'NIGHTOWL_SERVICE_COLLECTION_ENABLED', False):
-        return False, 'collection_disabled', 'A consulta de serviços está desativada no backend.'
-    allowed, reason_code = service_collection_endpoint_allowed(
-        endpoint.pk, getattr(settings, 'NIGHTOWL_SERVICE_COLLECTION_ALLOWED_ENDPOINT_IDS', ()))
-    if not allowed:
-        if reason_code == 'allowlist_invalid':
-            return False, reason_code, 'A autorização para consulta de serviços está inválida.'
-        return False, reason_code, 'Este endpoint não está autorizado para consulta de serviços.'
     if not endpoint.is_active:
         return False, 'endpoint_inactive', 'O endpoint não está ativo para novas solicitações.'
     if endpoint.status != AgentMachine.STATUS_ONLINE:
@@ -94,39 +86,29 @@ def _service_action_reason(code, action=None):
 
 
 def service_control_availability(endpoint, user):
-    """Evaluate each allowlisted operation through the same dispatcher validator."""
+    """Expose control actions for the central operator, leaving protected-resource checks server-side."""
     actions = {}
-    scopes = getattr(settings, 'NIGHTOWL_ADMIN_ACTION_SCOPES', {})
-    endpoint_scope = scopes.get(str(endpoint.pk), {}) if isinstance(scopes, dict) else {}
-    endpoint_scope = endpoint_scope if isinstance(endpoint_scope, dict) else {}
     for action in sorted(admin.SERVICES):
-        names = endpoint_scope.get(action)
-        entries = {'enabled': False, 'services': [], 'reason': ''}
+        entries = {'enabled': False, 'services': [], 'all_services': False,
+                   'protected_services': sorted(admin.PROTECTED_SERVICES), 'reason': ''}
         entries['reason_code'] = ''
         entries['required_capability'] = f'operational_action:{action}:1'
-        if not isinstance(names, list):
-            entries['reason_code'] = 'admin_resource_not_authorized'
-            entries['reason'] = _service_action_reason(entries['reason_code'], action)
-            actions[action] = entries
-            continue
-        failures = []
-        for name in names:
-            try:
-                payload = validate_action_payload({'action_id': action, 'action_version': 1,
-                    'parameters': {'service_name': name}})
-                candidate = AgentJob(endpoint=endpoint, job_type='operational_action', payload=payload,
-                    created_by=user.get_username(), timeout_seconds=15,
-                    expires_at=timezone.now() + timedelta(minutes=15))
-                from .operational_actions import validate_dispatch
-                validate_dispatch(candidate, creating=True)
-                entries['services'].append(name)
-            except (PermissionError, ValueError) as exc:
-                failures.append(str(exc))
-        entries['enabled'] = bool(entries['services'])
-        if not entries['enabled']:
-            code = failures[0] if failures else 'admin_resource_not_authorized'
-            entries['reason_code'] = code
-            entries['reason'] = _service_action_reason(code, action)
+        failure = None
+        if not has_homologated_operations_access(user):
+            failure = 'action_forbidden'
+        elif not endpoint.is_active or endpoint.status != AgentMachine.STATUS_ONLINE or endpoint.has_terminal_lifecycle:
+            failure = 'service_endpoint_ineligible'
+        elif not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1:
+            failure = 'identity_unavailable'
+        elif not internal_capability(endpoint, f'operational_action:{action}:1'):
+            failure = 'action_capability_unconfirmed'
+        elif endpoint.jobs.filter(status__in=('queued', 'sent', 'running')).exists():
+            failure = 'job_conflict'
+        if failure:
+            entries['reason_code'] = failure
+            entries['reason'] = _service_action_reason(failure, action)
+        else:
+            entries.update(enabled=True, all_services=True)
         actions[action] = entries
     return actions
 
@@ -220,6 +202,9 @@ class ServiceManagerAvailabilityView(APIView):
         if endpoint is None:
             return _no_store(Response({'error': 'endpoint_not_found'}, status=404))
         available, code, reason = _availability(endpoint)
+        available = available and _can_collect_services(request.user)
+        if not available and _service_page_version(endpoint) and not _can_collect_services(request.user):
+            code, reason = 'action_forbidden', 'A permissão administrativa de operações NightOwl é necessária.'
         version = _service_page_version(endpoint) if available else 0
         return _no_store(Response({'available': available, 'reason_code': code, 'reason': reason,
                                    'schema_version': version or None,
@@ -246,6 +231,8 @@ class ServiceManagerJobView(APIView):
         return endpoint, None
 
     def post(self, request, endpoint_id):
+        if not _can_collect_services(request.user):
+            return _no_store(Response({'error': 'service_manager_forbidden'}, status=403))
         endpoint, denied = self._endpoint(endpoint_id, request, require_available=False)
         if denied:
             return denied
@@ -297,8 +284,6 @@ class ServiceManagerJobView(APIView):
             return _no_store(Response({'error': 'endpoint_not_found'}, status=404))
         except ValueError as exc:
             code = str(exc)
-            if code in {'service_collection_endpoint_not_allowed', 'service_collection_allowlist_invalid'}:
-                return _no_store(Response({'error': code}, status=409))
             status_code = 409 if code in {'identity_unavailable', 'capability_unconfirmed', 'job_conflict', 'internal_job_disabled'} else 400
             return _no_store(Response({'error': code}, status=status_code))
         return _no_store(Response({'job_id': str(job.pk), 'status': job.status,
@@ -386,13 +371,13 @@ class ServiceManagerActionView(APIView):
             code = str(exc)
             if code not in {'service_control_disabled', 'administrative_actions_disabled',
                 'operational_actions_disabled', 'admin_resource_not_authorized', 'action_forbidden',
-                'action_scope_forbidden', 'action_capability_unconfirmed', 'service_endpoint_ineligible',
+                'action_capability_unconfirmed', 'service_endpoint_ineligible',
                 'endpoint_inactive', 'identity_unavailable', 'job_conflict', 'protected_service', 'request_id_conflict', 'invalid_service_name',
                 'invalid_action_envelope', 'unknown_action', 'unsupported_action_version',
                 'invalid_action_parameters', 'protected_or_invalid_service', 'unsupported_service_action'}:
                 code = 'invalid_request'
             status_code = 409 if code in {'service_control_disabled', 'administrative_actions_disabled',
-                'operational_actions_disabled', 'admin_resource_not_authorized', 'action_scope_forbidden',
+                'operational_actions_disabled', 'admin_resource_not_authorized',
                 'action_capability_unconfirmed', 'service_endpoint_ineligible', 'endpoint_inactive',
                 'identity_unavailable', 'job_conflict'} else 400
             return _no_store(Response({'error': code}, status=status_code))
