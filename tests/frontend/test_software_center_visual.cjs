@@ -50,7 +50,7 @@ function encodeMsiTableStreamName(name) {
         });
         await page.goto(server + '/software/');
         assert.equal(await page.getByRole('heading', {name: 'Central de Softwares'}).count(), 1);
-        assert.equal(await page.getByRole('tab').count(), 5);
+        assert.equal(await page.getByRole('tab').count(), await page.locator('[data-software-root]').getAttribute('data-can-execute-operations') === 'true' ? 6 : 5);
         await page.getByText('Visual App', {exact: true}).waitFor();
         assert.equal(await page.locator('[data-software-inventory] .software-collected-card').count(), 2);
         assert.equal(await page.getByText('Visual Vendor', {exact: true}).count(), 1);
@@ -95,7 +95,8 @@ function encodeMsiTableStreamName(name) {
         await page.getByRole('heading', {name: 'Instaladores cadastrados'}).waitFor();
         const uploadGrid = page.locator('[data-software-packages]');
         assert.equal(await uploadGrid.locator('.software-upload-card').count(), 1);
-        assert.equal(await uploadGrid.locator('.software-upload-card h3 a').getAttribute('href'), '#');
+        assert.match(await uploadGrid.locator('.software-upload-card h3 a').getAttribute('href'), /tab=uploads&package_id=/,
+            'The friendly package link opens the central drawer state, not an API JSON route');
         const columns = await uploadGrid.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
         assert.equal(columns, 2, 'Uploads must use two columns on desktop');
         await uploadGrid.getByRole('link', {name: 'Visual Installer'}).click();
@@ -144,7 +145,7 @@ function encodeMsiTableStreamName(name) {
         await drawer.locator('[data-package-action="approve-profile"]').click();
         assert.equal((await profileApprovalResponse).status(), 200);
         await drawer.locator('[data-profile-state="approved"]').waitFor();
-        assert.equal(await drawer.getByRole('button', {name: /Instalar|Atualizar|Desinstalar/}).count(), 0, 'The profile UI must not dispatch operations in 03C-A');
+        assert.equal(await drawer.getByRole('button', {name: /Instalar|Atualizar|Desinstalar/}).count(), 0, 'Package details remain read-only; manual operations live in the separately authorized operation panel');
         await page.screenshot({path: path.join(out, 'software-profile-desktop.png'), fullPage: true});
         await drawer.locator('input[name="file"]').setInputFiles({name: 'e2e-package.exe', mimeType: 'application/octet-stream', buffer: (() => {
             const exe = Buffer.alloc(512);
@@ -379,6 +380,76 @@ function encodeMsiTableStreamName(name) {
         await page.screenshot({path: path.join(out, 'printer-profiles-mobile.png'), fullPage: true});
         assert.ok(profileMobileBounds.scroll <= profileMobileBounds.width + 1,
             'Printer profile UI must not overflow horizontally on mobile: ' + JSON.stringify(profileMobileBounds));
+
+        if (await page.locator('[data-software-tab="operations"]').count()) {
+            const endpointId = process.env.NIGHTOWL_E2E_PRINTER_ENDPOINT;
+            assert.match(endpointId || '', /^[0-9a-f-]{36}$/i, 'The browser fixture provides one isolated endpoint UUID');
+            const packageId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+            const jobIds = new Map();
+            await page.route('**/api/software/endpoints/' + endpointId + '/operation-options/', route => route.fulfill({
+                status: 200, contentType: 'application/json', body: JSON.stringify({
+                    endpoint: {id: endpointId, hostname: 'LAB-SOFTWARE-MANUAL', machine_id: 'lab-manual-machine-01', status: 'online', identity_valid: true, online: true, active_job: false},
+                    publisher_policy: {state: 'current', sequence: 1},
+                    items: [{id: packageId, friendly_name: 'Synthetic Approved MSI', package_type: 'msi', version: '1.0.0',
+                        artifact_sha256: 'a'.repeat(64), artifact_revision: 2, profile_revision: 3, profile_sha256: 'b'.repeat(64),
+                        operations: {install: {available: true}, update: {available: true}, uninstall: {available: true}}}]
+                })
+            }));
+            await page.route('**/api/software/packages/' + packageId + '/operations/' + endpointId + '/', async route => {
+                const operation = route.request().postDataJSON().operation;
+                const jobId = 'cccccccc-cccc-4ccc-8ccc-' + ({install:'000000000001', update:'000000000002', uninstall:'000000000003'}[operation]);
+                jobIds.set(operation, jobId);
+                await route.fulfill({status: 202, contentType: 'application/json', body: JSON.stringify({job_id: jobId, operation_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', status: 'queued', created: true})});
+            });
+            await page.route(url => url.pathname === '/api/endpoints/' + endpointId + '/', async route => {
+                const job = Array.from(jobIds.entries()).at(-1);
+                await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({jobs: job ? [{id: job[1], status: 'completed', rawStatus: 'completed', progressMessage: 'Evidência do executor recebida', result: 'Estado instalado confirmado pelo agente', exitCode: 0}] : []})});
+            });
+            await page.setViewportSize({width: 1440, height: 1000});
+            await page.goto(server + '/endpoints/' + endpointId + '/');
+            await page.getByRole('button', {name: 'Ações e Jobs'}).click();
+            const endpointOperationLink = page.getByRole('link', {name: 'Operar software neste endpoint'});
+            await endpointOperationLink.waitFor();
+            await endpointOperationLink.click();
+            await page.getByRole('heading', {name: 'Central de Softwares'}).waitFor();
+            assert.equal(new URL(page.url()).searchParams.get('endpoint_id'), endpointId,
+                'The endpoint action opens manual operations preselected by UUID');
+            await page.locator('[data-software-root]').evaluate(node => { node.dataset.manualOperationDispatchEnabled = 'true'; });
+            const manualTab = page.getByRole('tab', {name: 'Operação manual'});
+            await manualTab.waitFor();
+            await page.getByRole('heading', {name: 'Operação manual de software'}).waitFor();
+            const manualForm = page.locator('[data-manual-operation-form]');
+            await page.waitForFunction(expectedPackageId => {
+                const options = Array.from(document.querySelectorAll('[data-operation-package] option'));
+                return options.some(option => option.value === expectedPackageId);
+            }, packageId);
+            await manualForm.locator('[data-operation-package]').selectOption(packageId);
+            await manualForm.locator('[data-operation-profile-select]').selectOption('3:' + 'b'.repeat(64));
+            assert.match(await manualForm.locator('[data-operation-profile]').innerText(), /Perfil aprovado rev\. 3/);
+            await page.screenshot({path: path.join(out, 'software-manual-operation-desktop.png'), fullPage: true});
+            page.on('dialog', dialog => dialog.accept());
+            for (const operation of ['install', 'update', 'uninstall']) {
+                await manualForm.locator('[data-operation-kind]').selectOption(operation);
+                await manualForm.locator('[data-operation-package]').selectOption(packageId);
+                const operationResponse = page.waitForResponse(response => response.url().includes('/api/software/packages/' + packageId + '/operations/' + endpointId + '/') && response.request().method() === 'POST');
+                await manualForm.locator('[data-operation-submit]').click();
+                assert.equal((await operationResponse).status(), 202, operation + ' uses the existing authenticated manual operation API');
+                await manualForm.locator('[data-job-status="completed"]').waitFor();
+                assert.match(await manualForm.locator('[data-operation-result]').innerText(), /Estado instalado confirmado pelo agente/);
+                await manualForm.locator('[data-operation-new]').waitFor();
+                if (operation !== 'uninstall') await manualForm.locator('[data-operation-new]').click();
+            }
+            const mobileOperationColumns = await manualForm.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
+            await page.setViewportSize({width: 390, height: 844});
+            assert.equal(await manualForm.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length), 1,
+                'Manual operation form collapses to one mobile column');
+            const manualBounds = await page.locator('[data-software-root]').evaluate(node => ({width: node.clientWidth, scroll: node.scrollWidth}));
+            assert.ok(manualBounds.scroll <= manualBounds.width + 1, 'Manual operations do not overflow on mobile: ' + JSON.stringify(manualBounds));
+            await page.screenshot({path: path.join(out, 'software-manual-operation-mobile.png'), fullPage: true});
+            assert.equal(mobileOperationColumns, 2, 'Manual operation form uses two desktop columns');
+            assert.equal(writes.filter(item => item.path.startsWith('/api/software/packages/' + packageId + '/operations/')).length, 3,
+                'Install, update and uninstall each call the manual endpoint API once; no campaign API is used');
+        }
         assert.deepEqual(errors, []);
         assert.ok(writes.filter(item => item.path.startsWith('/software/packages/')).length >= 4,
             'Existing package operations must continue using the authenticated package APIs');
@@ -389,6 +460,7 @@ function encodeMsiTableStreamName(name) {
         assert.equal(writes.filter(item => item.path === '/software/printer-campaigns/create/').length, 1,
             'Printer campaigns must use the authenticated explicit-confirmation API');
         assert.ok(writes.every(item => item.path.startsWith('/software/packages/')
+                || item.path.startsWith('/api/software/packages/')
                 || item.path.startsWith('/software/printer-profiles/')
                 || item.path.startsWith('/software/printer-campaigns/')),
             'Central Software mutations must use existing package, typed profile, or typed campaign APIs: ' + JSON.stringify(writes));

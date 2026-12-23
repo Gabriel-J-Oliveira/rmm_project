@@ -3,7 +3,7 @@
 
 {% block title %}Central de Softwares | Night Owl{% endblock %}
 {% block body_class %}page-software{% endblock %}
-{% block styles %}<link rel="stylesheet" href="{% static 'css/software_center.css' %}?v=rc49-03c-d-1"><link rel="stylesheet" href="{% static 'css/printer_profiles.css' %}?v=rc49-08b-2"><link rel="stylesheet" href="{% static 'css/printer_campaigns.css' %}?v=rc49-08d-1">{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{% static 'css/software_center.css' %}?v=rc49-manual-operations-1"><link rel="stylesheet" href="{% static 'css/printer_profiles.css' %}?v=rc49-08b-2"><link rel="stylesheet" href="{% static 'css/printer_campaigns.css' %}?v=rc49-08d-1">{% endblock %}
 
 {% block breadcrumbs %}
 <nav class="breadcrumbs" aria-label="Breadcrumb"><span>Night Owl</span><i data-lucide="chevron-right"></i><strong>Central de Softwares</strong></nav>
@@ -23,7 +23,12 @@
       data-can-configure-profile="{{ can_configure_software_profiles|yesno:'true,false' }}"
       data-can-approve-profile="{{ can_approve_software_profiles|yesno:'true,false' }}"
       data-can-execute-operations="{{ can_execute_software_operations|yesno:'true,false' }}"
+      data-manual-operation-dispatch-enabled="{{ software_operation_dispatch_enabled|yesno:'true,false' }}"
       data-can-download="{{ can_download_packages|yesno:'true,false' }}"
+      data-software-operation-endpoints-url="{% url 'api-software-operation-endpoints' %}"
+      data-software-operation-options-base="{% url 'api-software-operation-options' endpoint_id='00000000-0000-0000-0000-000000000000' %}"
+      data-software-operation-create-base="{% url 'api-software-operation-create' package_id='00000000-0000-0000-0000-000000000000' endpoint_id='11111111-1111-1111-1111-111111111111' %}"
+      data-endpoint-detail-base="/api/endpoints/00000000-0000-0000-0000-000000000000/"
       data-software-campaign-endpoints-url="{% url 'software-campaign-endpoints' %}"
       data-software-campaign-preview-url="{% url 'software-campaign-preview' %}"
       data-software-campaign-create-url="{% url 'software-campaign-create' %}"
@@ -83,6 +88,7 @@
         <button class="is-active" type="button" role="tab" aria-label="Softwares coletados" aria-selected="true" data-software-tab="inventory"><i data-lucide="boxes"></i>Softwares coletados</button>
         <button type="button" role="tab" aria-label="Uploads" aria-selected="false" data-software-tab="uploads"><i data-lucide="package-open"></i>Uploads</button>
         <button type="button" role="tab" aria-label="Publishers confiáveis" aria-selected="false" data-software-tab="publishers"><i data-lucide="badge-check"></i>Publishers confiáveis</button>
+        {% if can_execute_software_operations %}<button type="button" role="tab" aria-label="Operação manual" aria-selected="false" data-software-tab="operations"><i data-lucide="package-check"></i>Operação manual</button>{% endif %}
         <button type="button" role="tab" aria-label="Distribuição" aria-selected="false" data-software-tab="campaigns"><i data-lucide="send"></i>Distribuição</button>
         <button type="button" role="tab" aria-label="Perfis de impressão" aria-selected="false" data-software-tab="printer-profiles"><i data-lucide="printer"></i>Perfis de impressão</button>
     </nav>
@@ -127,6 +133,27 @@
         <div class="software-data-state" data-software-packages-state role="status">Carregando cadastros…</div>
         <div class="software-upload-grid" data-software-packages></div>
     </section>
+
+    {% if can_execute_software_operations %}
+    <section class="software-tab-panel" role="tabpanel" data-software-panel="operations" hidden>
+        <div class="software-publishers-heading"><div><h2>Operação manual de software</h2><p>Uma operação por endpoint. A API revalida identidade, capability, perfil, publisher, integridade e conflitos antes de criar o job.</p></div></div>
+        <div class="software-operation-safety" role="note">Esta área não cria campanhas. Instalar, atualizar ou desinstalar exige confirmação explícita e autorização do operador.</div>
+        <form class="software-manual-operation" data-manual-operation-form>
+            {% csrf_token %}
+            <label>Pesquisar endpoint<input type="search" data-operation-endpoint-query placeholder="Hostname ou Machine ID"></label>
+            <div class="software-operation-search-actions"><button type="button" class="refresh-button" data-operation-endpoint-search>Pesquisar endpoints</button></div>
+            <label>Endpoint<select name="endpoint_id" required data-operation-endpoint><option value="">Selecione um endpoint</option></select><small data-operation-endpoint-identity>Escolha o endpoint exato; hostname não é usado como identidade.</small></label>
+            <label>Operação<select name="operation" required data-operation-kind><option value="install">Instalar</option><option value="update">Atualizar</option><option value="uninstall">Desinstalar</option></select></label>
+            <label>Pacote aprovado<select name="package_id" required data-operation-package><option value="">Selecione um endpoint compatível</option></select></label>
+            <label>Perfil de execução aprovado<select name="profile_revision" required data-operation-profile-select disabled><option value="">Selecione um pacote aprovado</option></select></label>
+            <div class="software-operation-profile" data-operation-profile role="status">O perfil selecionado será vinculado ao hash e à revisão do artefato.</div>
+            <div class="software-operation-eligibility" data-operation-eligibility role="status"></div>
+            <div class="software-operation-form-actions"><button type="submit" class="refresh-button" data-operation-submit disabled>Revisar e confirmar operação</button></div>
+            <section class="software-operation-result" data-operation-result aria-live="polite" hidden></section>
+            <button type="button" class="refresh-button" data-operation-new hidden>Preparar outra operação</button>
+        </form>
+    </section>
+    {% endif %}
 
     <section class="software-tab-panel" role="tabpanel" data-software-panel="publishers" hidden>
         <div class="software-publishers-heading"><div><h2>Publishers confiáveis</h2><p>Certificados públicos, escopos aprovados e sincronização de políticas assinadas. O cadastro nunca aprova confiança automaticamente.</p></div>
@@ -198,4 +225,4 @@
 </main>
 {% endblock %}
 
-{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-03c-p-4"></script><script src="{% static 'js/software_campaigns.js' %}?v=rc49-03c-d-2"></script><script src="{% static 'js/printer_profiles.js' %}?v=rc49-08b-2"></script><script src="{% static 'js/printer_campaigns.js' %}?v=rc49-08e-1"></script>{% endblock %}
+{% block scripts %}<script src="{% static 'js/software_center.js' %}?v=rc49-manual-operations-1"></script><script src="{% static 'js/software_campaigns.js' %}?v=rc49-03c-d-2"></script><script src="{% static 'js/printer_profiles.js' %}?v=rc49-08b-2"></script><script src="{% static 'js/printer_campaigns.js' %}?v=rc49-08e-1"></script>{% endblock %}

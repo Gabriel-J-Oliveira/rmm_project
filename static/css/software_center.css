@@ -159,6 +159,23 @@ body.page-software .software-grant-form fieldset{border:1px solid var(--border);
 body.page-software .software-grant-form fieldset legend{color:var(--text-muted);font-size:11px;font-weight:700}
 body.page-software .software-grant-form fieldset label{align-items:center;display:flex;gap:5px}
 body.page-software .software-publisher-sync h3:not(:first-child){font-size:15px;margin-top:5px}
+body.page-software .software-operation-safety,body.page-software .software-operation-eligibility,body.page-software .software-operation-profile{background:var(--card);border:1px solid var(--border);border-radius:9px;color:var(--text-secondary);font-size:12px;line-height:1.5;padding:11px 13px;overflow-wrap:anywhere}
+body.page-software .software-operation-eligibility[data-state="warning"]{border-color:var(--warning,#d89114)}
+body.page-software .software-operation-eligibility[data-state="success"]{border-color:var(--online,#2c9c69)}
+body.page-software .software-manual-operation{background:var(--card);border:1px solid var(--border);border-radius:12px;display:grid;gap:13px;grid-template-columns:repeat(2,minmax(0,1fr));padding:18px}
+body.page-software .software-manual-operation>label{color:var(--text-secondary);display:grid;font-size:12px;gap:6px;min-width:0}
+body.page-software .software-manual-operation input,body.page-software .software-manual-operation select{background:var(--card);border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font:inherit;min-height:40px;padding:8px 10px;width:100%}
+body.page-software .software-manual-operation small{color:var(--text-muted);font-size:11px;overflow-wrap:anywhere}
+body.page-software .software-operation-search-actions,body.page-software .software-operation-profile,body.page-software .software-operation-eligibility,body.page-software .software-operation-form-actions,body.page-software .software-operation-result{grid-column:1/-1}
+body.page-software .software-operation-search-actions{display:flex;justify-content:flex-start}
+body.page-software .software-operation-result{background:var(--card);border:1px solid var(--border);border-left:4px solid var(--soft-purple);border-radius:9px;color:var(--text-secondary);padding:13px}
+body.page-software .software-operation-result h3{color:var(--text-primary);font-size:14px;margin:0 0 8px}
+body.page-software .software-operation-result p{font-size:12px;margin:5px 0;overflow-wrap:anywhere}
+body.page-software .software-operation-result [data-job-status="completed"]{color:var(--online);font-weight:750}
+body.page-software .software-operation-result [data-job-status="failed"],body.page-software .software-operation-result [data-job-status="timed_out"]{color:var(--critical);font-weight:750}
+body.page-software .software-manual-operation button:disabled{cursor:not-allowed;opacity:.58}
+body.page-software .software-tab-panel[data-software-panel="operations"]{max-width:1000px}
+@media(max-width:760px){body.page-software .software-manual-operation{grid-template-columns:1fr;padding:13px}body.page-software .software-manual-operation>label,body.page-software .software-operation-search-actions,body.page-software .software-operation-profile,body.page-software .software-operation-eligibility,body.page-software .software-operation-form-actions,body.page-software .software-operation-result{grid-column:auto}body.page-software .software-operation-search-actions .refresh-button,body.page-software .software-operation-form-actions .refresh-button{width:100%}}
 @media(max-width:760px){body.page-software .software-publisher-create-panel form{grid-template-columns:1fr}body.page-software .software-publisher-create-panel form > label,body.page-software .software-publisher-create-panel form > .software-form-actions,body.page-software .software-publisher-create-panel form > [data-publisher-create-message]{grid-column:auto}}
 body.page-software .software-campaign-safety,body.page-software .software-campaign-preview{background:var(--surface-muted,#f7f9fc);border:1px solid var(--border);border-radius:9px;color:var(--text-secondary);display:grid;gap:6px;margin:12px 0;padding:12px 14px}
 body.page-software .software-campaign-preview-targets{display:grid;gap:6px;margin:4px 0;padding-left:22px}

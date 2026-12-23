@@ -20,6 +20,9 @@
     var publisherData = null;
     var drawer = root.querySelector("[data-software-drawer]");
     var drawerBackdrop = root.querySelector("[data-software-drawer-backdrop]");
+    var operationOptions = null;
+    var operationRequestId = '';
+    var manualOperationsInitialized = false;
 
     function esc(value) {
         return String(value == null ? "" : value).replace(/[&<>"']/g, function (char) {
@@ -143,6 +146,21 @@
         storage_unconfigured: "O armazenamento privado de instaladores ainda não foi configurado neste ambiente.", upload_limit_invalid: "O limite de upload não está configurado corretamente.",
         package_storage_failed: "Não foi possível armazenar o instalador. Tente novamente ou contate um administrador."
     };
+    Object.assign(apiErrors, {
+        endpoint_identity_invalid: 'A identidade do endpoint não passou na validação; nenhum job foi criado.',
+        endpoint_offline: 'O endpoint está offline ou seu heartbeat está antigo; nenhum job foi criado.',
+        endpoint_job_conflict: 'Já há um job ativo neste endpoint; aguarde a conclusão antes de iniciar outra operação.',
+        package_not_approved: 'O pacote deixou de estar aprovado; nenhum job foi criado.',
+        execution_profile_not_approved_for_artifact: 'O perfil aprovado não corresponde ao binário atual; nenhum job foi criado.',
+        operation_not_configured: 'Esta operação não está configurada no perfil aprovado.',
+        publisher_policy_not_current: 'A política de publishers do endpoint não está atual ou autorizada.',
+        publisher_not_authorized_for_operation: 'O publisher não está autorizado para esta operação e endpoint.',
+        artifact_integrity_failed: 'O hash ou tamanho do instalador não corresponde ao cadastro.',
+        software_operation_global_capacity_reached: 'O limite de operações de software simultâneas foi atingido.',
+        software_dispatch_not_enabled: 'O despacho individual de software está desabilitado por configuração.',
+        agent_executor_not_supported: 'O agente não tem um executor compatível com este pacote.',
+        request_id_conflict: 'Esta solicitação já foi usada para outra operação. Revise os dados e tente novamente.'
+    });
     function requestJson(url, options) {
         options = options || {};
         var headers = Object.assign({ Accept: "application/json" }, options.headers || {});
@@ -240,7 +258,7 @@
             var label = pkg.approval_status === "approved" ? "Aprovado" : pkg.approval_status === "revoked" ? "Revogado" : "Rascunho";
             var profileLabel = { unconfigured: 'Perfil não configurado', draft: 'Perfil pendente de aprovação', approved: 'Perfil aprovado' }[pkg.execution_profile_status] || 'Perfil desconhecido';
             return '<article class="software-upload-card"><div class="software-upload-card-top">' + icon(pkg.package_type === "msi" ? "package-check" : "package") + '<span class="software-package-type">' + esc(String(pkg.package_type || "").toUpperCase()) + '</span><span class="software-approval ' + esc(pkg.approval_status) + '">' + esc(label) + '</span></div>' +
-                '<h3><a href="#" data-package-details="' + esc(pkg.id) + '">' + esc(pkg.friendly_name) + '</a></h3>' +
+                '<h3><a href="/software/?tab=uploads&amp;package_id=' + encodeURIComponent(pkg.id) + '" data-package-details="' + esc(pkg.id) + '">' + esc(pkg.friendly_name) + '</a></h3>' +
                 '<p class="software-original-name" title="' + esc(pkg.original_filename) + '">' + esc(pkg.original_filename || "Nome original não informado") + '</p>' +
                 '<div class="software-upload-card-meta"><span>Versão: ' + esc(pkg.version || "Não informada") + '</span><span>Tamanho: ' + esc(size(pkg.size_bytes)) + '</span><span>' + esc(profileLabel) + '</span></div>' +
                 (!pkg.has_file ? '<p class="software-package-warning">Cadastro antigo sem arquivo associado; substitua/anexe um arquivo antes de aprovar.</p>' : '') + '</article>';
@@ -387,7 +405,7 @@
             '<p class="software-profile-state" data-profile-state="' + esc(state) + '">' + esc(stateText) +
             (pkg.profile_binding_current === false && pkg.execution_profile_sha256 ? ' · Perfil vinculado a outro arquivo/revisão' : '') + '</p>' +
             '<dl class="software-profile-operations"><div><dt>Operações preparadas</dt><dd><ul>' + operations + '</ul></dd></div></dl>' +
-            '<p class="software-package-warning">Nenhuma operação pode ser despachada nesta etapa. Mesmo um perfil aprovado não instala software. A instalação exige capability compatível do agente, autorização e uma etapa posterior.</p>';
+            '<p class="software-package-warning">Operações manuais autorizadas ficam na aba Operação manual e nas ações do endpoint. A disponibilidade depende da capability atual, publisher vigente, identidade e validação final do servidor.</p>';
         if (!pkg.has_file) {
             body += '<p class="software-readonly-note">Anexe primeiro um instalador válido. O perfil deve ser vinculado ao hash e à revisão do binário atual.</p>';
         } else if (can('ConfigureProfile')) {
@@ -496,6 +514,213 @@
         }).catch(function (error) {
             showDrawer('Cadastro de instalador', 'Não foi possível abrir', '', '<p class="software-data-state" data-state="error">' + esc(error.message) + '</p>');
         });
+    }
+
+    function operationOptionsUrl(endpointId) {
+        return root.dataset.softwareOperationOptionsBase.replace('00000000-0000-0000-0000-000000000000', encodeURIComponent(endpointId));
+    }
+    function operationCreateUrl(packageId, endpointId) {
+        return root.dataset.softwareOperationCreateBase
+            .replace('00000000-0000-0000-0000-000000000000', encodeURIComponent(packageId))
+            .replace('11111111-1111-1111-1111-111111111111', encodeURIComponent(endpointId));
+    }
+    function operationLabel(value) {
+        return {install:'Instalar', update:'Atualizar', uninstall:'Desinstalar'}[value] || 'Operação';
+    }
+    function operationReasonLabel(value) {
+        return ({endpoint_identity_invalid:'identidade exige revisão', endpoint_offline:'endpoint offline/heartbeat antigo',
+            endpoint_job_conflict:'job ativo no endpoint', operation_not_configured:'operação ausente no perfil aprovado',
+            agent_capability_unconfirmed:'capability não confirmada', publisher_policy_not_current:'política de publishers não atual',
+            publisher_not_authorized_for_operation:'publisher sem grant para esta operação'}[value] || value || 'indisponível');
+    }
+    function selectedManualPackage() {
+        if (!operationOptions) return null;
+        var id = (root.querySelector('[data-operation-package]') || {}).value;
+        return (operationOptions.items || []).find(function (item) { return item.id === id; }) || null;
+    }
+    function refreshManualOperationPackages() {
+        var packageSelect = root.querySelector('[data-operation-package]');
+        var operationSelect = root.querySelector('[data-operation-kind]');
+        var profileSelect = root.querySelector('[data-operation-profile-select]');
+        var profileNode = root.querySelector('[data-operation-profile]');
+        var eligibilityNode = root.querySelector('[data-operation-eligibility]');
+        var submit = root.querySelector('[data-operation-submit]');
+        if (!packageSelect || !operationSelect) return;
+        var kind = operationSelect.value;
+        var previous = packageSelect.value;
+        var items = operationOptions ? operationOptions.items || [] : [];
+        var compatible = items.filter(function (item) { return item.operations && item.operations[kind] && item.operations[kind].available; });
+        packageSelect.innerHTML = '<option value="">' + (compatible.length ? 'Selecione um pacote compatível' : 'Nenhum pacote compatível com esta operação') + '</option>' +
+            compatible.map(function (item) { return '<option value="' + esc(item.id) + '">' + esc(item.friendly_name) + ' · ' + esc(String(item.package_type).toUpperCase()) + (item.version ? ' · v' + esc(item.version) : '') + '</option>'; }).join('');
+        if (compatible.some(function (item) { return item.id === previous; })) packageSelect.value = previous;
+        var selected = selectedManualPackage();
+        if (selected) {
+            var profileBinding = String(selected.profile_revision) + ':' + String(selected.profile_sha256);
+            profileSelect.innerHTML = '<option value="' + esc(profileBinding) + '">Revisão ' + esc(selected.profile_revision) + ' · SHA-256 ' + esc(selected.profile_sha256) + '</option>';
+            profileSelect.disabled = false;
+            profileSelect.value = profileBinding;
+            profileNode.textContent = 'Perfil aprovado rev. ' + selected.profile_revision + ' · SHA-256 ' + selected.profile_sha256 + ' · artefato rev. ' + selected.artifact_revision + ' · ' + selected.artifact_sha256;
+            eligibilityNode.textContent = 'Compatibilidade informativa confirmada para ' + operationLabel(kind) + '. O servidor revalidará todas as autorizações e a integridade ao confirmar.';
+            eligibilityNode.dataset.state = 'success';
+        } else {
+            profileSelect.innerHTML = '<option value="">Selecione um pacote aprovado</option>';
+            profileSelect.disabled = true;
+            profileNode.textContent = 'O perfil aprovado do pacote selecionado será usado como snapshot imutável.';
+            var blocked = items.map(function (item) {
+                var operation = item.operations && item.operations[kind];
+                return operation && !operation.available ? item.friendly_name + ': ' + operationReasonLabel(operation.reason) : '';
+            }).filter(Boolean);
+            eligibilityNode.textContent = blocked.length ? 'Pacotes não elegíveis: ' + blocked.join(' · ') : 'Selecione endpoint e operação para consultar compatibilidade.';
+            eligibilityNode.dataset.state = blocked.length ? 'warning' : 'info';
+        }
+        submit.disabled = !selected || root.dataset.manualOperationDispatchEnabled !== 'true';
+        if (root.dataset.manualOperationDispatchEnabled !== 'true') {
+            eligibilityNode.textContent = 'Despacho individual desabilitado por configuração; nenhuma operação pode ser criada.';
+            eligibilityNode.dataset.state = 'warning';
+        }
+    }
+    function loadManualOperationOptions(endpointId) {
+        operationOptions = null;
+        var identityNode = root.querySelector('[data-operation-endpoint-identity]');
+        var resultNode = root.querySelector('[data-operation-result]');
+        var submit = root.querySelector('[data-operation-submit]');
+        if (resultNode) resultNode.hidden = true;
+        submit.disabled = true;
+        operationRequestId = '';
+        if (!endpointId) { identityNode.textContent = 'Escolha o endpoint exato; hostname não é usado como identidade.'; refreshManualOperationPackages(); return Promise.resolve(); }
+        identityNode.textContent = 'Validando identidade, heartbeat e capabilities…';
+        return requestJson(operationOptionsUrl(endpointId)).then(function (payload) {
+            operationOptions = payload;
+            var endpoint = payload.endpoint || {};
+            identityNode.textContent = endpoint.hostname + ' · UUID ' + endpoint.id + ' · Machine ID ' + (endpoint.machine_id || 'ausente') +
+                (endpoint.online ? ' · Online' : ' · Offline') + (endpoint.identity_valid ? ' · identidade íntegra' : ' · identidade inválida') +
+                (endpoint.active_job ? ' · já existe job ativo' : '');
+            root.dataset.operationEndpointHostname = endpoint.hostname || '';
+            root.dataset.operationEndpointMachineId = endpoint.machine_id || '';
+            refreshManualOperationPackages();
+        }).catch(function (error) {
+            operationOptions = null;
+            identityNode.textContent = 'Não foi possível validar este endpoint: ' + error.message;
+            refreshManualOperationPackages();
+        });
+    }
+    function manualJobStatusLabel(status) {
+        return ({queued:'Na fila', sent:'Despachado ao agente', running:'Em execução', completed:'Concluído', failed:'Falhou',
+            timed_out:'Tempo esgotado', expired:'Expirado', cancelled:'Cancelado', canceled:'Cancelado', pending:'Pendente'}[status] || status || 'Aguardando estado');
+    }
+    function renderManualOperationResult(job, operation, packageName, endpointName) {
+        var node = root.querySelector('[data-operation-result]');
+        node.hidden = false;
+        node.replaceChildren();
+        var heading = document.createElement('h3');
+        heading.textContent = operationLabel(operation) + ' · ' + packageName + ' · ' + endpointName;
+        var status = document.createElement('p');
+        status.dataset.jobStatus = job.status || job.rawStatus || 'queued';
+        status.textContent = 'Estado real do job: ' + manualJobStatusLabel(job.status || job.rawStatus);
+        var id = document.createElement('p');
+        id.textContent = 'Job ' + (job.id || job.jobId || 'não informado');
+        node.append(heading, status, id);
+        if (job.progressMessage || job.progress_message) {
+            var progress = document.createElement('p'); progress.textContent = job.progressMessage || job.progress_message; node.append(progress);
+        }
+        if (job.result) { var result = document.createElement('p'); result.textContent = 'Resultado: ' + job.result; node.append(result); }
+        if (job.errorCode || job.error_code) { var error = document.createElement('p'); error.textContent = 'Código de erro: ' + (job.errorCode || job.error_code); node.append(error); }
+        if (job.exitCode != null || job.exit_code != null) { var exit = document.createElement('p'); exit.textContent = 'Exit code informado pelo agente: ' + (job.exitCode != null ? job.exitCode : job.exit_code); node.append(exit); }
+        var terminal = ['completed','failed','timed_out','expired','cancelled','canceled'].indexOf(job.rawStatus || job.status) >= 0;
+        var newOperation = root.querySelector('[data-operation-new]');
+        if (newOperation) newOperation.hidden = !terminal;
+    }
+    function pollManualSoftwareJob(endpointId, jobId, operation, packageName, endpointName, attempts) {
+        attempts = attempts || 0;
+        if (attempts >= 100) return;
+        window.setTimeout(function () {
+            requestJson(root.dataset.endpointDetailBase.replace('00000000-0000-0000-0000-000000000000', encodeURIComponent(endpointId)) + '?_=' + Date.now(), {cache:'no-store'}).then(function (payload) {
+                var jobs = Array.isArray(payload.jobs) ? payload.jobs : [];
+                var job = jobs.find(function (item) { return String(item.id) === String(jobId); });
+                if (!job) {
+                    if (attempts < 99) pollManualSoftwareJob(endpointId, jobId, operation, packageName, endpointName, attempts + 1);
+                    return;
+                }
+                renderManualOperationResult(job, operation, packageName, endpointName);
+                var state = job.rawStatus || job.status;
+                if (['completed','failed','timed_out','expired','cancelled','canceled'].indexOf(state) < 0 && attempts < 99) {
+                    pollManualSoftwareJob(endpointId, jobId, operation, packageName, endpointName, attempts + 1);
+                }
+            }).catch(function () {
+                var node = root.querySelector('[data-operation-result]');
+                if (attempts < 99) {
+                    var note = document.createElement('p'); note.textContent = 'Job criado. Consulta de estado temporariamente indisponível; nova tentativa automática em 3 segundos.'; node.append(note);
+                    pollManualSoftwareJob(endpointId, jobId, operation, packageName, endpointName, attempts + 1);
+                } else {
+                    var exhausted = document.createElement('p'); exhausted.textContent = 'Job criado, mas o estado continua indisponível. Reabra a Central de Software e consulte o histórico do endpoint.'; node.append(exhausted);
+                }
+            });
+        }, 3000);
+    }
+    function initManualOperations() {
+        var form = root.querySelector('[data-manual-operation-form]');
+        if (!form || manualOperationsInitialized) return;
+        manualOperationsInitialized = true;
+        var endpointSelect = form.querySelector('[data-operation-endpoint]');
+        var endpointQuery = form.querySelector('[data-operation-endpoint-query]');
+        var searchButton = form.querySelector('[data-operation-endpoint-search]');
+        function searchEndpoints() {
+            var url = root.dataset.softwareOperationEndpointsUrl + '?q=' + encodeURIComponent(endpointQuery.value || '') + '&page=1';
+            requestJson(url).then(function (payload) {
+                var retained = endpointSelect.value;
+                endpointSelect.innerHTML = '<option value="">Selecione um endpoint</option>' + (payload.items || []).map(function (item) {
+                    return '<option value="' + esc(item.id) + '">' + esc(item.hostname) + ' · ' + esc(item.machine_id || 'sem Machine ID') + ' · ' + esc(item.status) + '</option>';
+                }).join('');
+                if ((payload.items || []).some(function (item) { return item.id === retained; })) endpointSelect.value = retained;
+                else if (retained) loadManualOperationOptions('');
+            }).catch(function (error) { root.querySelector('[data-operation-eligibility]').textContent = error.message; });
+        }
+        searchButton.addEventListener('click', searchEndpoints);
+        endpointQuery.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); searchEndpoints(); } });
+        endpointSelect.addEventListener('change', function () { loadManualOperationOptions(endpointSelect.value); });
+        form.querySelector('[data-operation-kind]').addEventListener('change', function () { operationRequestId = ''; refreshManualOperationPackages(); });
+        form.querySelector('[data-operation-package]').addEventListener('change', function () { operationRequestId = ''; refreshManualOperationPackages(); });
+        form.querySelector('[data-operation-profile-select]').addEventListener('change', function () { operationRequestId = ''; });
+        form.querySelector('[data-operation-new]').addEventListener('click', function () {
+            operationRequestId = '';
+            form.querySelector('[data-operation-result]').hidden = true;
+            refreshManualOperationPackages();
+        });
+        form.addEventListener('submit', function (event) {
+            event.preventDefault();
+            var endpointId = endpointSelect.value;
+            var packageItem = selectedManualPackage();
+            var operation = form.querySelector('[data-operation-kind]').value;
+            var selectedProfile = form.querySelector('[data-operation-profile-select]').value;
+            if (!endpointId || !packageItem || !packageItem.operations[operation].available
+                    || selectedProfile !== String(packageItem.profile_revision) + ':' + String(packageItem.profile_sha256)) return;
+            var identity = operationOptions.endpoint;
+            var confirmation = 'Confirmar ' + operationLabel(operation).toLowerCase() + ' do pacote "' + packageItem.friendly_name + '" no endpoint "' + identity.hostname + '"?\n\nUUID: ' + identity.id + '\nMachine ID: ' + identity.machine_id + '\nPerfil aprovado: revisão ' + packageItem.profile_revision + ' · SHA-256 ' + packageItem.profile_sha256 + '\nArtefato: revisão ' + packageItem.artifact_revision + ' · SHA-256 ' + packageItem.artifact_sha256 + '\n\nO backend revalidará autorização e integridade. Esta confirmação não cria campanha.';
+            if (!window.confirm(confirmation)) return;
+            if (!operationRequestId) operationRequestId = window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(16).slice(2);
+            var submit = form.querySelector('[data-operation-submit]');
+            submit.disabled = true;
+            var result = form.querySelector('[data-operation-result]'); result.hidden = false; result.textContent = 'Enviando solicitação autorizada…';
+            requestJson(operationCreateUrl(packageItem.id, endpointId), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({request_id:operationRequestId, operation:operation})})
+                .then(function (created) {
+                    if (!created.job_id) throw new Error('A API não retornou um job persistido.');
+                    renderManualOperationResult({id:created.job_id, status:created.status || 'queued'}, operation, packageItem.friendly_name, identity.hostname);
+                    pollManualSoftwareJob(endpointId, created.job_id, operation, packageItem.friendly_name, identity.hostname, 0);
+                }).catch(function (error) {
+                    result.hidden = false; result.textContent = 'Nenhum job confirmado: ' + error.message;
+                    submit.disabled = false;
+                });
+        });
+        var initialEndpoint = new URLSearchParams(window.location.search).get('endpoint_id');
+        if (initialEndpoint) {
+            loadManualOperationOptions(initialEndpoint).then(function () {
+                var endpoint = operationOptions && operationOptions.endpoint;
+                if (!endpoint) return;
+                endpointSelect.innerHTML = '<option value="">Selecione um endpoint</option><option value="' + esc(endpoint.id) + '">' + esc(endpoint.hostname) + ' · ' + esc(endpoint.machine_id) + ' · ' + esc(endpoint.status) + '</option>';
+                endpointSelect.value = endpoint.id;
+                refreshManualOperationPackages();
+            });
+        } else searchEndpoints();
     }
 
     function setFormMessage(form, message, kind) {
@@ -734,6 +959,7 @@
             });
             if (activeTab === "uploads" && !packagesLoaded) loadPackages();
             if (activeTab === "publishers" && !publishersLoaded) loadPublishers();
+            if (activeTab === "operations") initManualOperations();
         });
     });
 
@@ -812,6 +1038,12 @@
     if (requestedTab) {
         var requestedButton = root.querySelector('[data-software-tab="' + CSS.escape(requestedTab) + '"]');
         if (requestedButton) requestedButton.click();
+    }
+    var requestedPackage = new URLSearchParams(window.location.search).get('package_id');
+    if (requestedPackage) {
+        var uploadTab = root.querySelector('[data-software-tab="uploads"]');
+        if (uploadTab) uploadTab.click();
+        loadPackages().then(function () { return showPackageDetails(requestedPackage); });
     }
     loadInventory();
 })();

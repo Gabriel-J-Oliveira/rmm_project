@@ -46,6 +46,8 @@ class LoginRequiredMiddleware:
         '/api/endpoints/',
         '/software/',
         '/api/software/packages/',
+        '/api/software/endpoints/',
+        '/api/software/operation-endpoints/',
     )
     AUTHENTICATED_API_PREFIXES = (
         '/api/software/packages/',

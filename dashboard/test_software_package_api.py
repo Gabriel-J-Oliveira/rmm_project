@@ -511,13 +511,15 @@ class SoftwarePackageApiTests(TransactionTestCase):
         return package
 
     def _endpoint_with_software_capability(self, capability=True):
+        from uuid import uuid4
         from django.utils import timezone
-        token = 'synthetic-software-agent-token'
+        token = 'synthetic-software-agent-token-' + uuid4().hex
+        machine_id = 'software-cap-machine-' + uuid4().hex
         endpoint = AgentMachine.objects.create(
-            hostname='SOFTWARE-CAP-TEST', machine_id='software-cap-machine-01', agent_token_hash=hash_agent_token(token),
+            hostname='SOFTWARE-CAP-TEST', machine_id=machine_id, agent_token_hash=hash_agent_token(token),
             status=AgentMachine.STATUS_ONLINE, last_seen_at=timezone.now(), agent_version='03c-a-test',
         )
-        capabilities = ['software_msi_install:1'] if capability else []
+        capabilities = ['software_msi_install:1', 'software_msi_update:1', 'software_msi_uninstall:1'] if capability else []
         InventorySnapshot.objects.create(
             machine=endpoint, hostname=endpoint.hostname, collected_at=timezone.now(), received_at=timezone.now(),
             raw_payload={'snapshot_source': 'heartbeat', 'machine_id': endpoint.machine_id,
@@ -620,6 +622,67 @@ class SoftwarePackageApiTests(TransactionTestCase):
         with override_settings(NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED=True):
             response = client.post(url, json.dumps(body), content_type='application/json')
         self.assertEqual(response.status_code, 202, response.content)
+
+    def test_operation_options_are_scoped_to_endpoint_and_capability_without_creating_jobs(self):
+        package = self._approved_profile_package()
+        endpoint = self._endpoint_with_software_capability()
+        url = reverse('api-software-operation-options', kwargs={'endpoint_id': endpoint.pk})
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.json()
+        self.assertEqual(data['endpoint']['id'], str(endpoint.pk))
+        self.assertEqual(data['endpoint']['machine_id'], endpoint.machine_id)
+        item = next(row for row in data['items'] if row['id'] == str(package.pk))
+        self.assertTrue(item['operations']['install']['available'])
+        self.assertTrue(item['operations']['uninstall']['available'])
+        self.assertFalse(item['operations']['update']['available'])
+        self.assertEqual(AgentJob.objects.count(), 0)
+
+        unsupported = self._endpoint_with_software_capability(capability=False)
+        unsupported_data = self.client.get(reverse('api-software-operation-options', kwargs={
+            'endpoint_id': unsupported.pk,
+        })).json()
+        unsupported_item = next(row for row in unsupported_data['items'] if row['id'] == str(package.pk))
+        self.assertFalse(unsupported_item['operations']['install']['available'])
+        self.assertEqual(unsupported_item['operations']['install']['reason'], 'agent_capability_unconfirmed')
+        self.assertEqual(AgentJob.objects.count(), 0)
+
+    def test_operation_options_require_operator_and_do_not_require_campaign_flag(self):
+        endpoint = self._endpoint_with_software_capability()
+        user = get_user_model().objects.create_user('software-options-homologated')
+        user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
+        client = Client()
+        client.force_login(user)
+        with override_settings(NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=False,
+                               NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=False):
+            response = client.get(reverse('api-software-operation-options', kwargs={'endpoint_id': endpoint.pk}))
+        self.assertEqual(response.status_code, 200, response.content)
+        denied = Client().get(reverse('api-software-operation-options', kwargs={'endpoint_id': endpoint.pk}))
+        self.assertIn(denied.status_code, (302, 403))
+
+    def test_manual_operation_endpoint_search_is_bounded_and_operator_scoped(self):
+        endpoint = self._endpoint_with_software_capability()
+        user = get_user_model().objects.create_user('software-endpoint-search')
+        user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
+        client = Client()
+        client.force_login(user)
+        response = client.get(reverse('api-software-operation-endpoints'), {'q': endpoint.machine_id})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual([item['id'] for item in response.json()['items']], [str(endpoint.pk)])
+        self.assertFalse(AgentJob.objects.exists())
+        denied = Client().get(reverse('api-software-operation-endpoints'))
+        self.assertIn(denied.status_code, (302, 403))
+
+    def test_package_details_drawer_metadata_is_readable_to_homologated_operator(self):
+        package = self._approved_profile_package()
+        user = get_user_model().objects.create_user('software-drawer-homologated')
+        user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
+        client = Client()
+        client.force_login(user)
+        response = client.get(reverse('software-package-detail', kwargs={'pk': package.pk}))
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['item']['id'], str(package.pk))
+        self.assertEqual(AgentJob.objects.count(), 0)
 
     def test_homologated_operator_can_run_manual_software_operation_and_revocation_is_rechecked(self):
         from uuid import uuid4

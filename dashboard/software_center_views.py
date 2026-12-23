@@ -42,7 +42,9 @@ def software_center(request):
         # authorization checked by software_operation_create. Do not expose an
         # enabled UI from the legacy per-operation permission alone; campaigns
         # retain their own execution permission and controls below.
-        'can_execute_software_operations': has_homologated_operations_access(request.user),
+        'can_execute_software_operations': bool(request.user.is_superuser
+            or has_homologated_operations_access(request.user)),
+        'software_operation_dispatch_enabled': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', False)),
         'software_campaigns_enabled': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED', False)),
         'software_campaign_dispatch_enabled': bool(getattr(settings, 'NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED', False)
             and getattr(settings, 'NIGHTOWL_SOFTWARE_OPERATION_DISPATCH_ENABLED', False)),
