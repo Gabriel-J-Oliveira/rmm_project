@@ -317,9 +317,12 @@ def software_package_create(request):
 @require_http_methods(['GET'])
 @never_cache
 def software_package_detail(request, pk):
-    denied = _check_permission(request, 'agents.view_softwarepackagerecord')
-    if denied:
-        return denied
+    # Operators authorized to run a homologated operation need the immutable
+    # package/profile metadata shown in the confirmation drawer. This does not
+    # grant binary download, editing, approval, or lifecycle permissions.
+    if not (_authorized(request, 'agents.view_softwarepackagerecord')
+            or _authorized(request, 'agents.execute_softwarepackageoperation')):
+        return _deny('agents.view_softwarepackagerecord')
     package = get_object_or_404(SoftwarePackageRecord.objects.select_related(
         'created_by', 'uploaded_by', 'last_modified_by', 'approved_by', 'revoked_by',
         'execution_profile_approved_by'), pk=pk)

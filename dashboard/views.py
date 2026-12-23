@@ -3322,6 +3322,10 @@ def endpoint_detail(request, pk):
     printer_user = request.user
     from config.authz import has_homologated_operations_access
     central_operator = has_homologated_operations_access(printer_user)
+    context['can_run_manual_software_operations'] = bool(
+        printer_user.is_authenticated and printer_user.is_active
+        and (printer_user.is_superuser or central_operator)
+    )
     context['can_view_printer_inventory'] = bool(
         printer_user.is_authenticated and printer_user.is_active
         and (central_operator or (is_nightowl_technical_user(printer_user)
