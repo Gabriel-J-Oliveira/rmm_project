@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import timedelta
 
 from django.core.exceptions import ImproperlyConfigured, PermissionDenied
+from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
 from django.http import FileResponse, JsonResponse
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_protect
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -18,13 +22,16 @@ from rest_framework.views import APIView
 from config.authz import has_homologated_operations_access
 from .audit import create_audit_event
 from .authentication import authenticate_agent_token
-from .models import AgentMachine, AuditEvent, SoftwarePackageRecord
+from .models import AgentJob, AgentMachine, AuditEvent, InventorySnapshot, SoftwarePackageRecord
 from .software_operation_contract import (
     SoftwareOperationBlocked,
     create_software_operation_job,
+    operation_capability,
     validate_software_operation_download,
     validate_software_operation_profile,
 )
+from .software_execution_profiles import package_operation_is_ready, package_profile_binding_matches
+from .software_publisher_policy import PublisherPolicyError, operation_policy_snapshot
 
 
 
@@ -81,6 +88,102 @@ def software_operation_create(request, package_id, endpoint_id):
         'created': created,
         'schema_version': 2,
     }, status=202 if created else 200))
+
+
+@require_GET
+@never_cache
+def software_operation_options(request, endpoint_id):
+    """Read-only, endpoint-scoped options. Job creation revalidates every gate."""
+    if not _operator_allowed(request.user):
+        return _no_store(JsonResponse({'error': 'forbidden'}, status=403))
+    endpoint = get_object_or_404(AgentMachine, pk=endpoint_id)
+    now = timezone.now()
+    heartbeat = InventorySnapshot.objects.filter(
+        machine=endpoint, raw_payload__snapshot_source='heartbeat',
+        received_at__gte=now - timedelta(minutes=15),
+    ).order_by('-received_at', '-created_at', '-pk').first()
+    raw = heartbeat.raw_payload if heartbeat and isinstance(heartbeat.raw_payload, dict) else {}
+    agent = raw.get('agent') if isinstance(raw.get('agent'), dict) else {}
+    raw_capabilities = agent.get('capabilities', [])
+    capabilities = {value for value in raw_capabilities if isinstance(value, str)} if isinstance(raw_capabilities, list) else set()
+    identity_ok = bool(endpoint.is_active and not endpoint.has_terminal_lifecycle and endpoint.machine_id
+                       and AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() == 1
+                       and raw.get('machine_id') == endpoint.machine_id
+                       and raw.get('agent_version') == endpoint.agent_version)
+    online = bool(endpoint.status == AgentMachine.STATUS_ONLINE and endpoint.last_seen_at
+                  and endpoint.last_seen_at >= now - timedelta(minutes=15))
+    active_job = AgentJob.objects.filter(endpoint=endpoint, status__in=(
+        AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING,
+    )).exists()
+    items = []
+    packages = SoftwarePackageRecord.objects.filter(
+        approval_status=SoftwarePackageRecord.STATUS_APPROVED,
+        artifact_key__gt='',
+    ).select_related('approved_by', 'execution_profile_approved_by').order_by('friendly_name', 'pk')
+    for package in packages:
+        operations = {}
+        for operation in ('install', 'update', 'uninstall'):
+            capability = operation_capability(package.package_type, operation)
+            reason = ''
+            if not identity_ok:
+                reason = 'endpoint_identity_invalid'
+            elif not online:
+                reason = 'endpoint_offline'
+            elif active_job:
+                reason = 'endpoint_job_conflict'
+            elif not package_profile_binding_matches(package) or not package_operation_is_ready(package, operation):
+                reason = 'operation_not_configured'
+            elif not capability or capability not in capabilities:
+                reason = 'agent_capability_unconfirmed'
+            else:
+                try:
+                    operation_policy_snapshot(endpoint, package.package_type, operation)
+                except (PublisherPolicyError, ValueError):
+                    reason = 'publisher_policy_not_current'
+            operations[operation] = {'available': not reason, 'reason': reason, 'capability': capability or ''}
+        items.append({
+            'id': str(package.pk), 'friendly_name': package.friendly_name,
+            'original_filename': package.original_filename, 'package_type': package.package_type,
+            'version': package.version or None, 'artifact_sha256': package.sha256,
+            'artifact_revision': package.artifact_revision,
+            'profile_revision': package.execution_profile_revision,
+            'profile_sha256': package.execution_profile_sha256,
+            'profile_status': package.execution_profile_status,
+            'operations': operations,
+        })
+    return _no_store(JsonResponse({
+        'endpoint': {'id': str(endpoint.pk), 'hostname': endpoint.hostname,
+                     'machine_id': endpoint.machine_id, 'status': endpoint.status,
+                     'identity_valid': identity_ok, 'online': online, 'active_job': active_job},
+        'publisher_policy': (agent.get('software_publisher_policy')
+                             if isinstance(agent.get('software_publisher_policy'), dict) else {}),
+        'items': items,
+    }))
+
+
+@require_GET
+@never_cache
+def software_operation_endpoints(request):
+    """Bounded, read-only endpoint search for the manual operation form."""
+    if not _operator_allowed(request.user):
+        return _no_store(JsonResponse({'error': 'forbidden'}, status=403))
+    query = str(request.GET.get('q', '')).strip()[:120]
+    try:
+        page_number = max(1, min(int(request.GET.get('page', '1')), 100000))
+    except (TypeError, ValueError):
+        return _no_store(JsonResponse({'error': 'invalid_page'}, status=400))
+    endpoints = AgentMachine.objects.filter(is_active=True).order_by('hostname', 'pk')
+    if query:
+        from django.db.models import Q
+        endpoints = endpoints.filter(Q(hostname__icontains=query) | Q(machine_id__icontains=query))
+    page = Paginator(endpoints.only('id', 'hostname', 'machine_id', 'status'), 50).get_page(page_number)
+    return _no_store(JsonResponse({
+        'items': [{'id': str(endpoint.pk), 'hostname': endpoint.hostname,
+                   'machine_id': endpoint.machine_id, 'status': endpoint.status}
+                  for endpoint in page.object_list],
+        'page': page.number, 'pages': page.paginator.num_pages,
+        'has_next': page.has_next(),
+    }))
 
 
 class AgentSoftwareOperationArtifactView(APIView):
