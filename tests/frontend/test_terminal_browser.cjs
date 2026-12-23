@@ -5,7 +5,9 @@ let phase='launch';
 (async()=>{
     const server=process.env.NIGHTOWL_TEST_SERVER;
     assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(server));
-    const browser=await launchChrome();
+    // The isolated Windows runner can stall a CDP response during cold Chrome startup;
+    // keep the real-browser test bounded without changing production behavior.
+    const browser=await launchChrome({commandTimeoutMs:45000});
     const cdp=browser.cdp;
     try {
         phase='chrome_target_create';

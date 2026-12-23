@@ -80,6 +80,7 @@ const quickActionsBody = source.slice(quickActionsStart, quickActionsEnd);
 assert(!quickActionsBody.includes("purge_agent"), "purge must not be exposed in quick actions");
 assert(source.includes('failed: "Falha"'), "failed jobs must render with the Falha badge");
 assert(source.includes('if (job.status === "failed") return job.errorMessage || result.error_message || result.message || "Falha no reparo do agente";'), "failed repair jobs must show the real error message");
+assert(source.includes('gpupdate terminou com código " + policyOutput.process_exit_code'), "non-zero GPUpdate exits must be visible in endpoint history");
 
 const renderJobItemMatch = source.match(/function renderJobItem\(job, isActive\) \{[\s\S]*?\n    \}/);
 assert(renderJobItemMatch, "renderJobItem body must be parsable");

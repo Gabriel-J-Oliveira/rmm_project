@@ -183,6 +183,9 @@ class AdministrativeActionTests(TestCase):
             'request_accepted': True, 'processing_confirmed': True, 'process_exit_code': 0,
             'scope': 'computer', 'completion_evidence': 'gpupdate_exit_code_zero'}
         validate_completion('gpupdate', {}, output)
+        nonzero = {**output, 'processing_confirmed': False, 'process_exit_code': 5,
+            'completion_evidence': 'gpupdate_nonzero_exit'}
+        validate_completion('gpupdate', {}, nonzero)
         for invalid in (
             {**output, 'process_exit_code': 1},
             {**output, 'scope': 'user'},

@@ -82,8 +82,24 @@
     }
 
     function jobResult(job) {
+        let nativeResult = job.resultJson || job.result || {};
+        if (typeof nativeResult === "string") {
+            try { nativeResult = JSON.parse(nativeResult); } catch (_) { nativeResult = {}; }
+        }
+        if (job.status === "failed" && nativeResult.error_code === "admin_native_outcome_unconfirmed" && nativeResult.native_diagnostic) {
+            const diagnostic = nativeResult.native_diagnostic;
+            const nativeCode = Number.isInteger(diagnostic.native_error_code) ? " (Win32 " + diagnostic.native_error_code + ")" : "";
+            return "Falha nativa na etapa " + String(diagnostic.stage || "desconhecida") + nativeCode;
+        }
         if (job.type === "operational_action" && job.payload && job.payload.action_id === "gpupdate" && job.status === "completed") {
-            return "Solicitação aceita; aplicação da política não confirmada";
+            let result = job.resultJson || job.result || {};
+            if (typeof result === "string") {
+                try { result = JSON.parse(result); } catch (_) { result = {}; }
+            }
+            const output = result.output || result;
+            return Number.isInteger(output.process_exit_code) && output.process_exit_code !== 0
+                ? "gpupdate terminou com código " + output.process_exit_code + "; aplicação da política não confirmada"
+                : "Solicitação aceita; aplicação da política não confirmada";
         }
         return job.result || "--";
     }
