@@ -893,9 +893,14 @@
     }
 
     function jobResultLabel(job) {
-        if (job.type === "operational_action" && job.payload && job.payload.action_id === "gpupdate" && job.status === "completed") return "Solicitação aceita; aplicação da política não confirmada";
-        if (job.progressMessage || job.progress_message) return job.progressMessage || job.progress_message;
         const result = job.resultJson || {};
+        if (job.type === "operational_action" && job.payload && job.payload.action_id === "gpupdate" && job.status === "completed") {
+            const policyOutput = result.output || result;
+            return policyOutput.processing_confirmed === true && policyOutput.scope === "computer"
+                ? "Processamento das políticas do computador concluído (gpupdate confirmou código 0)"
+                : "Solicitação aceita; aplicação da política não confirmada";
+        }
+        if (job.progressMessage || job.progress_message) return job.progressMessage || job.progress_message;
         if (job.type === "update_agent") {
             const updateStatus = result.update_status || (result.details && result.details.reason);
             const details = result.details || {};
@@ -1415,7 +1420,7 @@
             return item && item.display_in_quick_actions;
         });
         const diagnosticButtons = actions.filter(function (item) {
-            return item.category !== 'operations';
+            return item.category !== 'operations' && item.id !== 'windows_restart';
         }).map(function (item) {
             const available = asObject(item.availability);
             const button = actionButton(item.id, item.name, item.icon);
@@ -1429,10 +1434,17 @@
             const reason = available.reason || 'Ação indisponível para este operador ou endpoint';
             return '<div class="endpoint-action-availability"><button type="button" class="endpoint-quick-action-button" data-endpoint-action="' + escapeHtml(item.id) + '"' + (available.enabled ? '' : ' disabled title="' + escapeHtml(reason) + '"') + '><i data-lucide="' + escapeHtml(item.icon || 'circle') + '"></i><span>' + escapeHtml(item.name) + '</span></button>' + (available.enabled ? '' : '<small>' + escapeHtml(reason) + '</small>') + '</div>';
         });
+        const restartButtons = actions.filter(function (item) {
+            return item.id === 'windows_restart';
+        }).map(function (item) {
+            const available = asObject(item.availability);
+            const reason = available.reason || 'Ação indisponível para este operador ou endpoint';
+            return '<div class="endpoint-action-availability"><button type="button" class="endpoint-quick-action-button" data-endpoint-action="' + escapeHtml(item.id) + '"' + (available.enabled ? '' : ' disabled title="' + escapeHtml(reason) + '"') + '><i data-lucide="' + escapeHtml(item.icon || 'power') + '"></i><span>' + escapeHtml(item.name) + '</span></button>' + (available.enabled ? '' : '<small>' + escapeHtml(reason) + '</small>') + '</div>';
+        });
         return {
             core: renderTaskCategory("Diagnósticos", "stethoscope", diagnosticButtons, {id:"diagnostics",grid:"four"}) +
                 renderTaskCategory("Operações", "settings-2", operationalButtons, {id:"operations",grid:"three"}),
-            maintenance: renderTaskCategory("Manutenção do agente", "wrench", agentManagementButtons, {id:"maintenance",grid:"four"}),
+            maintenance: renderTaskCategory("Manutenção", "wrench", agentManagementButtons.concat(restartButtons), {id:"maintenance",grid:"four"}),
             critical: renderTaskCategory("Ações críticas", "shield-alert", lifecycleButtons, {id:"critical",grid:"two",danger:true})
         };
     }

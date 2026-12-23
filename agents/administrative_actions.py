@@ -16,6 +16,7 @@ PERMISSIONS = {
     'reset_local_password': 'reset_local_account_password',
 }
 SERVICES = frozenset(('start_service', 'stop_service', 'restart_service'))
+GPUPDATE_TIMEOUT_SECONDS = 600
 ACCOUNTS = frozenset(('create_local_user', 'set_local_user_enabled', 'reset_local_password'))
 PROTECTED_SERVICES = frozenset(name.casefold() for name in (
     'RpcSs', 'RpcEptMapper', 'DcomLaunch', 'SamSs', 'EventLog', 'WinDefend', 'Sense', 'WdNisSvc',
@@ -102,8 +103,12 @@ def validate_completion(action, params, output):
     if action in ACCOUNTS:
         raise ValueError('local_account_execution_blocked')
     common = {'schema_version', 'action_id', 'action_version', 'success'}
-    fields = {'service_name', 'state', 'changed'} if action in SERVICES else {'request_accepted', 'processing_confirmed'}
-    if (not isinstance(output, dict) or set(output) != common | fields
+    service_fields = {'service_name', 'state', 'changed'}
+    policy_fields = {'request_accepted', 'processing_confirmed'}
+    confirmed_policy_fields = policy_fields | {'process_exit_code', 'scope', 'completion_evidence'}
+    accepted_shapes = ((common | service_fields,) if action in SERVICES else
+                       (common | policy_fields, common | confirmed_policy_fields))
+    if (not isinstance(output, dict) or set(output) not in accepted_shapes
             or type(output['schema_version']) is not int or output['schema_version'] != 1
             or output['action_id'] != action or type(output['action_version']) is not int
             or output['action_version'] != 1 or output['success'] is not True):
@@ -112,5 +117,14 @@ def validate_completion(action, params, output):
         if (output['service_name'] != params['service_name'] or type(output['changed']) is not bool
                 or output['state'] != ('Stopped' if action == 'stop_service' else 'Running')):
             raise ValueError('invalid_service_confirmation')
-    elif output['request_accepted'] is not True or output['processing_confirmed'] is not False:
-        raise ValueError('invalid_policy_confirmation')
+    else:
+        if output['request_accepted'] is not True or type(output['processing_confirmed']) is not bool:
+            raise ValueError('invalid_policy_confirmation')
+        if set(output) == common | confirmed_policy_fields:
+            if (type(output['process_exit_code']) is not int or output['scope'] != 'computer'
+                    or output['completion_evidence'] not in {'gpupdate_exit_code_zero', 'gpupdate_nonzero_exit'}
+                    or output['processing_confirmed'] != (output['process_exit_code'] == 0)
+                    or output['processing_confirmed'] != (output['completion_evidence'] == 'gpupdate_exit_code_zero')):
+                raise ValueError('invalid_policy_confirmation')
+        elif output['processing_confirmed'] is not False:
+            raise ValueError('invalid_policy_confirmation')
