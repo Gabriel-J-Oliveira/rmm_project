@@ -82,6 +82,15 @@
     }
 
     function jobResult(job) {
+        let nativeResult = job.resultJson || job.result || {};
+        if (typeof nativeResult === "string") {
+            try { nativeResult = JSON.parse(nativeResult); } catch (_) { nativeResult = {}; }
+        }
+        if (job.status === "failed" && nativeResult.error_code === "admin_native_outcome_unconfirmed" && nativeResult.native_diagnostic) {
+            const diagnostic = nativeResult.native_diagnostic;
+            const nativeCode = Number.isInteger(diagnostic.native_error_code) ? " (Win32 " + diagnostic.native_error_code + ")" : "";
+            return "Falha nativa na etapa " + String(diagnostic.stage || "desconhecida") + nativeCode;
+        }
         if (job.type === "operational_action" && job.payload && job.payload.action_id === "gpupdate" && job.status === "completed") {
             let result = job.resultJson || job.result || {};
             if (typeof result === "string") {

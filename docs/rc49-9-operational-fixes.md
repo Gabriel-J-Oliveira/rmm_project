@@ -16,6 +16,20 @@ O agente recusava executáveis em `%WINDIR%` exceto a combinação literal `Spoo
 
 O executor usava `Process.WaitForExit()` sem o token do job, apesar do limite de job de 600 segundos e de `gpupdate.exe /wait:540`. O cancelamento/timeout podia deixar o processo ativo. Agora GPUpdate usa o executor de processo supervisionado, recebe o token, aguarda e encerra a árvore ao cancelar. Exit code 0 continua sendo evidência de processamento concluído; exit code não zero permanece `processing_confirmed=false`, preserva o número e `gpupdate_nonzero_exit`, e a interface mostra esse código. Nenhum GPUpdate real foi executado.
 
+## Resultados da homologação RC49.9
+
+O operador confirmou GPUpdate (código 0, processamento confirmado), flush DNS, inventário, Windows Update e `connectivity_dns` aprovados na CS-CVEL-0207. O job real de reinício do Spooler `c63213af-e061-44b4-bc17-72de51f5fceb` foi consultado em produção, sem alteração: está `failed`, endpoint `8f18e58b-9abb-4017-bfb1-2fe1bfb9528e`, machine ID `315b643d-6ae6-481e-9f53-5113f5e066cf`, agente RC49.9. O resultado persistido contém apenas `admin_native_outcome_unconfirmed`; não preserva exceção ou etapa nativa. Portanto não é possível afirmar retrospectivamente se falhou na consulta de proteção, validação de caminho, acesso ao serviço, dependências ou start/stop. A alteração acrescenta etapa fechada e código Win32 numérico quando disponível, sem gravar mensagem livre. O próximo teste no Windows real deverá revelar a primeira etapa que falha; nenhuma operação de serviço foi repetida nesta revisão.
+
+## Limpeza e reinicialização na interface
+
+A prévia do disk cleanup chegava como `final.result`, que não inclui o ID do `AgentJob`; a execução tentava ler `preview.job_id` e enviava um identificador vazio. A interface agora conserva separadamente o `created.job_id` retornado pelo POST da prévia e o usa no POST de execução. O teste visual remove o `job_id` artificial do resultado e confirma que a execução envia exatamente o ID retornado pela API. Um teste Django adicional cobre o POST real de execução, entrega do job ao agente de teste e recibo `completed` com a mesma prévia/digest.
+
+A reinicialização estava sendo renderizada em “Manutenção”, e também podia aparecer na lista genérica de ações. Foi movida para “Ações críticas”, mantendo confirmação explícita e a disponibilidade especializada já devolvida pelo catálogo, que valida `windows_restart:1`, elegibilidade do endpoint e autorização; não há allowlist individual nova.
+
+## E2E do Chrome
+
+O check `Windows .NET and terminal E2E` falhou em `Network.setCookie` com `cdp_timeout` durante a inicialização fria do Chrome; o log contém diagnósticos `chrome_not_found` apenas nos controles negativos intencionais. A configuração do Chrome para o teste principal estava presente e a comparação isolada passou. O timeout configurável do cliente CDP foi elevado para 45 s somente no smoke de terminal, mantendo o limite externo e sem alterar comportamento de produção. O check deve ser confirmado no novo HEAD.
+
 ## Validação
 
 - `dotnet run --project NightOwl.Agent.Windows.Tests -c Release`: passou.

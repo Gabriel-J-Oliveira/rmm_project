@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from django.contrib.auth import get_user_model
 from django.db import close_old_connections
-from django.test import TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
+from django.test import Client, TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.urls import reverse
 from django.utils import timezone
 
@@ -30,8 +30,9 @@ class DiskCleanupContractTests(TestCase):
         self.assertTrue(_invalid_timestamp('2026-01-01T00:00:00'))
 
     def setUp(self):
-        self.endpoint, _ = AgentMachine.create_with_token(
+        self.endpoint, token = AgentMachine.create_with_token(
             hostname='SYNTHETIC-CLEANUP', machine_id=str(uuid.uuid4()), last_seen_at=timezone.now())
+        self.agent_client = Client(HTTP_AUTHORIZATION='Bearer ' + token)
         self.endpoint.agent_version = 'synthetic-1'
         self.endpoint.save(update_fields=['agent_version'])
         self.user = get_user_model().objects.create_superuser('synthetic-cleanup', password='synthetic-only')
@@ -261,6 +262,44 @@ class DiskCleanupContractTests(TestCase):
         job = AgentJob.objects.exclude(pk=preview.pk).get()
         self.assertEqual(job.payload['parameters']['items'], output['items'])
         self.assertEqual(job.payload['parameters']['preview_job_id'], str(preview.pk))
+
+    @override_settings(NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
+        NIGHTOWL_DISK_CLEANUP_ENABLED=True, NIGHTOWL_DISK_CLEANUP_ALLOWED_ENDPOINT_IDS=[])
+    def test_execute_post_creates_and_completes_the_bound_job(self):
+        preview, row, preview_output = self.make_preview()
+        url = reverse('disk-cleanup', args=[self.endpoint.pk])
+        response = self.client.post(url, {'action': 'execute', 'request_id': str(uuid.uuid4()),
+            'preview_job_id': str(preview.pk), 'preview_sha256': preview_output['preview_sha256'],
+            'confirm_cleanup': True}, content_type='application/json')
+        self.assertEqual(response.status_code, 202, response.content)
+        job_id = response.json()['job_id']
+        job = AgentJob.objects.get(pk=job_id)
+        self.assertEqual(job.payload['parameters']['preview_job_id'], str(preview.pk))
+        delivered = self.agent_client.get(reverse('agent-jobs-pull'),
+            HTTP_X_NIGHTOWL_JOB_PROTOCOL='2').json()['jobs']
+        self.assertEqual([item['id'] for item in delivered], [str(job.pk)])
+
+        output = {'schema_version': 1, 'action_id': 'disk_cleanup', 'action_version': 1,
+            'mode': 'execute', 'machine_id': self.endpoint.machine_id, 'volume': 'C:',
+            'preview_sha256': preview_output['preview_sha256'], 'preview_job_id': str(preview.pk),
+            'items': [{**row, 'status': 'removed', 'reason': ''}], 'status': 'completed',
+            'execution_state': 'completed', 'confirm_cleanup': True,
+            'counts_by_category': {'windows_temp': 1}, 'eligible_count_by_category': {'windows_temp': 1},
+            'removed_bytes_by_category': {'windows_temp': row['size_bytes']}, 'skipped_by_reason': {},
+            'discovery_skipped_by_category_reason': {}, 'scan_limited': False,
+            'discovery_status': 'complete', 'category_status': {'windows_temp': 'eligible'},
+            'free_space_before_bytes': 1000, 'free_space_after_bytes': 1100,
+            'bytes_removed': row['size_bytes'], 'free_space_delta_bytes': 100,
+            'policy_condition': None}
+        result = {'job_id': str(job.pk), 'machine_id': self.endpoint.machine_id, 'status': 'completed',
+            'result_id': str(uuid.uuid4()), 'result': {'machine_id': self.endpoint.machine_id, 'output': output}}
+        completed = self.agent_client.post(reverse('agent-jobs-result'), result,
+            content_type='application/json', HTTP_IDEMPOTENCY_KEY=result['result_id'])
+        self.assertEqual(completed.status_code, 200, completed.content)
+        job.refresh_from_db()
+        self.assertEqual(job.status, AgentJob.STATUS_COMPLETED)
+        self.assertEqual(job.result['output']['preview_job_id'], str(preview.pk))
+        self.assertEqual(job.result['output']['status'], 'completed')
 
 
 @skipUnlessDBFeature('has_select_for_update')

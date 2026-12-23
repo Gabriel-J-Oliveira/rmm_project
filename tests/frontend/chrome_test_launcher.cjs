@@ -74,7 +74,7 @@ function countProfileProcesses(profile) {
     const script="@(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" -ErrorAction Stop | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:NIGHTOWL_DIAG_PROFILE) }).Count | ConvertTo-Json -Compress";
     try{return JSON.parse(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],{encoding:'utf8',timeout:8000,stdio:['ignore','pipe','ignore'],env:{...process.env,NIGHTOWL_DIAG_PROFILE:profile}}).trim());}catch{return null;}
 }
-async function launchChrome({missing=false}={}) {
+async function launchChrome({missing=false,commandTimeoutMs=20000}={}) {
     const profile=fs.mkdtempSync(path.join(os.tmpdir(),'nightowl-chrome-'));
     const resolved=fs.realpathSync(profile),temp=fs.realpathSync(os.tmpdir());
     if(path.dirname(resolved)!==temp || !path.basename(resolved).startsWith('nightowl-chrome-')) throw new Error('profile_invalid');
@@ -121,7 +121,7 @@ async function launchChrome({missing=false}={}) {
         const {port,endpoint}=portInfo;
         result.phase='cdp_connect';const ws=new WebSocket(`ws://127.0.0.1:${port}${endpoint}`);
         await new Promise((resolve,reject)=>{ws.addEventListener('open',resolve,{once:true});ws.addEventListener('error',()=>reject(new Error('cdp_connect_failed')),{once:true});});
-        cdp=new CDP(ws);
+        cdp=new CDP(ws,{commandTimeoutMs});
         const rows=execFileSync('netstat.exe',['-ano','-p','tcp'],{encoding:'utf8',timeout:5000,stdio:['ignore','pipe','ignore']});
         const owned=rows.split(/\r?\n/).some(row=>{const m=row.trim().match(/^TCP\s+127\.0\.0\.1:(\d+)\s+\S+\s+(?:LISTENING|ESTABLISHED)\s+(\d+)$/i);return m && m[1]===port && Number(m[2])===chrome.pid;});
         if(!owned) throw new Error('cdp_process_mismatch');

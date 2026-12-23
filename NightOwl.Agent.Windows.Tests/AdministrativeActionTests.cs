@@ -1,4 +1,5 @@
 using System.Net;
+using System.ComponentModel;
 using System.ServiceProcess;
 using System.Text;
 using System.Text.Json;
@@ -35,6 +36,18 @@ internal static class AdministrativeActionTests
         Directory.CreateDirectory(root);
         try
         {
+            var nativeFailure = AdministrativeNativeFailure.From("start_request", new Win32Exception(5));
+            Check(nativeFailure.Message == "admin_native_outcome_unconfirmed" && nativeFailure.Stage == "start_request" &&
+                nativeFailure.FailureCode == "win32_failure" && nativeFailure.NativeErrorCode == 5,
+                "Native service failure must retain only a whitelisted stage and numeric Win32 code.");
+            var wrappedNativeFailure = AdministrativeNativeFailure.From("start_request",
+                new InvalidOperationException("sanitized wrapper", new Win32Exception(1060)));
+            Check(wrappedNativeFailure.FailureCode == "win32_failure" && wrappedNativeFailure.NativeErrorCode == 1060,
+                "Win32 details from a sanitized wrapper must remain available for native diagnosis.");
+            var unsafeNativeFailure = AdministrativeNativeFailure.From("C:\\secret\\token", new Exception("sensitive message"));
+            Check(unsafeNativeFailure.Stage == "native_operation" && unsafeNativeFailure.FailureCode == "native_operation_failed" &&
+                unsafeNativeFailure.NativeErrorCode is null && !unsafeNativeFailure.ToString().Contains("sensitive message"),
+                "Native diagnostics must not preserve arbitrary stages or exception text.");
             AgentConfig config = Config(root);
             JobExecutionPolicy policy = new(new JobStore(config.JobsPath));
             Check(policy.Prepare(config, Job()).ShouldExecute && policy.Prepare(config, Job("gpupdate")).ShouldExecute,

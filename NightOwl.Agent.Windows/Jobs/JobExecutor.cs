@@ -263,6 +263,32 @@ public sealed class JobExecutor
                 CancellationToken.None, "warning");
             return failed;
         }
+        catch (AdministrativeNativeFailure ex)
+        {
+            stopwatch.Stop();
+            const string errorCode = "admin_native_outcome_unconfirmed";
+            JobExecutionResult failed = BuildFailure(config, job, started, stopwatch, JobFinalStatuses.Failed,
+                JobErrorCodes.JobExecutionFailed, errorCode, errorCode);
+            failed.Result = new
+            {
+                type = job.Type,
+                error_code = errorCode,
+                error_message = errorCode,
+                agent_version = config.AgentVersion,
+                machine_id = config.MachineId,
+                native_diagnostic = new
+                {
+                    stage = ex.Stage,
+                    code = ex.FailureCode,
+                    native_error_code = ex.NativeErrorCode
+                }
+            };
+            _policy.MarkFinal(config, job, failed, JobErrorCodes.JobExecutionFailed);
+            await _logger.LogAsync("job.failed", "Administrative native action outcome was unconfirmed.",
+                new { job_id = job.Id, diagnostic_stage = ex.Stage, diagnostic_code = ex.FailureCode,
+                    native_error_code = ex.NativeErrorCode }, CancellationToken.None, "warning");
+            return failed;
+        }
         catch (Exception ex)
         {
             stopwatch.Stop();
