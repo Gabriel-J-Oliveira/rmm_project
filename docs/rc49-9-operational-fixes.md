@@ -30,6 +30,8 @@ A reinicialização estava sendo renderizada em “Manutenção”, e também po
 
 O check `Windows .NET and terminal E2E` falhou em `Network.setCookie` com `cdp_timeout` durante a inicialização fria do Chrome; o log contém diagnósticos `chrome_not_found` apenas nos controles negativos intencionais. A configuração do Chrome para o teste principal estava presente e a comparação isolada passou. O timeout configurável do cliente CDP foi elevado para 45 s somente no smoke de terminal, mantendo o limite externo e sem alterar comportamento de produção. O check deve ser confirmado no novo HEAD.
 
+Na rodada seguinte, o E2E Windows/terminal passou. Os dois gates restantes de Enrollment Identity falharam porque testes estáticos ainda esperavam o botão de reboot na categoria Manutenção e o payload de `operationalActions` anterior ao catálogo nativo. As expectativas foram alinhadas à renderização atual em Ações críticas e ao contrato `nativeActions`; ambas as regressões passaram localmente.
+
 ## Validação
 
 - `dotnet run --project NightOwl.Agent.Windows.Tests -c Release`: passou.

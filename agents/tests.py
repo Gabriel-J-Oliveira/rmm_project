@@ -1653,7 +1653,7 @@ class AgentOperationalJobProgressTests(TestCase):
         js_path = settings.BASE_DIR / 'static' / 'js' / 'endpoint_detail.js'
         text = js_path.read_text(encoding='utf-8')
         self.assertIn("item.id === 'windows_restart'", text)
-        self.assertIn('agentManagementButtons.concat(restartButtons)', text)
+        self.assertIn('lifecycleButtons.concat(restartButtons)', text)
         self.assertIn('processing_confirmed === true && policyOutput.scope === "computer"', text)
 
     def test_waiting_health_check_stale_after_five_minutes(self):
