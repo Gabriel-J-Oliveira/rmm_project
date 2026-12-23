@@ -68,12 +68,24 @@
 
     function renderGate() {
         openButton.disabled = !(gate && gate.can_preview);
-        openButton.title = openButton.disabled ? ((gate && gate.reason) || "disk_cleanup_forbidden") : "Pré-visualizar limpeza permitida neste endpoint";
+        const reasons = {
+            action_capability_unconfirmed: "O agente ainda não confirmou a capacidade de limpeza de disco.",
+            disk_cleanup_forbidden: "Seu usuário não tem autorização para consultar a limpeza de disco.",
+            endpoint_not_found: "O endpoint não foi encontrado.",
+            disk_cleanup_disabled: "A limpeza de disco está desabilitada no backend."
+        };
+        const reason = gate && gate.reason;
+        openButton.title = openButton.disabled
+            ? (reasons[reason] || (reason ? "Disponibilidade da limpeza não confirmada (" + reason + ")." : "Não foi possível confirmar a disponibilidade da limpeza de disco."))
+            : "Pré-visualizar limpeza permitida neste endpoint";
     }
 
     async function loadGate() {
         try { gate = await request(apiUrl()); renderGate(); }
-        catch (_) { gate = null; renderGate(); }
+        catch (error) {
+            gate = { can_preview: false, reason: error && error.message ? error.message : "availability_check_failed" };
+            renderGate();
+        }
     }
 
     function selectionForm() {

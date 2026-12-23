@@ -22,6 +22,8 @@ let requestsForDiagnostics = null;
         configuration:{schema_version:2, connection:{type:'shared_unc', scope:'machine', path:'\\\\print.invalid\\FollowMe'},
             driver:{strategy:'server_managed'}}};
     let reconciliationRequired = false;
+    let operationsAvailable = true;
+    let availabilityReason = '';
     const browser = await chromium.launch({headless:true, executablePath:chromePath});
     try {
         const context = await browser.newContext({viewport:{width:1440,height:1000}});
@@ -39,7 +41,7 @@ let requestsForDiagnostics = null;
             if (request.method() === 'GET' && url.pathname === apiPath) {
                 requests.get++;
                 return route.fulfill({status:200, contentType:'application/json', body:JSON.stringify({
-                    available:true, reason_code:'', machine_id:machineId, reconciliation_required:reconciliationRequired,
+                    available:operationsAvailable, reason_code:availabilityReason, machine_id:machineId, reconciliation_required:reconciliationRequired,
                     reconciliation_verify_allowed:true,
                     profiles:[profile], history:[]
                 })});
@@ -112,7 +114,23 @@ let requestsForDiagnostics = null;
         assert.equal(await action.isDisabled(), true,
             'A conflict receipt must allow read-only verification but block another mutation.');
         assert.equal(requests.post, 1, 'Changing the operation selector must never create a job.');
+
         reconciliationRequired = false;
+        operationsAvailable = false;
+        availabilityReason = 'printer_operation_capability_unconfirmed';
+        await page.reload();
+        await page.locator('[data-endpoint-tab="inventory"]').click();
+        await root.waitFor({state:'visible'});
+        const unavailableOperation = root.locator('[data-printer-operation]');
+        await unavailableOperation.selectOption('install');
+        assert.equal(await root.locator('[data-printer-operate]').isDisabled(), true,
+            'Changing the operation must not override a backend availability denial.');
+        assert((await root.locator('[data-printer-operation-status]').innerText()).includes('não anunciou o executor'),
+            'The exact capability blocker must remain visible after changing operation.');
+        assert.equal(requests.post, 1, 'Availability changes and selector updates must not enqueue another job.');
+        reconciliationRequired = false;
+        operationsAvailable = true;
+        availabilityReason = '';
         await page.reload();
         await page.locator('[data-endpoint-tab="inventory"]').click();
         await root.waitFor({state:'visible'});
