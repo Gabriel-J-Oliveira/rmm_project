@@ -384,8 +384,16 @@ function encodeMsiTableStreamName(name) {
         if (await page.locator('[data-software-tab="operations"]').count()) {
             const endpointId = process.env.NIGHTOWL_E2E_PRINTER_ENDPOINT;
             assert.match(endpointId || '', /^[0-9a-f-]{36}$/i, 'The browser fixture provides one isolated endpoint UUID');
+            const duplicateHostnameEndpointId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
             const packageId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
             const jobIds = new Map();
+            let raceMode = false;
+            let releaseDelayedOptions;
+            const delayedOptions = new Promise(resolve => { releaseDelayedOptions = resolve; });
+            let markDelayedEndpointRequestStarted;
+            const delayedEndpointRequestStarted = new Promise(resolve => { markDelayedEndpointRequestStarted = resolve; });
+            let markDelayedResponseFinished;
+            const delayedResponseFinished = new Promise(resolve => { markDelayedResponseFinished = resolve; });
             await page.route('**/api/software/endpoints/' + endpointId + '/operation-options/', route => route.fulfill({
                 status: 200, contentType: 'application/json', body: JSON.stringify({
                     endpoint: {id: endpointId, hostname: 'LAB-SOFTWARE-MANUAL', machine_id: 'lab-manual-machine-01', status: 'online', identity_valid: true, online: true, active_job: false},
@@ -395,13 +403,22 @@ function encodeMsiTableStreamName(name) {
                         operations: {install: {available: true}, update: {available: true}, uninstall: {available: true}}}]
                 })
             }));
-            await page.route('**/api/software/packages/' + packageId + '/operations/' + endpointId + '/', async route => {
+            await page.route('**/api/software/endpoints/' + duplicateHostnameEndpointId + '/operation-options/', async route => {
+                await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({
+                    endpoint: {id: duplicateHostnameEndpointId, hostname: 'LAB-SOFTWARE-MANUAL', machine_id: 'lab-manual-machine-02', status: 'online', identity_valid: true, online: true, active_job: false},
+                    publisher_policy: {state: 'current', sequence: 1},
+                    items: [{id: packageId, friendly_name: 'Synthetic Approved MSI', package_type: 'msi', version: '1.0.0',
+                        artifact_sha256: 'a'.repeat(64), artifact_revision: 2, profile_revision: 3, profile_sha256: 'b'.repeat(64),
+                        operations: {install: {available: true}, update: {available: true}, uninstall: {available: true}}}]
+                })});
+            });
+            await page.route('**/api/software/packages/' + packageId + '/operations/*/', async route => {
                 const operation = route.request().postDataJSON().operation;
                 const jobId = 'cccccccc-cccc-4ccc-8ccc-' + ({install:'000000000001', update:'000000000002', uninstall:'000000000003'}[operation]);
                 jobIds.set(operation, jobId);
                 await route.fulfill({status: 202, contentType: 'application/json', body: JSON.stringify({job_id: jobId, operation_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', status: 'queued', created: true})});
             });
-            await page.route(url => url.pathname === '/api/endpoints/' + endpointId + '/', async route => {
+            await page.route(url => url.pathname.startsWith('/api/endpoints/'), async route => {
                 const job = Array.from(jobIds.entries()).at(-1);
                 await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({jobs: job ? [{id: job[1], status: 'completed', rawStatus: 'completed', progressMessage: 'Evidência do executor recebida', result: 'Estado instalado confirmado pelo agente', exitCode: 0}] : []})});
             });
@@ -419,6 +436,40 @@ function encodeMsiTableStreamName(name) {
             await manualTab.waitFor();
             await page.getByRole('heading', {name: 'Operação manual de software'}).waitFor();
             const manualForm = page.locator('[data-manual-operation-form]');
+            const endpointSelect = manualForm.locator('[data-operation-endpoint]');
+            await endpointSelect.locator('option').evaluateAll((options, id) => {
+                const option = document.createElement('option');
+                option.value = id;
+                option.textContent = 'LAB-SOFTWARE-MANUAL · lab-manual-machine-02 · online';
+                options[0].parentElement.append(option);
+            }, duplicateHostnameEndpointId);
+            await page.unroute('**/api/software/endpoints/' + endpointId + '/operation-options/');
+            await page.route('**/api/software/endpoints/' + endpointId + '/operation-options/', async route => {
+                const delayed = raceMode;
+                if (raceMode) {
+                    markDelayedEndpointRequestStarted();
+                    await delayedOptions;
+                }
+                await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({
+                    endpoint: {id: endpointId, hostname: 'LAB-SOFTWARE-MANUAL', machine_id: 'lab-manual-machine-01', status: 'online', identity_valid: true, online: true, active_job: false},
+                    publisher_policy: {state: 'current', sequence: 1},
+                    items: [{id: packageId, friendly_name: 'Synthetic Approved MSI', package_type: 'msi', version: '1.0.0',
+                        artifact_sha256: 'a'.repeat(64), artifact_revision: 2, profile_revision: 3, profile_sha256: 'b'.repeat(64),
+                        operations: {install: {available: true}, update: {available: true}, uninstall: {available: true}}}]
+                })});
+                if (delayed) markDelayedResponseFinished();
+            });
+            raceMode = true;
+            await endpointSelect.selectOption(endpointId);
+            await delayedEndpointRequestStarted;
+            await endpointSelect.selectOption(duplicateHostnameEndpointId);
+            await page.getByText(new RegExp('UUID ' + duplicateHostnameEndpointId)).waitFor();
+            releaseDelayedOptions();
+            await delayedResponseFinished;
+            assert.equal(await endpointSelect.inputValue(), duplicateHostnameEndpointId,
+                'A delayed response for an older UUID cannot replace the selected endpoint');
+            assert.match(await manualForm.locator('[data-operation-endpoint-identity]').innerText(), new RegExp(duplicateHostnameEndpointId));
+            raceMode = false;
             await page.waitForFunction(expectedPackageId => {
                 const options = Array.from(document.querySelectorAll('[data-operation-package] option'));
                 return options.some(option => option.value === expectedPackageId);
@@ -427,11 +478,12 @@ function encodeMsiTableStreamName(name) {
             await manualForm.locator('[data-operation-profile-select]').selectOption('3:' + 'b'.repeat(64));
             assert.match(await manualForm.locator('[data-operation-profile]').innerText(), /Perfil aprovado rev\. 3/);
             await page.screenshot({path: path.join(out, 'software-manual-operation-desktop.png'), fullPage: true});
-            page.on('dialog', dialog => dialog.accept());
+            const confirmationMessages = [];
+            page.on('dialog', async dialog => { confirmationMessages.push(dialog.message()); await dialog.accept(); });
             for (const operation of ['install', 'update', 'uninstall']) {
                 await manualForm.locator('[data-operation-kind]').selectOption(operation);
                 await manualForm.locator('[data-operation-package]').selectOption(packageId);
-                const operationResponse = page.waitForResponse(response => response.url().includes('/api/software/packages/' + packageId + '/operations/' + endpointId + '/') && response.request().method() === 'POST');
+                const operationResponse = page.waitForResponse(response => response.url().includes('/api/software/packages/' + packageId + '/operations/' + duplicateHostnameEndpointId + '/') && response.request().method() === 'POST');
                 await manualForm.locator('[data-operation-submit]').click();
                 assert.equal((await operationResponse).status(), 202, operation + ' uses the existing authenticated manual operation API');
                 await manualForm.locator('[data-job-status="completed"]').waitFor();
@@ -439,6 +491,9 @@ function encodeMsiTableStreamName(name) {
                 await manualForm.locator('[data-operation-new]').waitFor();
                 if (operation !== 'uninstall') await manualForm.locator('[data-operation-new]').click();
             }
+            assert.equal(confirmationMessages.length, 3);
+            assert.ok(confirmationMessages.every(message => message.includes('UUID: ' + duplicateHostnameEndpointId)),
+                'Each confirmation names the exact UUID used by the POST, even when hostnames duplicate');
             const mobileOperationColumns = await manualForm.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length);
             await page.setViewportSize({width: 390, height: 844});
             assert.equal(await manualForm.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length), 1,

@@ -23,6 +23,7 @@
     var operationOptions = null;
     var operationRequestId = '';
     var manualOperationsInitialized = false;
+    var operationOptionsRequestSequence = 0;
 
     function esc(value) {
         return String(value == null ? "" : value).replace(/[&<>"']/g, function (char) {
@@ -580,6 +581,8 @@
         }
     }
     function loadManualOperationOptions(endpointId) {
+        var requestSequence = ++operationOptionsRequestSequence;
+        var requestedEndpointId = String(endpointId || '');
         operationOptions = null;
         var identityNode = root.querySelector('[data-operation-endpoint-identity]');
         var resultNode = root.querySelector('[data-operation-result]');
@@ -587,9 +590,10 @@
         if (resultNode) resultNode.hidden = true;
         submit.disabled = true;
         operationRequestId = '';
-        if (!endpointId) { identityNode.textContent = 'Escolha o endpoint exato; hostname não é usado como identidade.'; refreshManualOperationPackages(); return Promise.resolve(); }
+        if (!requestedEndpointId) { identityNode.textContent = 'Escolha o endpoint exato; hostname não é usado como identidade.'; refreshManualOperationPackages(); return Promise.resolve(); }
         identityNode.textContent = 'Validando identidade, heartbeat e capabilities…';
-        return requestJson(operationOptionsUrl(endpointId)).then(function (payload) {
+        return requestJson(operationOptionsUrl(requestedEndpointId)).then(function (payload) {
+            if (requestSequence !== operationOptionsRequestSequence || String(payload.endpoint && payload.endpoint.id) !== requestedEndpointId) return;
             operationOptions = payload;
             var endpoint = payload.endpoint || {};
             identityNode.textContent = endpoint.hostname + ' · UUID ' + endpoint.id + ' · Machine ID ' + (endpoint.machine_id || 'ausente') +
@@ -599,6 +603,7 @@
             root.dataset.operationEndpointMachineId = endpoint.machine_id || '';
             refreshManualOperationPackages();
         }).catch(function (error) {
+            if (requestSequence !== operationOptionsRequestSequence) return;
             operationOptions = null;
             identityNode.textContent = 'Não foi possível validar este endpoint: ' + error.message;
             refreshManualOperationPackages();
@@ -693,15 +698,17 @@
             var operation = form.querySelector('[data-operation-kind]').value;
             var selectedProfile = form.querySelector('[data-operation-profile-select]').value;
             if (!endpointId || !packageItem || !packageItem.operations[operation].available
+                    || !operationOptions || String(operationOptions.endpoint.id) !== String(endpointId)
                     || selectedProfile !== String(packageItem.profile_revision) + ':' + String(packageItem.profile_sha256)) return;
             var identity = operationOptions.endpoint;
+            var confirmedEndpointId = String(identity.id);
             var confirmation = 'Confirmar ' + operationLabel(operation).toLowerCase() + ' do pacote "' + packageItem.friendly_name + '" no endpoint "' + identity.hostname + '"?\n\nUUID: ' + identity.id + '\nMachine ID: ' + identity.machine_id + '\nPerfil aprovado: revisão ' + packageItem.profile_revision + ' · SHA-256 ' + packageItem.profile_sha256 + '\nArtefato: revisão ' + packageItem.artifact_revision + ' · SHA-256 ' + packageItem.artifact_sha256 + '\n\nO backend revalidará autorização e integridade. Esta confirmação não cria campanha.';
             if (!window.confirm(confirmation)) return;
             if (!operationRequestId) operationRequestId = window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(16).slice(2);
             var submit = form.querySelector('[data-operation-submit]');
             submit.disabled = true;
             var result = form.querySelector('[data-operation-result]'); result.hidden = false; result.textContent = 'Enviando solicitação autorizada…';
-            requestJson(operationCreateUrl(packageItem.id, endpointId), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({request_id:operationRequestId, operation:operation})})
+            requestJson(operationCreateUrl(packageItem.id, confirmedEndpointId), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({request_id:operationRequestId, operation:operation})})
                 .then(function (created) {
                     if (!created.job_id) throw new Error('A API não retornou um job persistido.');
                     renderManualOperationResult({id:created.job_id, status:created.status || 'queued'}, operation, packageItem.friendly_name, identity.hostname);
