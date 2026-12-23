@@ -371,8 +371,20 @@ try { foreach ($path in @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Servi
 
         IReadOnlyList<Dictionary<string, object?>> availableUpdates;
         string availableUpdatesError = "";
+        Dictionary<string, object?>? availableUpdatesErrorDetails = null;
         try { availableUpdates = NightOwl.Agent.Windows.Jobs.WindowsUpdateAgent.QueryAvailable(machineId); }
-        catch { availableUpdates = Array.Empty<Dictionary<string, object?>>(); availableUpdatesError = "windows_update_source_unavailable"; }
+        catch (NightOwl.Agent.Windows.Jobs.WindowsUpdateAgent.WindowsUpdateScanException exception)
+        {
+            availableUpdates = Array.Empty<Dictionary<string, object?>>();
+            availableUpdatesError = "windows_update_source_unavailable";
+            availableUpdatesErrorDetails = NightOwl.Agent.Windows.Jobs.WindowsUpdateAgent.BuildScanFailureEvidence(exception);
+        }
+        catch
+        {
+            availableUpdates = Array.Empty<Dictionary<string, object?>>();
+            availableUpdatesError = "windows_update_source_unavailable";
+            availableUpdatesErrorDetails = new Dictionary<string, object?> { ["stage"] = "unknown" };
+        }
         return new Dictionary<string, object?>
         {
             ["status"] = "partial",
@@ -386,6 +398,7 @@ try { foreach ($path in @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Servi
             ["pending_updates_count"] = updateInfo.GetValueOrDefault("pending_updates_count"),
             ["available_updates"] = availableUpdates,
             ["available_updates_error"] = availableUpdatesError,
+            ["available_updates_error_details"] = availableUpdatesErrorDetails,
             ["pending_updates_error"] = updateInfo.GetValueOrDefault("pending_updates_error"),
             ["installed_hotfixes"] = hotfixes.Take(80).ToList(),
             ["installed_hotfix_count"] = hotfixes.Count,

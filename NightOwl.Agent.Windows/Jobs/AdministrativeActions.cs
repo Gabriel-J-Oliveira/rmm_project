@@ -105,6 +105,7 @@ public sealed class AdministrativeActions
 
 internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionNative
 {
+    private static readonly string[] ComputerPolicyRefreshArguments = { "/target:computer", "/force", "/wait:540" };
     public bool IsAdministrator
     {
         get { using WindowsIdentity identity = WindowsIdentity.GetCurrent(); return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator); }
@@ -112,7 +113,7 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
     internal static ProcessStartInfo CreateComputerPolicyRefreshStartInfo() => new()
     {
         FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "gpupdate.exe"),
-        Arguments = "/target:computer /force /wait:540",
+        Arguments = string.Join(" ", ComputerPolicyRefreshArguments),
         UseShellExecute = false,
         CreateNoWindow = true,
         RedirectStandardOutput = false,
@@ -122,11 +123,11 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
 
     public ComputerPolicyRefreshOutcome RefreshComputerPolicy(CancellationToken ct)
     {
-        ct.ThrowIfCancellationRequested();
-        using Process process = new() { StartInfo = CreateComputerPolicyRefreshStartInfo() };
-        if (!process.Start()) throw new InvalidOperationException("gpupdate_process_start_failed");
-        process.WaitForExit();
-        int exitCode = process.ExitCode;
+        ProcessStartInfo startInfo = CreateComputerPolicyRefreshStartInfo();
+        string executable = startInfo.FileName;
+        OwnedProcess.Capture capture = OwnedProcess.CaptureAsync(executable, ComputerPolicyRefreshArguments, "", 32768, ct)
+            .GetAwaiter().GetResult();
+        int exitCode = capture.ExitCode;
         bool completed = exitCode == 0;
         return new(true, completed, exitCode, "computer",
             completed ? "gpupdate_exit_code_zero" : "gpupdate_nonzero_exit");
@@ -137,7 +138,7 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
         if (!AdministrativeActions.SafeService(name)) throw new InvalidOperationException();
         using ServiceController service = new(name, ".");
         if (!service.ServiceName.Equals(name, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException();
-        // No drivers, shared Windows hosts, protected launches, Windows binaries or command wrappers.
+        // Windows System32 own-process services are allowed; protected service names and launch modes remain blocked.
         if (!QueryServiceConfig2(service.ServiceHandle.DangerousGetHandle(), 12, out uint protection, 4, out _))
             throw new InvalidOperationException();
         using RegistryKey? key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + name);
@@ -167,17 +168,17 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
     }
     internal static void ValidateResource(string serviceName, ServiceType type, uint protection, string image)
     {
-        if (type != ServiceType.Win32OwnProcess || protection != 0) throw new InvalidOperationException();
+        if (!AdministrativeActions.SafeService(serviceName) || type != ServiceType.Win32OwnProcess || protection != 0)
+            throw new InvalidOperationException();
         if (image.StartsWith('"') && image.EndsWith('"')) image = image[1..^1];
         else if (image.Any(char.IsWhiteSpace)) throw new InvalidOperationException();
         if (!Path.IsPathFullyQualified(image) || !Regex.IsMatch(image, @"\A[A-Za-z]:\\") || image.Contains('"') || image.Contains('%') || !image.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException();
         string path = Path.GetFullPath(image), windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\');
         if (new DriveInfo(Path.GetPathRoot(path)!).DriveType != DriveType.Fixed) throw new InvalidOperationException();
-        string spoolerImage = Path.GetFullPath(Path.Combine(windows, "System32", "spoolsv.exe"));
-        bool approvedSpoolerImage = serviceName.Equals("Spooler", StringComparison.OrdinalIgnoreCase)
-            && path.Equals(spoolerImage, StringComparison.OrdinalIgnoreCase);
-        if ((path.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase) && !approvedSpoolerImage)
+        string system32 = Path.GetFullPath(Path.Combine(windows, "System32")).TrimEnd('\\');
+        bool approvedSystem32Image = path.StartsWith(system32 + "\\", StringComparison.OrdinalIgnoreCase);
+        if ((path.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase) && !approvedSystem32Image)
             || !File.Exists(path)) throw new InvalidOperationException();
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException();
         for (DirectoryInfo? parent = Directory.GetParent(path); parent is not null; parent = parent.Parent)
@@ -188,8 +189,10 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
         if (length == 0 || length >= final.Capacity) throw new InvalidOperationException();
         string normalized = final.ToString();
         if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal)) normalized = normalized[4..];
-        if (normalized.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase)
-            && (!approvedSpoolerImage || !normalized.Equals(spoolerImage, StringComparison.OrdinalIgnoreCase)))
+        string finalPath = Path.GetFullPath(normalized);
+        if (!finalPath.Equals(path, StringComparison.OrdinalIgnoreCase)
+            || (finalPath.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase)
+                && !finalPath.StartsWith(system32 + "\\", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException();
     }
     private static void CheckDependencies(ServiceController[] services, bool expectedRunning)

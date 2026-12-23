@@ -83,7 +83,14 @@
 
     function jobResult(job) {
         if (job.type === "operational_action" && job.payload && job.payload.action_id === "gpupdate" && job.status === "completed") {
-            return "Solicitação aceita; aplicação da política não confirmada";
+            let result = job.resultJson || job.result || {};
+            if (typeof result === "string") {
+                try { result = JSON.parse(result); } catch (_) { result = {}; }
+            }
+            const output = result.output || result;
+            return Number.isInteger(output.process_exit_code) && output.process_exit_code !== 0
+                ? "gpupdate terminou com código " + output.process_exit_code + "; aplicação da política não confirmada"
+                : "Solicitação aceita; aplicação da política não confirmada";
         }
         return job.result || "--";
     }

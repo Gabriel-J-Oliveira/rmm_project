@@ -898,6 +898,8 @@
             const policyOutput = result.output || result;
             return policyOutput.processing_confirmed === true && policyOutput.scope === "computer"
                 ? "Processamento das políticas do computador concluído (gpupdate confirmou código 0)"
+                : Number.isInteger(policyOutput.process_exit_code) && policyOutput.process_exit_code !== 0
+                    ? "gpupdate terminou com código " + policyOutput.process_exit_code + "; aplicação da política não confirmada"
                 : "Solicitação aceita; aplicação da política não confirmada";
         }
         if (job.progressMessage || job.progress_message) return job.progressMessage || job.progress_message;

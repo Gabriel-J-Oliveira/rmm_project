@@ -84,6 +84,14 @@ internal static class AdministrativeActionTests
                 int calls = native.Calls;
                 Check((await executor.ExecuteAsync(config, job, CancellationToken.None)).Status == "duplicate" && native.Calls == calls, "Administrative replay executed");
             }
+            native.PolicyExitCode = 5;
+            var nonzeroPolicy = await executor.ExecuteAsync(config, Job("gpupdate"), CancellationToken.None);
+            string nonzeroPolicyOutput = JsonSerializer.Serialize(nonzeroPolicy.Result);
+            Check(nonzeroPolicy.Status == "completed" && nonzeroPolicyOutput.Contains("\"process_exit_code\":5") &&
+                nonzeroPolicyOutput.Contains("\"processing_confirmed\":false") &&
+                nonzeroPolicyOutput.Contains("gpupdate_nonzero_exit"),
+                "Non-zero gpupdate exit must remain visible and must not confirm policy processing.");
+            native.PolicyExitCode = 0;
             native.IsAdministrator = false;
             Check((await executor.ExecuteAsync(config, Job(), CancellationToken.None)).Stderr.Contains("action_admin_required"), "Privilege check missing");
             native.IsAdministrator = true; native.Throw = true;
@@ -108,11 +116,10 @@ internal static class AdministrativeActionTests
             using var release = new ManualResetEventSlim();
             native.Block = release;
             Task<JobExecutionResult> timedOut = executor.ExecuteAsync(config, Job("gpupdate"), CancellationToken.None);
-            try { await Task.Delay(5300); Check(!timedOut.IsCompleted, "Native ownership released prematurely"); }
-            finally { release.Set(); }
-            JobExecutionResult latePolicy = await timedOut;
-            Check(latePolicy.Status == "completed" && JsonSerializer.Serialize(latePolicy.Result).Contains("gpupdate_exit_code_zero"),
-                "Completed policy processing lost its native result at the timeout boundary.");
+            JobExecutionResult cancelledPolicy = await timedOut;
+            release.Set();
+            Check(cancelledPolicy.Status == "timed_out" && JsonSerializer.Serialize(cancelledPolicy.Result).Contains(JobErrorCodes.JobTimeout),
+                "A timed-out GPUpdate must cancel its owned process and remain unconfirmed.");
             native.Block = null;
             var interrupted = Job("restart_service");
             policy.Prepare(config, interrupted); policy.MarkRunning(interrupted);
@@ -135,10 +142,14 @@ internal static class AdministrativeActionTests
         string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         string spooler = Path.Combine(windows, "System32", "spoolsv.exe");
         if (File.Exists(spooler))
-            WindowsAdministrativeActionNative.ValidateResource("Spooler", ServiceType.Win32OwnProcess, 0, spooler);
+        {
+            WindowsAdministrativeActionNative.ValidateResource("SyntheticWindowsService", ServiceType.Win32OwnProcess, 0, spooler);
+            try { WindowsAdministrativeActionNative.ValidateResource("WinDefend", ServiceType.Win32OwnProcess, 0, spooler); throw new Exception("Critical service accepted"); }
+            catch (InvalidOperationException) { }
+        }
         foreach (var invalid in new[] { ("AcmePilotService", ServiceType.KernelDriver, 0u, exe), ("AcmePilotService", ServiceType.Win32ShareProcess, 0u, exe),
             ("AcmePilotService", ServiceType.Win32OwnProcess, 1u, exe), ("AcmePilotService", ServiceType.Win32OwnProcess, 0u, exe + " --anything"),
-            ("AcmePilotService", ServiceType.Win32OwnProcess, 0u, spooler),
+            ("AcmePilotService", ServiceType.Win32OwnProcess, 0u, Path.Combine(windows, "regedit.exe")),
             ("Spooler", ServiceType.Win32OwnProcess, 0u, Path.Combine(windows, "System32", "not-spoolsv.exe")) })
         {
             try { WindowsAdministrativeActionNative.ValidateResource(invalid.Item1, invalid.Item2, invalid.Item3, invalid.Item4); throw new Exception("Unsafe service metadata accepted"); }
@@ -146,8 +157,9 @@ internal static class AdministrativeActionTests
         }
         var gpupdate = WindowsAdministrativeActionNative.CreateComputerPolicyRefreshStartInfo();
         Check(gpupdate.FileName == Path.Combine(windows, "System32", "gpupdate.exe") &&
-            gpupdate.Arguments == "/target:computer /force /wait:540" && !gpupdate.UseShellExecute,
-            "GPUpdate must use the fixed, synchronous computer-policy operation.");
+            gpupdate.Arguments == "/target:computer /force /wait:540" && !gpupdate.UseShellExecute &&
+            !gpupdate.RedirectStandardOutput && !gpupdate.RedirectStandardError,
+            "GPUpdate must use the fixed computer-policy operation without exposing output.");
         AgentJobRequest gpupdateJob = Job("gpupdate");
         gpupdateJob.TimeoutSeconds = 900;
         Check(JobExecutionPolicy.ResolveTimeoutSeconds(gpupdateJob) == OperationalActions.MaxGpUpdateTimeoutSeconds,
@@ -188,11 +200,13 @@ internal static class AdministrativeActionTests
         public int Calls;
         public bool Throw;
         public bool ServiceBlock;
+        public int PolicyExitCode;
         public ManualResetEventSlim? Block;
         public ServiceControlOutcome ControlService(string name, string action, CancellationToken ct)
         { Calls++; if (Throw) throw new Exception("synthetic-private-native-error"); if (ServiceBlock) { ct.WaitHandle.WaitOne(); ct.ThrowIfCancellationRequested(); } return new(action == "stop_service" ? "Stopped" : "Running", true); }
         public ComputerPolicyRefreshOutcome RefreshComputerPolicy(CancellationToken ct)
-        { Calls++; Block?.Wait(); return new(true, true, 0, "computer", "gpupdate_exit_code_zero"); }
+        { Calls++; if (Block is not null) Block.Wait(ct); return new(true, PolicyExitCode == 0, PolicyExitCode, "computer",
+            PolicyExitCode == 0 ? "gpupdate_exit_code_zero" : "gpupdate_nonzero_exit"); }
     }
     private static HttpResponseMessage Json(object value) => new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(value, new JsonSerializerOptions(JsonSerializerDefaults.Web)), Encoding.UTF8, "application/json") };
     private sealed class Factory(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) : IHttpClientFactory
