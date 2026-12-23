@@ -10,6 +10,9 @@
   const submit = root.querySelector('[data-printer-operate]');
   const status = root.querySelector('[data-printer-operation-status]');
   const labels = {install:'instalar', update:'atualizar', repair:'reparar', remove:'remover', verify:'verificar'};
+  let operationAvailable = false;
+  let hasEligibleProfile = false;
+  let reconciliationRequired = false;
   const errors = {
     printer_operations_disabled:'As operações de impressão estão desativadas no backend.',
     printer_endpoint_not_allowed:'Este endpoint não está autorizado para o piloto de operações de impressão.',
@@ -39,10 +42,17 @@
     if (!response.ok) throw new Error(errors[body.error] || 'A operação não foi aceita (' + (body.error || response.status) + ').');
     return body;
   }
+  function updateSubmitState() {
+    submit.disabled = !operationAvailable || !hasEligibleProfile ||
+      (reconciliationRequired && operationSelect.value !== 'verify');
+  }
   function renderProfiles(data) {
     profileSelect.replaceChildren();
     const eligible = (data.profiles || []).filter(item => item.configuration?.connection?.scope === 'machine'
       && item.configuration?.driver?.strategy !== 'approved_package');
+    operationAvailable = data.available === true;
+    hasEligibleProfile = eligible.length > 0;
+    reconciliationRequired = data.reconciliation_required === true;
     for (const profile of eligible) {
       const option = document.createElement('option');
       option.value = profile.profile_id + '|' + profile.revision;
@@ -54,9 +64,8 @@
       const option = document.createElement('option'); option.value = '';
       option.textContent = 'Nenhum perfil aprovado compatível'; profileSelect.append(option);
     }
-    const verifyOnly = data.reconciliation_required;
     operationSelect.querySelector('option[value="verify"]')?.toggleAttribute('disabled', !data.reconciliation_verify_allowed);
-    submit.disabled = !data.available || !eligible.length || (verifyOnly && operationSelect.value !== 'verify');
+    updateSubmitState();
     if (data.reconciliation_required) say('Uma tentativa anterior aguarda reconciliação. Use Verificar para consultar o estado; alterações permanecem bloqueadas.');
     else if (!data.available) say(errors[data.reason_code] || 'Operações indisponíveis (' + (data.reason_code || 'indisponível') + ').');
     else if (!eligible.length) say('Nenhum perfil aprovado com escopo de máquina e estratégia de driver compatível.');
@@ -76,16 +85,16 @@
   }
   async function load() {
     try { renderProfiles(await json(apiUrl)); }
-    catch (error) { submit.disabled = true; say(error.message); }
+    catch (error) {
+      operationAvailable = false;
+      hasEligibleProfile = false;
+      reconciliationRequired = false;
+      updateSubmitState();
+      say(error.message);
+    }
   }
-  operationSelect.addEventListener('change', () => {
-    const reconciliationRequired = status.textContent.includes('aguarda reconciliação');
-    submit.disabled = !profileSelect.selectedOptions.length || (reconciliationRequired && operationSelect.value !== 'verify');
-  });
-  profileSelect.addEventListener('change', () => {
-    if (profileSelect.selectedOptions.length && status.textContent.includes('aguarda reconciliação'))
-      submit.disabled = operationSelect.value !== 'verify';
-  });
+  operationSelect.addEventListener('change', updateSubmitState);
+  profileSelect.addEventListener('change', updateSubmitState);
   async function watch(jobId) {
     const deadline = Date.now() + 130000;
     submit.disabled = true;

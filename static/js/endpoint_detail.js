@@ -513,6 +513,18 @@
         return '<button type="button" class="endpoint-quick-action-button" data-endpoint-action="' + escapeHtml(action) + '">' + icon(iconName || "play") + '<span>' + escapeHtml(label) + "</span></button>";
     }
 
+    function nativeActionButton(detail, action, label, iconName, hook) {
+        const item = asObject(asObject(detail.nativeActions)[action]);
+        const availability = asObject(item.availability);
+        const enabled = availability.enabled === true;
+        const reason = availability.reason || "Disponibilidade não confirmada pela API.";
+        const actionHook = hook || 'data-endpoint-action="' + escapeHtml(action) + '"';
+        const button = '<button type="button" class="endpoint-quick-action-button" ' + actionHook +
+            (enabled ? '' : ' disabled title="' + escapeHtml(reason) + '"') + '>' + icon(iconName || "play") +
+            '<span>' + escapeHtml(label) + '</span></button>';
+        return enabled ? button : '<div class="endpoint-action-availability">' + button + '<small>' + escapeHtml(reason) + '</small></div>';
+    }
+
     function isEndpointUninstalled(detail) {
         const lifecycle = detail && detail.agent && detail.agent.lifecycleStatus ? String(detail.agent.lifecycleStatus).toLowerCase() : "";
         return lifecycle === "uninstalled" || lifecycle === "purged";
@@ -1244,7 +1256,10 @@
             '<article class="panel endpoint-dense-card"><header><h2>' + icon("badge-check") + 'Compliance</h2><span class="endpoint-health-pill ' + healthClass(patches.compliance) + '">' + escapeHtml(patches.compliance || 0) + '%</span></header>' +
             '<div class="endpoint-score-block"><strong>' + escapeHtml(patches.compliance || 0) + '</strong><span>%</span></div><div class="health-bar"><span class="health-fill ' + healthClass(patches.compliance) + '" style="width:' + escapeHtml(patches.compliance || 0) + '%"></span></div>' +
             factList([{ label: "Ultima verificacao", value: formatDate(patches.lastScan) }, { label: "Ultima instalacao", value: formatDate(patches.lastInstall) }, { label: "Pendentes", value: patches.criticalPending }, { label: "Hotfixes instalados", value: patches.installedHotfixCount }, { label: "Build Windows", value: patches.windowsBuild, mono: true }, { label: "Reboot pendente", value: patches.rebootPending == null ? "Indeterminado" : patches.rebootPending ? "Sim" : "Não" }, { label: "Motivos reboot", value: (patches.rebootReasons || []).join(", ") || "-" }]) +
-            '<div class="endpoint-remote-actions-grid">' + actionButton("windows_update_scan", "Verificar atualizações", "search-check") + '<button type="button" data-windows-update-open>' + icon("download-cloud") + 'Instalar atualizações autorizadas</button></div></article>' +
+            '<div class="endpoint-remote-actions-grid">' +
+                nativeActionButton(detail, "windows_update_scan", "Verificar atualizações", "search-check") +
+                nativeActionButton(detail, "windows_update_install", "Instalar atualizações autorizadas", "download-cloud", "data-windows-update-open") +
+            '</div></article>' +
             '<article class="panel endpoint-dense-card"><header><h2>' + icon("download") + 'Patches pendentes</h2></header>' + (pending.length ? '<div class="endpoint-task-list">' + pending.map(function (patch) { return '<article><span class="severity-badge severity-' + escapeHtml(patch.severity || "info") + '">' + escapeHtml(patch.kb || "KB") + '</span><div><strong>' + escapeHtml(patch.title) + '</strong><p>' + escapeHtml(labels[patch.severity] || patch.severity || "Info") + '</p></div></article>'; }).join("") + '</div>' : emptyState("Sem patches pendentes", "A coleta read-only nao retornou atualizacoes pendentes.", "check-circle")) + '</article>' +
             '<article class="panel endpoint-dense-card endpoint-span-2"><header><h2>' + icon("history") + 'Historico recente</h2></header>' + (history.length ? '<div class="endpoint-task-list">' + history.map(function (item) { return '<article><span class="agent-version-pill agent-current">' + escapeHtml(item.status || "ok") + '</span><div><strong>' + escapeHtml(item.title) + '</strong><p>' + escapeHtml(item.when || "-") + '</p></div></article>'; }).join("") + '</div>' : emptyState("Sem historico de patches", "Nenhuma execucao registrada.", "history")) + '</article></div>';
     }
