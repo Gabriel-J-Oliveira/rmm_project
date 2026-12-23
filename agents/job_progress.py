@@ -279,7 +279,7 @@ def job_stale_info(job: AgentJob, *, now=None) -> dict:
     }
 
 
-def sanitize_job_value(value: Any, *, max_string=2000) -> Any:
+def sanitize_job_value(value: Any, *, max_string=2000, max_list_items=100) -> Any:
     if isinstance(value, dict):
         sanitized = {}
         for key, item in value.items():
@@ -287,10 +287,12 @@ def sanitize_job_value(value: Any, *, max_string=2000) -> Any:
             if any(marker in key_text.lower() for marker in SENSITIVE_KEYS):
                 sanitized[key_text] = '[REDACTED]'
             else:
-                sanitized[key_text] = sanitize_job_value(item, max_string=max_string)
+                sanitized[key_text] = sanitize_job_value(item, max_string=max_string,
+                                                         max_list_items=max_list_items)
         return sanitized
     if isinstance(value, list):
-        return [sanitize_job_value(item, max_string=max_string) for item in value[:100]]
+        return [sanitize_job_value(item, max_string=max_string, max_list_items=max_list_items)
+                for item in value[:max_list_items]]
     if isinstance(value, str):
         text = value
         for marker in ('Authorization:', 'Bearer ', 'agent_token=', 'token=', 'password=', 'secret='):

@@ -48,6 +48,8 @@ class NativeActionSchemaTests(TestCase):
             'collect_software': 300, 'ping': 30, 'collect_logs': 180,
             'windows_update_scan': 900, 'collect_services': 120,
         })
+        self.assertEqual(get_action('gpupdate').timeout_seconds, 600)
+        self.assertTrue(get_action('windows_restart').display_in_quick_actions)
 
     def test_schema_validates_supported_types_defaults_and_conditions(self):
         schema = {

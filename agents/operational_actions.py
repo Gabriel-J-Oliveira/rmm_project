@@ -160,7 +160,8 @@ def validate_dispatch(job, *, creating=False):
     if (not endpoint.machine_id or AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() != 1
             or not internal_capability(endpoint, capability)):
         raise ValueError('action_capability_unconfirmed')
-    maximum_timeout = (14400 if payload['action_id'] == 'windows_update_install'
+    maximum_timeout = (admin.GPUPDATE_TIMEOUT_SECONDS if payload['action_id'] == 'gpupdate'
+                       else 14400 if payload['action_id'] == 'windows_update_install'
                        else 120 if payload['action_id'] == 'printer_profile_operation'
                        else 3900 if payload['action_id'] == 'windows_restart'
                        else 900 if payload['action_id'] == 'disk_cleanup' else TIMEOUT_SECONDS)

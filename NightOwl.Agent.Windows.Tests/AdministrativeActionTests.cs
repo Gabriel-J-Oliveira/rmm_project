@@ -78,7 +78,9 @@ internal static class AdministrativeActionTests
                 var job = Job(action);
                 var result = await executor.ExecuteAsync(config, job, CancellationToken.None);
                 Check(result.Status == "completed" && result.ExitCode == 0, "Mock administrative execution failed");
-                if (action == "gpupdate") Check(JsonSerializer.Serialize(result.Result).Contains("\"processing_confirmed\":false"), "Request reported as applied");
+                if (action == "gpupdate") Check(JsonSerializer.Serialize(result.Result).Contains("\"processing_confirmed\":true") &&
+                    JsonSerializer.Serialize(result.Result).Contains("\"completion_evidence\":\"gpupdate_exit_code_zero\""),
+                    "Completed computer policy processing was not confirmed.");
                 int calls = native.Calls;
                 Check((await executor.ExecuteAsync(config, job, CancellationToken.None)).Status == "duplicate" && native.Calls == calls, "Administrative replay executed");
             }
@@ -108,7 +110,9 @@ internal static class AdministrativeActionTests
             Task<JobExecutionResult> timedOut = executor.ExecuteAsync(config, Job("gpupdate"), CancellationToken.None);
             try { await Task.Delay(5300); Check(!timedOut.IsCompleted, "Native ownership released prematurely"); }
             finally { release.Set(); }
-            Check((await timedOut).Status == "timed_out", "Timeout fabricated success");
+            JobExecutionResult latePolicy = await timedOut;
+            Check(latePolicy.Status == "completed" && JsonSerializer.Serialize(latePolicy.Result).Contains("gpupdate_exit_code_zero"),
+                "Completed policy processing lost its native result at the timeout boundary.");
             native.Block = null;
             var interrupted = Job("restart_service");
             policy.Prepare(config, interrupted); policy.MarkRunning(interrupted);
@@ -127,14 +131,27 @@ internal static class AdministrativeActionTests
     {
         string exe = Path.Combine(root, "synthetic.exe");
         File.WriteAllText(exe, "synthetic-not-executed");
-        WindowsAdministrativeActionNative.ValidateResource(ServiceType.Win32OwnProcess, 0, '"' + exe + '"');
-        foreach (var invalid in new[] { (ServiceType.KernelDriver, 0u, exe), (ServiceType.Win32ShareProcess, 0u, exe),
-            (ServiceType.Win32OwnProcess, 1u, exe), (ServiceType.Win32OwnProcess, 0u, exe + " --anything"),
-            (ServiceType.Win32OwnProcess, 0u, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "not-used.exe")) })
+        WindowsAdministrativeActionNative.ValidateResource("AcmePilotService", ServiceType.Win32OwnProcess, 0, '"' + exe + '"');
+        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string spooler = Path.Combine(windows, "System32", "spoolsv.exe");
+        if (File.Exists(spooler))
+            WindowsAdministrativeActionNative.ValidateResource("Spooler", ServiceType.Win32OwnProcess, 0, spooler);
+        foreach (var invalid in new[] { ("AcmePilotService", ServiceType.KernelDriver, 0u, exe), ("AcmePilotService", ServiceType.Win32ShareProcess, 0u, exe),
+            ("AcmePilotService", ServiceType.Win32OwnProcess, 1u, exe), ("AcmePilotService", ServiceType.Win32OwnProcess, 0u, exe + " --anything"),
+            ("AcmePilotService", ServiceType.Win32OwnProcess, 0u, spooler),
+            ("Spooler", ServiceType.Win32OwnProcess, 0u, Path.Combine(windows, "System32", "not-spoolsv.exe")) })
         {
-            try { WindowsAdministrativeActionNative.ValidateResource(invalid.Item1, invalid.Item2, invalid.Item3); throw new Exception("Unsafe service metadata accepted"); }
+            try { WindowsAdministrativeActionNative.ValidateResource(invalid.Item1, invalid.Item2, invalid.Item3, invalid.Item4); throw new Exception("Unsafe service metadata accepted"); }
             catch (InvalidOperationException) { }
         }
+        var gpupdate = WindowsAdministrativeActionNative.CreateComputerPolicyRefreshStartInfo();
+        Check(gpupdate.FileName == Path.Combine(windows, "System32", "gpupdate.exe") &&
+            gpupdate.Arguments == "/target:computer /force /wait:540" && !gpupdate.UseShellExecute,
+            "GPUpdate must use the fixed, synchronous computer-policy operation.");
+        AgentJobRequest gpupdateJob = Job("gpupdate");
+        gpupdateJob.TimeoutSeconds = 900;
+        Check(JobExecutionPolicy.ResolveTimeoutSeconds(gpupdateJob) == OperationalActions.MaxGpUpdateTimeoutSeconds,
+            "GPUpdate timeout exceeded the bounded native processing window.");
     }
 
     private static async Task RejectBeforeJournal(string root)
@@ -174,7 +191,8 @@ internal static class AdministrativeActionTests
         public ManualResetEventSlim? Block;
         public ServiceControlOutcome ControlService(string name, string action, CancellationToken ct)
         { Calls++; if (Throw) throw new Exception("synthetic-private-native-error"); if (ServiceBlock) { ct.WaitHandle.WaitOne(); ct.ThrowIfCancellationRequested(); } return new(action == "stop_service" ? "Stopped" : "Running", true); }
-        public bool RefreshComputerPolicy() { Calls++; Block?.Wait(); return true; }
+        public ComputerPolicyRefreshOutcome RefreshComputerPolicy(CancellationToken ct)
+        { Calls++; Block?.Wait(); return new(true, true, 0, "computer", "gpupdate_exit_code_zero"); }
     }
     private static HttpResponseMessage Json(object value) => new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(value, new JsonSerializerOptions(JsonSerializerDefaults.Web)), Encoding.UTF8, "application/json") };
     private sealed class Factory(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) : IHttpClientFactory

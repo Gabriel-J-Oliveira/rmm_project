@@ -12,6 +12,7 @@ from django.utils import timezone
 from .disk_cleanup import (_invalid_timestamp, normalize_parameters, preview_digest,
                            unresolved_job, validate_preview_binding, validate_result)
 from .models import AgentJob, AgentMachine, InventorySnapshot
+from .job_progress import sanitize_job_value
 
 
 def add_heartbeat(endpoint):
@@ -92,6 +93,27 @@ class DiskCleanupContractTests(TestCase):
         output['category_status'] = {'windows_temp': 'eligible'}
         output['discovery_status'] = 'incomplete'
         validate_result(preview, output)
+
+    def test_preview_manifest_over_one_hundred_items_survives_result_sanitization(self):
+        params = self.parameters(max_bytes=1024 * 1024)
+        job = AgentJob.objects.create(endpoint=self.endpoint, job_type=AgentJob.TYPE_OPERATIONAL_ACTION,
+            created_by=self.user.get_username(), status=AgentJob.STATUS_COMPLETED,
+            payload={'action_id': 'disk_cleanup', 'action_version': 1, 'parameters': params},
+            result_received_at=timezone.now())
+        rows = [{'item_id': f'{index:064x}', 'category': 'windows_temp', 'size_bytes': 1024,
+                 'last_write_utc': '2026-01-01T00:00:00.0000000Z'} for index in range(138)]
+        output = {'schema_version': 1, 'action_id': 'disk_cleanup', 'action_version': 1,
+            'mode': 'preview', 'machine_id': self.endpoint.machine_id, 'volume': 'C:',
+            'preview_sha256': preview_digest(self.endpoint, job.pk, params, rows),
+            'preview_job_id': '', 'items': rows, 'criteria': params,
+            'estimated_bytes_by_category': {'windows_temp': 138 * 1024},
+            'eligible_count_by_category': {'windows_temp': 138}, 'skipped_by_category_reason': {},
+            'scan_limited': False, 'discovery_status': 'complete',
+            'category_status': {'windows_temp': 'eligible'}, 'free_space_before_bytes': 10 * 1024 ** 3}
+        sanitized = sanitize_job_value({'result': {'machine_id': self.endpoint.machine_id, 'output': output}},
+                                       max_list_items=200)['result']['output']
+        self.assertEqual(len(sanitized['items']), 138)
+        validate_result(job, sanitized)
 
     def test_execute_result_recomputes_digest_and_rejects_incoherent_partial(self):
         preview, row, preview_output = self.make_preview()

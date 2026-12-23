@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.ServiceProcess;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -11,11 +12,13 @@ using NightOwl.Agent.Windows.Models;
 namespace NightOwl.Agent.Windows.Jobs;
 
 public sealed record ServiceControlOutcome(string State, bool Changed);
+public sealed record ComputerPolicyRefreshOutcome(bool RequestAccepted, bool ProcessingConfirmed,
+    int ProcessExitCode, string Scope, string CompletionEvidence);
 public interface IAdministrativeActionNative
 {
     bool IsAdministrator { get; }
     ServiceControlOutcome ControlService(string name, string action, CancellationToken ct);
-    bool RefreshComputerPolicy();
+    ComputerPolicyRefreshOutcome RefreshComputerPolicy(CancellationToken ct);
 }
 
 public sealed class AdministrativeActions
@@ -80,10 +83,11 @@ public sealed class AdministrativeActions
             if (!_native.IsAdministrator) throw new InvalidOperationException("action_admin_required");
             if (action == "gpupdate")
             {
-                if (!_native.RefreshComputerPolicy()) throw new InvalidOperationException();
-                ct.ThrowIfCancellationRequested();
+                ComputerPolicyRefreshOutcome outcome = _native.RefreshComputerPolicy(ct);
                 return new { schema_version = 1, action_id = action, action_version = 1, success = true,
-                    request_accepted = true, processing_confirmed = false };
+                    request_accepted = outcome.RequestAccepted, processing_confirmed = outcome.ProcessingConfirmed,
+                    process_exit_code = outcome.ProcessExitCode, scope = outcome.Scope,
+                    completion_evidence = outcome.CompletionEvidence };
             }
             using var document = JsonDocument.Parse(JsonSerializer.Serialize(job.Payload));
             string name = document.RootElement.GetProperty("parameters").GetProperty("service_name").GetString()!;
@@ -105,7 +109,28 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
     {
         get { using WindowsIdentity identity = WindowsIdentity.GetCurrent(); return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator); }
     }
-    public bool RefreshComputerPolicy() => RefreshPolicyEx(true, 1); // Computer policy, fixed RP_FORCE; request only.
+    internal static ProcessStartInfo CreateComputerPolicyRefreshStartInfo() => new()
+    {
+        FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "gpupdate.exe"),
+        Arguments = "/target:computer /force /wait:540",
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        RedirectStandardOutput = false,
+        RedirectStandardError = false,
+        WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Windows)
+    };
+
+    public ComputerPolicyRefreshOutcome RefreshComputerPolicy(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        using Process process = new() { StartInfo = CreateComputerPolicyRefreshStartInfo() };
+        if (!process.Start()) throw new InvalidOperationException("gpupdate_process_start_failed");
+        process.WaitForExit();
+        int exitCode = process.ExitCode;
+        bool completed = exitCode == 0;
+        return new(true, completed, exitCode, "computer",
+            completed ? "gpupdate_exit_code_zero" : "gpupdate_nonzero_exit");
+    }
 
     public ServiceControlOutcome ControlService(string name, string action, CancellationToken ct)
     {
@@ -117,7 +142,7 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
             throw new InvalidOperationException();
         using RegistryKey? key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + name);
         string image = key?.GetValue("ImagePath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string ?? "";
-        ValidateResource(service.ServiceType, protection, image);
+        ValidateResource(name, service.ServiceType, protection, image);
         var state = service.Status;
         if (state is not (ServiceControllerStatus.Running or ServiceControllerStatus.Stopped)) throw new InvalidOperationException();
         if (action == "restart_service" && state != ServiceControllerStatus.Running) throw new InvalidOperationException();
@@ -140,7 +165,7 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
         }
         return new(service.Status.ToString(), changed);
     }
-    internal static void ValidateResource(ServiceType type, uint protection, string image)
+    internal static void ValidateResource(string serviceName, ServiceType type, uint protection, string image)
     {
         if (type != ServiceType.Win32OwnProcess || protection != 0) throw new InvalidOperationException();
         if (image.StartsWith('"') && image.EndsWith('"')) image = image[1..^1];
@@ -149,7 +174,11 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
             throw new InvalidOperationException();
         string path = Path.GetFullPath(image), windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\');
         if (new DriveInfo(Path.GetPathRoot(path)!).DriveType != DriveType.Fixed) throw new InvalidOperationException();
-        if (path.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) throw new InvalidOperationException();
+        string spoolerImage = Path.GetFullPath(Path.Combine(windows, "System32", "spoolsv.exe"));
+        bool approvedSpoolerImage = serviceName.Equals("Spooler", StringComparison.OrdinalIgnoreCase)
+            && path.Equals(spoolerImage, StringComparison.OrdinalIgnoreCase);
+        if ((path.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase) && !approvedSpoolerImage)
+            || !File.Exists(path)) throw new InvalidOperationException();
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException();
         for (DirectoryInfo? parent = Directory.GetParent(path); parent is not null; parent = parent.Parent)
             if ((parent.Attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException();
@@ -159,7 +188,9 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
         if (length == 0 || length >= final.Capacity) throw new InvalidOperationException();
         string normalized = final.ToString();
         if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal)) normalized = normalized[4..];
-        if (normalized.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException();
+        if (normalized.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase)
+            && (!approvedSpoolerImage || !normalized.Equals(spoolerImage, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException();
     }
     private static void CheckDependencies(ServiceController[] services, bool expectedRunning)
     {
@@ -175,9 +206,6 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
             if (ct.WaitHandle.WaitOne(50)) ct.ThrowIfCancellationRequested();
         }
     }
-    [DllImport("userenv.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool RefreshPolicyEx([MarshalAs(UnmanagedType.Bool)] bool machine, uint options);
     [DllImport("advapi32.dll", EntryPoint = "QueryServiceConfig2W", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool QueryServiceConfig2(nint service, uint level, out uint value, uint size, out uint needed);

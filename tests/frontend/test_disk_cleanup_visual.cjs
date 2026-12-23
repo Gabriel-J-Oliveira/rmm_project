@@ -60,7 +60,15 @@ const {chromium} = require('playwright');
         await page.locator('[data-disk-cleanup-open]').click();
         const dialog = page.locator('[data-disk-cleanup-dialog]');
         await dialog.waitFor({state: 'visible'});
+        assert.match(await page.locator('[data-dc-max]').getAttribute('max'), /^10240$/);
+        assert.match(await page.locator('[data-disk-cleanup-content]').innerText(), /máximo 10 GB/i);
         await page.locator('[data-dc-preview]').click();
+        await page.waitForFunction(() => window.__diskCleanupCalls.some(call =>
+            call.method === 'POST' && call.body.action === 'preview'));
+        const previewCall = await page.evaluate(() => window.__diskCleanupCalls.find(call =>
+            call.method === 'POST' && call.body.action === 'preview'));
+        assert.equal(previewCall.body.parameters.max_bytes, 1024 * 1024 * 1024,
+            'the visible 1024 MB default is sent as 1 GiB');
         await page.getByText('3 KB', {exact: true}).waitFor();
         await page.locator('[data-disk-cleanup-content] details summary').click();
         await page.getByText('windows_temp · in_use: 1').waitFor();

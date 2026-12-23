@@ -163,7 +163,9 @@ public sealed class JobExecutor
                     && cleanupMode.ValueKind == JsonValueKind.String
                     && cleanupMode.GetString() is "execute" or "policy";
             }
-            bool preserveMutationResultAfterCancellation = windowsUpdateInstall || printerProfileOperation || diskCleanupMutation;
+            bool gpUpdate = job.Type == "operational_action"
+                && GetPayloadString(job, "action_id", "") == "gpupdate";
+            bool preserveMutationResultAfterCancellation = windowsUpdateInstall || printerProfileOperation || diskCleanupMutation || gpUpdate;
             object result = script?.Output ?? (job.Type switch
             {
                 "operational_action" => await RunCollectionAsync("operational_action", () => _operationalActions.Execute(config, job, jobToken),
