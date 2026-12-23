@@ -150,7 +150,7 @@ class TerminalBrowserSmokeTests(TransactionTestCase):
                 try:
                     stdout,stderr=await asyncio.wait_for(browser.communicate(),110)
                     for line in stdout.decode().splitlines():
-                        if line.startswith(('BROWSER_TERMINAL_MEASURED=','BROWSER_AGENT_FAILURE_CODE=','TERMINAL_BROWSER_FAILURE=','TERMINAL_BROWSER_STATE=','TERMINAL_BROWSER_EVAL_ERROR=','EXTERNAL_SCRIPT_HOSTS=','CHROME_CDP_LAUNCH=','CHROME_CDP_CLEANUP=')):print(line)
+                        if line.startswith(('BROWSER_TERMINAL_MEASURED=','BROWSER_AGENT_FAILURE_CODE=','TERMINAL_BROWSER_FAILURE=','TERMINAL_BROWSER_STATE=','TERMINAL_BROWSER_EVAL_ERROR=','EXTERNAL_SCRIPT_HOSTS=','CHROME_CDP_LAUNCH=','CHROME_CDP_CLEANUP=','CHROME_CDP_COMMAND_TIMEOUT=','CHROME_CDP_SOCKET_FAILURE=','CHROME_CDP_LATE_RESPONSE=','CHROME_CDP_PROTOCOL_DIAGNOSTIC=')):print(line)
                     if browser.returncode:
                         print('TERMINAL_BROWSER_AGENT='+json.dumps({'running': agent.returncode is None,
                             'exit_code': agent.returncode}))
