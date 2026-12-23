@@ -60,7 +60,15 @@ const {chromium} = require('playwright');
         await page.locator('[data-disk-cleanup-open]').click();
         const dialog = page.locator('[data-disk-cleanup-dialog]');
         await dialog.waitFor({state: 'visible'});
+        assert.match(await page.locator('[data-dc-max]').getAttribute('max'), /^10240$/);
+        assert.match(await page.locator('[data-disk-cleanup-content]').innerText(), /máximo 10 GB/i);
         await page.locator('[data-dc-preview]').click();
+        await page.waitForFunction(() => window.__diskCleanupCalls.some(call =>
+            call.method === 'POST' && call.body.action === 'preview'));
+        const previewCall = await page.evaluate(() => window.__diskCleanupCalls.find(call =>
+            call.method === 'POST' && call.body.action === 'preview'));
+        assert.equal(previewCall.body.parameters.max_bytes, 1024 * 1024 * 1024,
+            'the visible 1024 MB default is sent as 1 GiB');
         await page.getByText('3 KB', {exact: true}).waitFor();
         await page.locator('[data-disk-cleanup-content] details summary').click();
         await page.getByText('windows_temp · in_use: 1').waitFor();
@@ -88,6 +96,23 @@ const {chromium} = require('playwright');
         assert.equal(executeCalls[0].body.preview_sha256, 'd'.repeat(64), 'execution bound to exact preview hash');
         assert(!Object.keys(executeCalls[0].body).some(key => /path|command/i.test(key)), 'no path or command parameter accepted');
         await page.screenshot({path: path.join(artifacts, 'disk-cleanup-mobile-result.png'), fullPage: true});
-        console.log(`PASS disk cleanup UI: preview, category estimates, explicit confirmation, results, desktop/mobile; screenshots=${artifacts}`);
+
+        const unavailablePage = await browser.newPage();
+        await unavailablePage.setContent(`<base href="http://localhost/"><section data-endpoint-detail data-endpoint-id="${endpointId}">
+            <button type="button" data-disk-cleanup-open disabled>Limpeza de disco</button></section>
+            <dialog data-disk-cleanup-dialog><p data-disk-cleanup-status></p><div data-disk-cleanup-content></div>
+            <button type="button" data-disk-cleanup-close>Fechar</button></dialog>`);
+        await unavailablePage.route('**/api/agent/disk-cleanup/**', route => route.fulfill({status: 503,
+            contentType: 'application/json', body: JSON.stringify({error: 'disk_cleanup_service_unavailable'})}));
+        await unavailablePage.addScriptTag({path: path.join(root, 'static/js/endpoint_disk_cleanup.js')});
+        const unavailableButton = unavailablePage.locator('[data-disk-cleanup-open]');
+        await unavailablePage.waitForFunction(() => document.querySelector('[data-disk-cleanup-open]').disabled &&
+            document.querySelector('[data-disk-cleanup-open]').title.includes('disk_cleanup_service_unavailable'));
+        assert.equal(await unavailableButton.isDisabled(), true);
+        assert.match(await unavailableButton.getAttribute('title'), /disk_cleanup_service_unavailable/,
+            'Availability request errors must retain their concrete API code instead of becoming forbidden');
+        assert.doesNotMatch(await unavailableButton.getAttribute('title'), /não tem autorização/);
+        await unavailablePage.close();
+        console.log(`PASS disk cleanup UI: preview, category estimates, explicit confirmation, results, desktop/mobile, and exact availability error; screenshots=${artifacts}`);
     } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -207,8 +207,8 @@ def _update_agent_dispatch_block_reason(job, endpoint, release, campaigns, waves
         return 'update_policy_invalid'
     return '' if decision.eligible else decision.reason_code
 
-def _sanitize_agent_payload(payload):
-    sanitized = sanitize_job_value(payload)
+def _sanitize_agent_payload(payload, *, max_list_items=100):
+    sanitized = sanitize_job_value(payload, max_list_items=max_list_items)
     return sanitized if isinstance(sanitized, dict) else {}
 
 
@@ -2327,7 +2327,10 @@ class AgentJobsResultView(APIView):
                 job.finished_at = _parse_agent_datetime(payload.get('finished_at'), timezone.now())
             job.duration_seconds = payload.get('duration_seconds')
             job.exit_code = payload.get('exit_code')
-            sanitized_payload = _sanitize_agent_payload(payload)
+            cleanup_job = (job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION
+                           and isinstance(job.payload, dict)
+                           and job.payload.get('action_id') == 'disk_cleanup')
+            sanitized_payload = _sanitize_agent_payload(payload, max_list_items=200 if cleanup_job else 100)
             job.stdout = _sanitize_agent_text(payload.get('stdout'))
             job.stderr = _sanitize_agent_text(payload.get('stderr'))
             job.result = sanitized_payload.get('result') or {}

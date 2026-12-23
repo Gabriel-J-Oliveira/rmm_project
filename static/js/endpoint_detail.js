@@ -513,6 +513,18 @@
         return '<button type="button" class="endpoint-quick-action-button" data-endpoint-action="' + escapeHtml(action) + '">' + icon(iconName || "play") + '<span>' + escapeHtml(label) + "</span></button>";
     }
 
+    function nativeActionButton(detail, action, label, iconName, hook) {
+        const item = asObject(asObject(detail.nativeActions)[action]);
+        const availability = asObject(item.availability);
+        const enabled = availability.enabled === true;
+        const reason = availability.reason || "Disponibilidade não confirmada pela API.";
+        const actionHook = hook || 'data-endpoint-action="' + escapeHtml(action) + '"';
+        const button = '<button type="button" class="endpoint-quick-action-button" ' + actionHook +
+            (enabled ? '' : ' disabled title="' + escapeHtml(reason) + '"') + '>' + icon(iconName || "play") +
+            '<span>' + escapeHtml(label) + '</span></button>';
+        return enabled ? button : '<div class="endpoint-action-availability">' + button + '<small>' + escapeHtml(reason) + '</small></div>';
+    }
+
     function isEndpointUninstalled(detail) {
         const lifecycle = detail && detail.agent && detail.agent.lifecycleStatus ? String(detail.agent.lifecycleStatus).toLowerCase() : "";
         return lifecycle === "uninstalled" || lifecycle === "purged";
@@ -881,9 +893,14 @@
     }
 
     function jobResultLabel(job) {
-        if (job.type === "operational_action" && job.payload && job.payload.action_id === "gpupdate" && job.status === "completed") return "Solicitação aceita; aplicação da política não confirmada";
-        if (job.progressMessage || job.progress_message) return job.progressMessage || job.progress_message;
         const result = job.resultJson || {};
+        if (job.type === "operational_action" && job.payload && job.payload.action_id === "gpupdate" && job.status === "completed") {
+            const policyOutput = result.output || result;
+            return policyOutput.processing_confirmed === true && policyOutput.scope === "computer"
+                ? "Processamento das políticas do computador concluído (gpupdate confirmou código 0)"
+                : "Solicitação aceita; aplicação da política não confirmada";
+        }
+        if (job.progressMessage || job.progress_message) return job.progressMessage || job.progress_message;
         if (job.type === "update_agent") {
             const updateStatus = result.update_status || (result.details && result.details.reason);
             const details = result.details || {};
@@ -1244,7 +1261,10 @@
             '<article class="panel endpoint-dense-card"><header><h2>' + icon("badge-check") + 'Compliance</h2><span class="endpoint-health-pill ' + healthClass(patches.compliance) + '">' + escapeHtml(patches.compliance || 0) + '%</span></header>' +
             '<div class="endpoint-score-block"><strong>' + escapeHtml(patches.compliance || 0) + '</strong><span>%</span></div><div class="health-bar"><span class="health-fill ' + healthClass(patches.compliance) + '" style="width:' + escapeHtml(patches.compliance || 0) + '%"></span></div>' +
             factList([{ label: "Ultima verificacao", value: formatDate(patches.lastScan) }, { label: "Ultima instalacao", value: formatDate(patches.lastInstall) }, { label: "Pendentes", value: patches.criticalPending }, { label: "Hotfixes instalados", value: patches.installedHotfixCount }, { label: "Build Windows", value: patches.windowsBuild, mono: true }, { label: "Reboot pendente", value: patches.rebootPending == null ? "Indeterminado" : patches.rebootPending ? "Sim" : "Não" }, { label: "Motivos reboot", value: (patches.rebootReasons || []).join(", ") || "-" }]) +
-            '<div class="endpoint-remote-actions-grid">' + actionButton("windows_update_scan", "Verificar atualizações", "search-check") + '<button type="button" data-windows-update-open>' + icon("download-cloud") + 'Instalar atualizações autorizadas</button></div></article>' +
+            '<div class="endpoint-remote-actions-grid">' +
+                nativeActionButton(detail, "windows_update_scan", "Verificar atualizações", "search-check") +
+                nativeActionButton(detail, "windows_update_install", "Instalar atualizações autorizadas", "download-cloud", "data-windows-update-open") +
+            '</div></article>' +
             '<article class="panel endpoint-dense-card"><header><h2>' + icon("download") + 'Patches pendentes</h2></header>' + (pending.length ? '<div class="endpoint-task-list">' + pending.map(function (patch) { return '<article><span class="severity-badge severity-' + escapeHtml(patch.severity || "info") + '">' + escapeHtml(patch.kb || "KB") + '</span><div><strong>' + escapeHtml(patch.title) + '</strong><p>' + escapeHtml(labels[patch.severity] || patch.severity || "Info") + '</p></div></article>'; }).join("") + '</div>' : emptyState("Sem patches pendentes", "A coleta read-only nao retornou atualizacoes pendentes.", "check-circle")) + '</article>' +
             '<article class="panel endpoint-dense-card endpoint-span-2"><header><h2>' + icon("history") + 'Historico recente</h2></header>' + (history.length ? '<div class="endpoint-task-list">' + history.map(function (item) { return '<article><span class="agent-version-pill agent-current">' + escapeHtml(item.status || "ok") + '</span><div><strong>' + escapeHtml(item.title) + '</strong><p>' + escapeHtml(item.when || "-") + '</p></div></article>'; }).join("") + '</div>' : emptyState("Sem historico de patches", "Nenhuma execucao registrada.", "history")) + '</article></div>';
     }
@@ -1400,7 +1420,7 @@
             return item && item.display_in_quick_actions;
         });
         const diagnosticButtons = actions.filter(function (item) {
-            return item.category !== 'operations';
+            return item.category !== 'operations' && item.id !== 'windows_restart';
         }).map(function (item) {
             const available = asObject(item.availability);
             const button = actionButton(item.id, item.name, item.icon);
@@ -1414,10 +1434,17 @@
             const reason = available.reason || 'Ação indisponível para este operador ou endpoint';
             return '<div class="endpoint-action-availability"><button type="button" class="endpoint-quick-action-button" data-endpoint-action="' + escapeHtml(item.id) + '"' + (available.enabled ? '' : ' disabled title="' + escapeHtml(reason) + '"') + '><i data-lucide="' + escapeHtml(item.icon || 'circle') + '"></i><span>' + escapeHtml(item.name) + '</span></button>' + (available.enabled ? '' : '<small>' + escapeHtml(reason) + '</small>') + '</div>';
         });
+        const restartButtons = actions.filter(function (item) {
+            return item.id === 'windows_restart';
+        }).map(function (item) {
+            const available = asObject(item.availability);
+            const reason = available.reason || 'Ação indisponível para este operador ou endpoint';
+            return '<div class="endpoint-action-availability"><button type="button" class="endpoint-quick-action-button" data-endpoint-action="' + escapeHtml(item.id) + '"' + (available.enabled ? '' : ' disabled title="' + escapeHtml(reason) + '"') + '><i data-lucide="' + escapeHtml(item.icon || 'power') + '"></i><span>' + escapeHtml(item.name) + '</span></button>' + (available.enabled ? '' : '<small>' + escapeHtml(reason) + '</small>') + '</div>';
+        });
         return {
             core: renderTaskCategory("Diagnósticos", "stethoscope", diagnosticButtons, {id:"diagnostics",grid:"four"}) +
                 renderTaskCategory("Operações", "settings-2", operationalButtons, {id:"operations",grid:"three"}),
-            maintenance: renderTaskCategory("Manutenção do agente", "wrench", agentManagementButtons, {id:"maintenance",grid:"four"}),
+            maintenance: renderTaskCategory("Manutenção", "wrench", agentManagementButtons.concat(restartButtons), {id:"maintenance",grid:"four"}),
             critical: renderTaskCategory("Ações críticas", "shield-alert", lifecycleButtons, {id:"critical",grid:"two",danger:true})
         };
     }

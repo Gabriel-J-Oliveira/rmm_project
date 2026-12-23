@@ -176,6 +176,34 @@ class AdministrativeActionTests(TestCase):
             self.assertEqual(response.json()['result_id'], 'synthetic-admin-ack')
         self.assertEqual(AgentJobResultReceipt.objects.filter(job=job).count(), 1)
 
+    def test_gpupdate_completion_requires_native_process_evidence_for_success(self):
+        from .administrative_actions import validate_completion
+        job = create_action_job(self.operator, self.machine.pk, payload('gpupdate'))
+        output = {'schema_version': 1, 'action_id': 'gpupdate', 'action_version': 1, 'success': True,
+            'request_accepted': True, 'processing_confirmed': True, 'process_exit_code': 0,
+            'scope': 'computer', 'completion_evidence': 'gpupdate_exit_code_zero'}
+        validate_completion('gpupdate', {}, output)
+        for invalid in (
+            {**output, 'process_exit_code': 1},
+            {**output, 'scope': 'user'},
+            {**output, 'completion_evidence': 'unverified'},
+            {key: value for key, value in output.items() if key != 'completion_evidence'},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_completion('gpupdate', {}, invalid)
+        legacy = {'schema_version': 1, 'action_id': 'gpupdate', 'action_version': 1,
+            'success': True, 'request_accepted': True, 'processing_confirmed': False}
+        validate_completion('gpupdate', {}, legacy)
+        legacy['processing_confirmed'] = True
+        with self.assertRaises(ValueError):
+            validate_completion('gpupdate', {}, legacy)
+        self.assertEqual(job.timeout_seconds, 600)
+
+    def test_gpupdate_timeout_contract_allows_native_wait_but_not_arbitrary_extension(self):
+        job = create_action_job(self.operator, self.machine.pk, payload('gpupdate'))
+        self.assertEqual(job.timeout_seconds, 600)
+        self.assertEqual(job.payload['action_id'], 'gpupdate')
+
     def test_service_completion_expected_state_and_binding_required_for_manual_jobs(self):
         job = AgentJob.objects.create(endpoint=self.machine, created_by=self.operator.username,
             job_type='operational_action', payload=payload(), timeout_seconds=15)

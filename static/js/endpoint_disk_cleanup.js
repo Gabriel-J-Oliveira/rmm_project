@@ -68,12 +68,24 @@
 
     function renderGate() {
         openButton.disabled = !(gate && gate.can_preview);
-        openButton.title = openButton.disabled ? ((gate && gate.reason) || "disk_cleanup_forbidden") : "Pré-visualizar limpeza permitida neste endpoint";
+        const reasons = {
+            action_capability_unconfirmed: "O agente ainda não confirmou a capacidade de limpeza de disco.",
+            disk_cleanup_forbidden: "Seu usuário não tem autorização para consultar a limpeza de disco.",
+            endpoint_not_found: "O endpoint não foi encontrado.",
+            disk_cleanup_disabled: "A limpeza de disco está desabilitada no backend."
+        };
+        const reason = gate && gate.reason;
+        openButton.title = openButton.disabled
+            ? (reasons[reason] || (reason ? "Disponibilidade da limpeza não confirmada (" + reason + ")." : "Não foi possível confirmar a disponibilidade da limpeza de disco."))
+            : "Pré-visualizar limpeza permitida neste endpoint";
     }
 
     async function loadGate() {
         try { gate = await request(apiUrl()); renderGate(); }
-        catch (_) { gate = null; renderGate(); }
+        catch (error) {
+            gate = { can_preview: false, reason: error && error.message ? error.message : "availability_check_failed" };
+            renderGate();
+        }
     }
 
     function selectionForm() {
@@ -87,7 +99,7 @@
             '<fieldset class="dc-categories"><legend>Categorias</legend>' + categories.map((item, index) =>
                 '<label><input type="checkbox" data-dc-category value="' + item[0] + '"' + (index === 0 ? ' checked' : '') + '><span>' + item[1] + '</span></label>').join("") + '</fieldset>' +
             '<div class="dc-fields"><label>Idade mínima (dias)<input data-dc-age type="number" min="1" max="3650" value="15" required></label>' +
-            '<label>Limite por execução<input data-dc-max type="number" min="1" max="10737418240" value="1073741824" required></label>' +
+            '<label>Limite por execução (MB; máximo 10 GB)<input data-dc-max type="number" min="1" max="10240" value="1024" required></label>' +
             '<label>Volume<input data-dc-volume type="text" value="C:" maxlength="2" pattern="[A-Za-z]:" required></label></div>' +
             '<button type="button" data-dc-preview>Gerar prévia</button><div data-dc-result></div>';
         content.querySelector("[data-dc-preview]").addEventListener("click", startPreview);
@@ -141,11 +153,13 @@
         if (busy) return;
         const categories = Array.from(content.querySelectorAll("[data-dc-category]:checked")).map(item => item.value);
         const age = Number(content.querySelector("[data-dc-age]").value);
-        const maxBytes = Number(content.querySelector("[data-dc-max]").value);
+        const maxMegabytes = Number(content.querySelector("[data-dc-max]").value);
         const volume = content.querySelector("[data-dc-volume]").value;
-        if (!categories.length || !Number.isInteger(age) || !Number.isInteger(maxBytes) || !/^[A-Za-z]:$/.test(volume)) {
+        if (!categories.length || !Number.isInteger(age) || !Number.isInteger(maxMegabytes)
+            || maxMegabytes < 1 || maxMegabytes > 10240 || !/^[A-Za-z]:$/.test(volume)) {
             setStatus("Revise as categorias, idade, limite e volume informados.", "error"); return;
         }
+        const maxBytes = maxMegabytes * 1024 * 1024;
         busy = true; preview = null;
         content.querySelector("[data-dc-preview]").disabled = true;
         setStatus("Solicitando uma prévia limitada às categorias selecionadas…", "pending");

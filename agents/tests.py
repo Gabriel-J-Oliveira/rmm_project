@@ -1649,6 +1649,13 @@ class AgentOperationalJobProgressTests(TestCase):
         self.assertIn('Atualizacao nao aplicada', text)
         self.assertIn('targetVersion && installedVersion && targetVersion !== installedVersion', text)
 
+    def test_endpoint_detail_exposes_restart_action_and_confirmed_gpupdate_result(self):
+        js_path = settings.BASE_DIR / 'static' / 'js' / 'endpoint_detail.js'
+        text = js_path.read_text(encoding='utf-8')
+        self.assertIn("item.id === 'windows_restart'", text)
+        self.assertIn('agentManagementButtons.concat(restartButtons)', text)
+        self.assertIn('processing_confirmed === true && policyOutput.scope === "computer"', text)
+
     def test_waiting_health_check_stale_after_five_minutes(self):
         now = timezone.now()
         job = AgentJob.objects.create(
@@ -1675,6 +1682,11 @@ class AgentOperationalJobProgressTests(TestCase):
         self.assertEqual(sanitized['nested']['Authorization'], '[REDACTED]')
         self.assertIn('[REDACTED]', sanitized['message'])
         self.assertNotIn('secret-value', json.dumps(sanitized))
+
+    def test_sanitizer_keeps_default_list_bound_and_accepts_action_specific_limit(self):
+        values = [{'index': index} for index in range(138)]
+        self.assertEqual(len(sanitize_job_value(values)), 100)
+        self.assertEqual(len(sanitize_job_value(values, max_list_items=200)), 138)
 
     def test_partial_result_keeps_running_and_final_result_completes_same_result_id(self):
         job = AgentJob.objects.create(endpoint=self.machine, job_type=AgentJob.TYPE_UPDATE_AGENT)

@@ -41,6 +41,7 @@ public interface IDiskCleanupAction
 public sealed class OperationalActions
 {
     public const int MaxTimeoutSeconds = 15;
+    public const int MaxGpUpdateTimeoutSeconds = 600;
     public const int MaxPrinterOperationTimeoutSeconds = 120;
     public const int MaxWindowsUpdateTimeoutSeconds = 14400;
     public const int MaxWindowsRestartTimeoutSeconds = 3900;

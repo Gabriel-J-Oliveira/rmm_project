@@ -137,7 +137,8 @@ public sealed class JobExecutionPolicy
 
     public static int ResolveTimeoutSeconds(AgentJobRequest job)
     {
-        TimeSpan fallback = IsWindowsUpdateInstall(job)
+        TimeSpan fallback = IsGpUpdate(job) ? TimeSpan.FromSeconds(OperationalActions.MaxGpUpdateTimeoutSeconds)
+            : IsWindowsUpdateInstall(job)
             ? TimeSpan.FromSeconds(OperationalActions.MaxWindowsUpdateTimeoutSeconds)
             : IsWindowsRestart(job) ? TimeSpan.FromSeconds(OperationalActions.MaxWindowsRestartTimeoutSeconds)
             : IsPrinterProfileOperation(job)
@@ -150,7 +151,8 @@ public sealed class JobExecutionPolicy
         int requested = job.TimeoutSeconds <= 0 ? (int)fallback.TotalSeconds : job.TimeoutSeconds;
         int min = 5;
         int max = job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase)
-            ? IsWindowsUpdateInstall(job) ? OperationalActions.MaxWindowsUpdateTimeoutSeconds
+            ? IsGpUpdate(job) ? OperationalActions.MaxGpUpdateTimeoutSeconds
+                : IsWindowsUpdateInstall(job) ? OperationalActions.MaxWindowsUpdateTimeoutSeconds
                 : IsWindowsRestart(job) ? OperationalActions.MaxWindowsRestartTimeoutSeconds
                 : IsPrinterProfileOperation(job) ? OperationalActions.MaxPrinterOperationTimeoutSeconds
                 : IsDiskCleanup(job) ? 900
@@ -166,6 +168,11 @@ public sealed class JobExecutionPolicy
             120;
         return Math.Clamp(requested, min, max);
     }
+
+    private static bool IsGpUpdate(AgentJobRequest job) =>
+        job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase)
+        && job.Payload.TryGetValue("action_id", out object? value)
+        && string.Equals(value?.ToString(), "gpupdate", StringComparison.Ordinal);
 
     private static bool IsApprovedScript(AgentJobRequest job) =>
         job.Type.Equals("operational_action", StringComparison.OrdinalIgnoreCase)
