@@ -1063,6 +1063,39 @@ def _update_completion_health_confirmed(job, payload):
     return compare_versions(installed_version, target_version) == 0 and health_confirmed
 
 
+def _is_late_timed_out_update_completion(job, incoming_status, payload, result_id):
+    """Accept only a dispatched update's late, positively verified completion."""
+    if (
+        job is None
+        or job.job_type != AgentJob.TYPE_UPDATE_AGENT
+        or job.status != AgentJob.STATUS_TIMED_OUT
+        or incoming_status != AgentJob.STATUS_COMPLETED
+        or not result_id
+        or not (job.dispatched_at or job.started_at)
+    ):
+        return False
+    result = _payload_result(payload)
+    target_version = _explicit_update_target(job)
+    reported_target = str(result.get('target_version') or result.get('targetVersion') or '').strip()
+    installed_version = _update_installed_version(payload)
+    update_status = str(result.get('update_status') or result.get('status') or '').strip().lower()
+    previous_result = job.result if isinstance(job.result, dict) else {}
+    previous_update_id = str(previous_result.get('update_id') or '').strip()
+    incoming_update_id = str(result.get('update_id') or '').strip()
+    return bool(
+        target_version
+        and reported_target
+        and compare_versions(reported_target, target_version) == 0
+        and installed_version
+        and compare_versions(installed_version, target_version) == 0
+        and _update_completion_health_confirmed(job, payload)
+        and (not previous_update_id or incoming_update_id == previous_update_id)
+        and result.get('rollback_performed') is not True
+        and result.get('rollback_required') is not True
+        and update_status in {'success', 'completed'}
+    )
+
+
 def _update_installed_version(payload):
     result = _payload_result(payload)
     details = result.get('details') if isinstance(result.get('details'), dict) else {}
@@ -2083,6 +2116,14 @@ class AgentJobsResultView(APIView):
             )
         receipt = None
         late_rollback = _is_late_update_rollback_resolution(job, job_status, payload)
+        late_timed_out_update_completion = _is_late_timed_out_update_completion(
+            job, job_status, payload, result_id,
+        )
+        if (
+            late_timed_out_update_completion
+            and AgentJobResultReceipt.objects.filter(job=job, conflict_count__gt=0).exists()
+        ):
+            late_timed_out_update_completion = False
         windows_update_late_resolution = False
         printer_operation_late_resolution = False
         if (job is not None and job.job_type == AgentJob.TYPE_OPERATIONAL_ACTION
@@ -2115,8 +2156,19 @@ class AgentJobsResultView(APIView):
             receipt = AgentJobResultReceipt.objects.filter(result_id=result_id).select_related('job', 'endpoint').first()
             if receipt:
                 receipt.last_seen_at = timezone.now()
+                if (
+                    late_timed_out_update_completion
+                    and (
+                        receipt.job_id != job.id
+                        or receipt.conflict_count
+                        or receipt.last_conflict_at
+                        or AgentJobResultReceipt.objects.filter(job=job, conflict_count__gt=0).exists()
+                    )
+                ):
+                    late_timed_out_update_completion = False
                 if receipt.payload_sha256 != payload_hash:
-                    if receipt.progressions.filter(payload_sha256=payload_hash).exists():
+                    progression_exists = receipt.progressions.filter(payload_sha256=payload_hash).exists()
+                    if progression_exists and not late_timed_out_update_completion:
                         return Response(
                             {
                                 'status': 'ok', 'duplicate': True, 'result_id': result_id,
@@ -2134,19 +2186,21 @@ class AgentJobsResultView(APIView):
                             job.status not in RESULT_FINAL_STATUSES
                             or _is_update_interrupted_resolution(job, job_status)
                             or late_rollback
+                            or late_timed_out_update_completion
                             or windows_update_late_resolution
                             or printer_operation_late_resolution
                         )
                         and job_status in RESULT_FINAL_STATUSES
                     )
                     if same_job_progression:
-                        AgentJobResultReceiptProgression.objects.create(
-                            receipt=receipt,
-                            payload_sha256=payload_hash,
-                            payload=_sanitize_agent_payload(payload),
-                            job_status=job_status,
-                            update_id=str(_payload_result(payload).get('update_id') or ''),
-                        )
+                        if not progression_exists:
+                            AgentJobResultReceiptProgression.objects.create(
+                                receipt=receipt,
+                                payload_sha256=payload_hash,
+                                payload=_sanitize_agent_payload(payload),
+                                job_status=job_status,
+                                update_id=str(_payload_result(payload).get('update_id') or ''),
+                            )
                         receipt.save(update_fields=['last_seen_at'])
                     else:
                         receipt.conflict_count += 1
@@ -2173,18 +2227,19 @@ class AgentJobsResultView(APIView):
                         )
                 else:
                     receipt.save(update_fields=['last_seen_at'])
-                    return Response(
-                        {
-                            'status': 'ok',
-                            'duplicate': True,
-                            'result_id': result_id,
-                            'machine_id': machine.machine_id or str(machine.id),
-                            'job_id': str(receipt.job_id or job_id),
-                            'job_status': receipt.job.status if receipt.job else job_status,
-                            'updated': False,
-                        },
-                        status=status.HTTP_200_OK,
-                    )
+                    if not late_timed_out_update_completion:
+                        return Response(
+                            {
+                                'status': 'ok',
+                                'duplicate': True,
+                                'result_id': result_id,
+                                'machine_id': machine.machine_id or str(machine.id),
+                                'job_id': str(receipt.job_id or job_id),
+                                'job_status': receipt.job.status if receipt.job else job_status,
+                                'updated': False,
+                            },
+                            status=status.HTTP_200_OK,
+                        )
         if (job is not None and job.job_type == AgentJob.TYPE_INSTALL_SOFTWARE
                 and isinstance(job.payload, dict) and job.payload.get('schema_version') == 2
                 and job.status not in {AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING}):
@@ -2239,6 +2294,7 @@ class AgentJobsResultView(APIView):
                     return Response({'error': 'telemetry_confirmation_invalid'}, status=status.HTTP_400_BAD_REQUEST)
             if job.status in RESULT_FINAL_STATUSES and not (
                 _is_update_interrupted_resolution(job, incoming_status) or late_rollback
+                or late_timed_out_update_completion
                 or windows_update_late_resolution or printer_operation_late_resolution
             ):
                 logger.info(
@@ -2488,6 +2544,7 @@ class AgentJobsResultView(APIView):
                         previous_status == AgentJob.STATUS_INTERRUPTED
                         or (previous_status == AgentJob.STATUS_FAILED and previous_error_code == 'JOB_INTERRUPTED')
                         or previous_stage in {'awaiting_reconciliation', 'restarting'}
+                        or (previous_status == AgentJob.STATUS_TIMED_OUT and late_timed_out_update_completion)
                     )
                 ):
                     create_audit_event(
