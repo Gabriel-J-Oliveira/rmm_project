@@ -647,6 +647,45 @@ class SoftwarePackageApiTests(TransactionTestCase):
         self.assertEqual(unsupported_item['operations']['install']['reason'], 'agent_capability_unconfirmed')
         self.assertEqual(AgentJob.objects.count(), 0)
 
+    def test_operation_options_distinguish_physical_identity_from_heartbeat_version(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        package = self._approved_profile_package()
+        endpoint = self._endpoint_with_software_capability()
+        heartbeat = InventorySnapshot.objects.get(machine=endpoint)
+        heartbeat.raw_payload['agent_version'] = '03c-a-previous'
+        heartbeat.save(update_fields=['raw_payload'])
+
+        response = self.client.get(reverse('api-software-operation-options', kwargs={'endpoint_id': endpoint.pk}))
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.json()
+        self.assertTrue(data['endpoint']['identity_valid'])
+        self.assertFalse(data['endpoint']['agent_version_matches'])
+        self.assertEqual(data['endpoint']['registered_agent_version'], endpoint.agent_version)
+        self.assertEqual(data['endpoint']['heartbeat_agent_version'], '03c-a-previous')
+        item = next(row for row in data['items'] if row['id'] == str(package.pk))
+        self.assertFalse(item['operations']['install']['available'])
+        self.assertEqual(item['operations']['install']['reason'], 'agent_capability_unconfirmed')
+        with self.assertRaises(SoftwareOperationBlocked) as dispatch_blocked:
+            create_software_operation_job(self.operator, endpoint.pk, package.pk, 'install', str(UUID(int=1)))
+        self.assertEqual(dispatch_blocked.exception.code, 'agent_capability_unconfirmed')
+        self.assertFalse(AgentJob.objects.exists())
+
+        # A stale heartbeat and a duplicated machine_id remain identity blocks.
+        heartbeat.received_at = timezone.now() - timedelta(minutes=16)
+        heartbeat.save(update_fields=['received_at'])
+        stale = self.client.get(reverse('api-software-operation-options', kwargs={'endpoint_id': endpoint.pk})).json()
+        self.assertFalse(stale['endpoint']['identity_valid'])
+        self.assertEqual(next(row for row in stale['items'] if row['id'] == str(package.pk))
+                         ['operations']['install']['reason'], 'endpoint_identity_invalid')
+
+        endpoint = self._endpoint_with_software_capability(machine_id=endpoint.machine_id)
+        duplicate = self.client.get(reverse('api-software-operation-options', kwargs={'endpoint_id': endpoint.pk})).json()
+        self.assertFalse(duplicate['endpoint']['identity_valid'])
+        self.assertEqual(next(row for row in duplicate['items'] if row['id'] == str(package.pk))
+                         ['operations']['install']['reason'], 'endpoint_identity_invalid')
+        self.assertFalse(AgentJob.objects.exists())
+
     def test_operation_options_require_operator_and_do_not_require_campaign_flag(self):
         endpoint = self._endpoint_with_software_capability()
         user = get_user_model().objects.create_user('software-options-homologated')

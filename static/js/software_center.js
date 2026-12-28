@@ -598,6 +598,7 @@
             var endpoint = payload.endpoint || {};
             identityNode.textContent = endpoint.hostname + ' · UUID ' + endpoint.id + ' · Machine ID ' + (endpoint.machine_id || 'ausente') +
                 (endpoint.online ? ' · Online' : ' · Offline') + (endpoint.identity_valid ? ' · identidade íntegra' : ' · identidade inválida') +
+                (endpoint.agent_version_matches === false ? ' · versão do heartbeat difere (registrada ' + (endpoint.registered_agent_version || 'desconhecida') + ', heartbeat ' + (endpoint.heartbeat_agent_version || 'desconhecida') + ')' : '') +
                 (endpoint.active_job ? ' · já existe job ativo' : '');
             root.dataset.operationEndpointHostname = endpoint.hostname || '';
             root.dataset.operationEndpointMachineId = endpoint.machine_id || '';
@@ -676,7 +677,12 @@
                 endpointSelect.innerHTML = '<option value="">Selecione um endpoint</option>' + (payload.items || []).map(function (item) {
                     return '<option value="' + esc(item.id) + '">' + esc(item.hostname) + ' · ' + esc(item.machine_id || 'sem Machine ID') + ' · ' + esc(item.status) + '</option>';
                 }).join('');
-                if ((payload.items || []).some(function (item) { return item.id === retained; })) endpointSelect.value = retained;
+                if ((payload.items || []).some(function (item) { return item.id === retained; })) {
+                    endpointSelect.value = retained;
+                    // A repeated search is also an explicit refresh. Heartbeat
+                    // and capability eligibility can change while the form is open.
+                    loadManualOperationOptions(retained);
+                }
                 else if (retained) loadManualOperationOptions('');
             }).catch(function (error) { root.querySelector('[data-operation-eligibility]').textContent = error.message; });
         }
