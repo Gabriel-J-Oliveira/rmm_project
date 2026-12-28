@@ -285,3 +285,86 @@ class StaleSentJobReconciliationTests(TestCase):
         self.assertEqual(job.status, AgentJob.STATUS_TIMED_OUT)
         self.assertEqual(self.machine.agent_version, '0.1.1.0-rc17')
         self.assertEqual(AuditEvent.objects.filter(event_type='job.result_conflict').count(), 1)
+
+    def test_periodic_reconciliation_dry_run_then_times_out_without_creating_jobs(self):
+        import json
+        from unittest.mock import patch
+        from agents.management.commands.reconcile_stale_agent_jobs import Command
+
+        running = self.job(status=AgentJob.STATUS_RUNNING)
+        running.expires_at = self.now - timedelta(seconds=1)
+        running.save(update_fields=['expires_at'])
+        queued = self.job(status=AgentJob.STATUS_QUEUED)
+        before_count = AgentJob.objects.count()
+        command = Command()
+        dry_output = StringIO()
+        command.stdout = dry_output
+        with patch('agents.management.commands.reconcile_stale_agent_jobs.timezone.now', return_value=self.now):
+            command.handle(limit=100, dry_run=True)
+        self.assertEqual(json.loads(dry_output.getvalue())['eligible_for_timeout'], 1)
+        running.refresh_from_db()
+        self.assertEqual(running.status, AgentJob.STATUS_RUNNING)
+        self.assertEqual(AgentJob.objects.count(), before_count)
+
+        apply_output = StringIO()
+        command.stdout = apply_output
+        with patch('agents.management.commands.reconcile_stale_agent_jobs.timezone.now', return_value=self.now):
+            command.handle(limit=100, dry_run=False)
+        result = json.loads(apply_output.getvalue())
+        running.refresh_from_db()
+        queued.refresh_from_db()
+        self.assertEqual(running.status, AgentJob.STATUS_TIMED_OUT)
+        self.assertEqual(queued.status, AgentJob.STATUS_QUEUED)
+        self.assertEqual(AgentJob.objects.count(), before_count)
+        self.assertEqual(result['job_ids_timed_out'], [str(running.pk)])
+        self.assertEqual(result['redispatches_created'], 0)
+        self.assertTrue(AuditEvent.objects.filter(
+            event_type='job.admin_timeout', endpoint=self.machine, metadata__job_id=str(running.pk),
+        ).exists())
+
+    def test_periodic_reconciliation_preserves_terminal_evidence_and_receipt_conflicts(self):
+        from unittest.mock import patch
+        from agents.management.commands.reconcile_stale_agent_jobs import Command
+
+        terminal = self.job(status=AgentJob.STATUS_RUNNING)
+        terminal.result = {'update_status': 'completed', 'status': 'completed'}
+        terminal.result_id = str(uuid.uuid4())
+        terminal.result_received_at = self.now - timedelta(minutes=20)
+        terminal.expires_at = self.now - timedelta(seconds=1)
+        terminal.save(update_fields=['result', 'result_id', 'result_received_at', 'expires_at'])
+        conflicted = self.job(status=AgentJob.STATUS_RUNNING)
+        conflicted.expires_at = self.now - timedelta(seconds=1)
+        conflicted.save(update_fields=['expires_at'])
+        AgentJobResultReceipt.objects.create(
+            result_id=str(uuid.uuid4()), job=conflicted, endpoint=self.machine,
+            payload_sha256='0' * 64,
+            first_payload={'job_id': str(conflicted.pk), 'status': 'running',
+                           'result': {'update_status': 'runner_started'}},
+            conflict_count=1,
+        )
+
+        command = Command()
+        command.stdout = StringIO()
+        with patch('agents.management.commands.reconcile_stale_agent_jobs.timezone.now', return_value=self.now):
+            command.handle(limit=100, dry_run=False)
+        terminal.refresh_from_db()
+        conflicted.refresh_from_db()
+        self.assertEqual(terminal.status, AgentJob.STATUS_RUNNING)
+        self.assertEqual(conflicted.status, AgentJob.STATUS_RUNNING)
+
+    def test_maintenance_dry_run_routes_to_read_only_reconciliation(self):
+        from django.core.management import call_command
+        from .models import MaintenanceRun, MaintenanceTaskResult
+        from unittest.mock import patch
+
+        running = self.job(status=AgentJob.STATUS_RUNNING)
+        running.expires_at = self.now - timedelta(seconds=1)
+        running.save(update_fields=['expires_at'])
+        with patch('agents.management.commands.reconcile_stale_agent_jobs.timezone.now', return_value=self.now):
+            call_command('run_maintenance_tasks', dry_run=True,
+                         only=['reconcile_stale_agent_jobs'], stdout=StringIO())
+        running.refresh_from_db()
+        task = MaintenanceTaskResult.objects.get(task_name='reconcile_stale_agent_jobs')
+        self.assertEqual(running.status, AgentJob.STATUS_RUNNING)
+        self.assertEqual(task.status, MaintenanceTaskResult.STATUS_SUCCESS)
+        self.assertTrue(task.metadata['dry_run'])

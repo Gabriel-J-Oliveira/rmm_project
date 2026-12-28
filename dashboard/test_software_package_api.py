@@ -510,11 +510,11 @@ class SoftwarePackageApiTests(TransactionTestCase):
         package.refresh_from_db()
         return package
 
-    def _endpoint_with_software_capability(self, capability=True):
+    def _endpoint_with_software_capability(self, capability=True, machine_id=None):
         from uuid import uuid4
         from django.utils import timezone
         token = 'synthetic-software-agent-token-' + uuid4().hex
-        machine_id = 'software-cap-machine-' + uuid4().hex
+        machine_id = machine_id or ('software-cap-machine-' + uuid4().hex)
         endpoint = AgentMachine.objects.create(
             hostname='SOFTWARE-CAP-TEST', machine_id=machine_id, agent_token_hash=hash_agent_token(token),
             status=AgentMachine.STATUS_ONLINE, last_seen_at=timezone.now(), agent_version='03c-a-test',
@@ -661,7 +661,10 @@ class SoftwarePackageApiTests(TransactionTestCase):
         self.assertIn(denied.status_code, (302, 403))
 
     def test_manual_operation_endpoint_search_is_bounded_and_operator_scoped(self):
-        endpoint = self._endpoint_with_software_capability()
+        from uuid import uuid4
+        # Machine IDs are UUIDs too. Full identity search must preserve this
+        # exact match alongside the endpoint primary-key lookup path.
+        endpoint = self._endpoint_with_software_capability(machine_id=str(uuid4()))
         user = get_user_model().objects.create_user('software-endpoint-search')
         user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
         client = Client()
@@ -676,6 +679,25 @@ class SoftwarePackageApiTests(TransactionTestCase):
         self.assertFalse(AgentJob.objects.exists())
         denied = Client().get(reverse('api-software-operation-endpoints'))
         self.assertIn(denied.status_code, (302, 403))
+
+    def test_manual_endpoint_uuid_query_matches_endpoint_uuid_and_machine_id_exactly(self):
+        selected = self._endpoint_with_software_capability()
+        machine_id_endpoint = self._endpoint_with_software_capability(machine_id=str(selected.pk))
+        user = get_user_model().objects.create_user('software-endpoint-identity-collision')
+        user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
+        client = Client()
+        client.force_login(user)
+
+        by_endpoint_uuid = client.get(reverse('api-software-operation-endpoints'), {'q': str(selected.pk)})
+        self.assertEqual(by_endpoint_uuid.status_code, 200, by_endpoint_uuid.content)
+        self.assertEqual({item['id'] for item in by_endpoint_uuid.json()['items']},
+                         {str(selected.pk), str(machine_id_endpoint.pk)})
+
+        by_machine_id = client.get(reverse('api-software-operation-endpoints'), {'q': machine_id_endpoint.machine_id})
+        self.assertEqual(by_machine_id.status_code, 200, by_machine_id.content)
+        self.assertEqual({item['id'] for item in by_machine_id.json()['items']},
+                         {str(selected.pk), str(machine_id_endpoint.pk)})
+        self.assertFalse(AgentJob.objects.exists())
 
     def test_manual_endpoint_uuid_search_disambiguates_duplicate_hostnames(self):
         from uuid import uuid4
