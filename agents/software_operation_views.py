@@ -177,12 +177,13 @@ def software_operation_endpoints(request):
         from django.db.models import Q
         try:
             # UUID lookup is exact: never collapse duplicate hostnames or use
-            # a partial UUID as an endpoint identity.
+            # a partial UUID as an endpoint identity. Both the endpoint UUID
+            # and the agent's machine_id use UUID syntax, so check both fields.
             endpoint_uuid = uuid.UUID(query)
         except (TypeError, ValueError, AttributeError):
             endpoints = endpoints.filter(Q(hostname__icontains=query) | Q(machine_id__icontains=query))
         else:
-            endpoints = endpoints.filter(pk=endpoint_uuid)
+            endpoints = endpoints.filter(Q(pk=endpoint_uuid) | Q(machine_id__iexact=str(endpoint_uuid)))
     page = Paginator(endpoints.only('id', 'hostname', 'machine_id', 'status'), 50).get_page(page_number)
     return _no_store(JsonResponse({
         'items': [{'id': str(endpoint.pk), 'hostname': endpoint.hostname,

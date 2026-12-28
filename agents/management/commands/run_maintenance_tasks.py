@@ -16,6 +16,11 @@ TASKS = [
         'options': {},
     },
     {
+        'name': 'reconcile_stale_agent_jobs',
+        'dry_run': True,
+        'options': {'limit': 100},
+    },
+    {
         'name': 'evaluate_alerts',
         'dry_run': True,
         'options': {},
