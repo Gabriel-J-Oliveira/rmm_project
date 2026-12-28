@@ -106,10 +106,15 @@ def software_operation_options(request, endpoint_id):
     agent = raw.get('agent') if isinstance(raw.get('agent'), dict) else {}
     raw_capabilities = agent.get('capabilities', [])
     capabilities = {value for value in raw_capabilities if isinstance(value, str)} if isinstance(raw_capabilities, list) else set()
+    # Keep physical endpoint identity separate from agent-version/capability
+    # confirmation. A rollout can briefly leave a fresh heartbeat reporting
+    # the previous version; that must block dispatch, but it is not evidence
+    # that the endpoint UUID or machine_id is ambiguous.
     identity_ok = bool(endpoint.is_active and not endpoint.has_terminal_lifecycle and endpoint.machine_id
                        and AgentMachine.objects.filter(machine_id__iexact=endpoint.machine_id).count() == 1
-                       and raw.get('machine_id') == endpoint.machine_id
-                       and raw.get('agent_version') == endpoint.agent_version)
+                       and heartbeat and raw.get('machine_id') == endpoint.machine_id)
+    heartbeat_agent_version = raw.get('agent_version') if isinstance(raw.get('agent_version'), str) else ''
+    agent_version_matches = bool(heartbeat and heartbeat_agent_version == endpoint.agent_version)
     online = bool(endpoint.status == AgentMachine.STATUS_ONLINE and endpoint.last_seen_at
                   and endpoint.last_seen_at >= now - timedelta(minutes=15))
     active_job = AgentJob.objects.filter(endpoint=endpoint, status__in=(
@@ -133,7 +138,7 @@ def software_operation_options(request, endpoint_id):
                 reason = 'endpoint_job_conflict'
             elif not package_profile_binding_matches(package) or not package_operation_is_ready(package, operation):
                 reason = 'operation_not_configured'
-            elif not capability or capability not in capabilities:
+            elif not agent_version_matches or not capability or capability not in capabilities:
                 reason = 'agent_capability_unconfirmed'
             else:
                 try:
@@ -154,7 +159,11 @@ def software_operation_options(request, endpoint_id):
     return _no_store(JsonResponse({
         'endpoint': {'id': str(endpoint.pk), 'hostname': endpoint.hostname,
                      'machine_id': endpoint.machine_id, 'status': endpoint.status,
-                     'identity_valid': identity_ok, 'online': online, 'active_job': active_job},
+                     'identity_valid': identity_ok, 'online': online, 'active_job': active_job,
+                     'registered_agent_version': endpoint.agent_version,
+                     'heartbeat_agent_version': heartbeat_agent_version or None,
+                     'agent_version_matches': agent_version_matches,
+                     'heartbeat_received_at': heartbeat.received_at.isoformat() if heartbeat else None},
         'publisher_policy': (agent.get('software_publisher_policy')
                              if isinstance(agent.get('software_publisher_policy'), dict) else {}),
         'items': items,
