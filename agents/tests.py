@@ -1931,6 +1931,9 @@ class AgentOperationalJobProgressTests(TestCase):
         self.assertEqual(job.result_id, result_id)
         audit = AuditEvent.objects.get(endpoint=self.machine, event_type='update.reconciled')
         self.assertEqual(audit.metadata['previous_status'], AgentJob.STATUS_TIMED_OUT)
+        self.assertEqual(audit.metadata['previous_error_code'], 'JOB_RUNNING_TIMEOUT')
+        self.assertIsNotNone(audit.metadata['previous_finished_at'])
+        self.assertEqual(audit.metadata['reconciliation_source'], 'authenticated_late_result')
         self.assertTrue(AgentJobResultReceipt.objects.filter(job=job, result_id=result_id, conflict_count=0).exists())
 
     def test_timed_out_update_without_health_proof_remains_timed_out(self):

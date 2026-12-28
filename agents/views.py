@@ -2326,6 +2326,7 @@ class AgentJobsResultView(APIView):
                 )
             previous_status = job.status
             previous_error_code = str(job.error_code or '').upper()
+            previous_finished_at = job.finished_at
             previous_stage = _result_stage(job.result if isinstance(job.result, dict) else {})
             if (
                 job.job_type == AgentJob.TYPE_UPDATE_AGENT
@@ -2549,7 +2550,11 @@ class AgentJobsResultView(APIView):
                 ):
                     create_audit_event(
                         event_type='update.reconciled',
-                        title='Update reconciliado apos restart',
+                        title=(
+                            'Update reconciliado apos timeout'
+                            if previous_status == AgentJob.STATUS_TIMED_OUT and late_timed_out_update_completion
+                            else 'Update reconciliado apos restart'
+                        ),
                         description=f'Resultado final de update_agent reconciliado para {machine.hostname}.',
                         severity=AuditEvent.SEVERITY_SUCCESS if job.status == AgentJob.STATUS_COMPLETED else AuditEvent.SEVERITY_WARNING,
                         actor_type=AuditEvent.ACTOR_AGENT,
@@ -2559,7 +2564,10 @@ class AgentJobsResultView(APIView):
                             'job_id': str(job.id),
                             'result_id': result_id,
                             'previous_status': previous_status,
+                            'previous_error_code': previous_error_code,
+                            'previous_finished_at': previous_finished_at.isoformat() if previous_finished_at else None,
                             'previous_stage': previous_stage,
+                            'reconciliation_source': 'authenticated_late_result' if late_timed_out_update_completion else 'agent_final_result',
                             'final_status': job.status,
                             'error_code': job.error_code,
                             'target_version': job.payload.get('target_version', '') if isinstance(job.payload, dict) else '',
