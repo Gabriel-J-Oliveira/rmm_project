@@ -388,6 +388,7 @@ function encodeMsiTableStreamName(name) {
             const packageId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
             const jobIds = new Map();
             let raceMode = false;
+            let duplicateOptionsCalls = 0;
             let releaseDelayedOptions;
             const delayedOptions = new Promise(resolve => { releaseDelayedOptions = resolve; });
             let markDelayedEndpointRequestStarted;
@@ -404,14 +405,23 @@ function encodeMsiTableStreamName(name) {
                 })
             }));
             await page.route('**/api/software/endpoints/' + duplicateHostnameEndpointId + '/operation-options/', async route => {
+                duplicateOptionsCalls += 1;
+                const versionMismatch = duplicateOptionsCalls === 1;
                 await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({
-                    endpoint: {id: duplicateHostnameEndpointId, hostname: 'LAB-SOFTWARE-MANUAL', machine_id: 'lab-manual-machine-02', status: 'online', identity_valid: true, online: true, active_job: false},
+                    endpoint: {id: duplicateHostnameEndpointId, hostname: 'LAB-SOFTWARE-MANUAL', machine_id: 'lab-manual-machine-02', status: 'online', identity_valid: true, online: true, active_job: false,
+                        registered_agent_version: '0.1.1.0-rc49.10', heartbeat_agent_version: versionMismatch ? '0.1.1.0-rc49.9' : '0.1.1.0-rc49.10', agent_version_matches: !versionMismatch},
                     publisher_policy: {state: 'current', sequence: 1},
                     items: [{id: packageId, friendly_name: 'Synthetic Approved MSI', package_type: 'msi', version: '1.0.0',
                         artifact_sha256: 'a'.repeat(64), artifact_revision: 2, profile_revision: 3, profile_sha256: 'b'.repeat(64),
-                        operations: {install: {available: true}, update: {available: true}, uninstall: {available: true}}}]
+                        operations: Object.fromEntries(['install', 'update', 'uninstall'].map(operation => [operation,
+                            versionMismatch ? {available: false, reason: 'agent_capability_unconfirmed'} : {available: true}]))}]
                 })});
             });
+            await page.route('**/api/software/operation-endpoints/**', route => route.fulfill({
+                status: 200, contentType: 'application/json', body: JSON.stringify({items: [
+                    {id: duplicateHostnameEndpointId, hostname: 'LAB-SOFTWARE-MANUAL', machine_id: 'lab-manual-machine-02', status: 'online'}
+                ]})
+            }));
             await page.route('**/api/software/packages/' + packageId + '/operations/*/', async route => {
                 const operation = route.request().postDataJSON().operation;
                 const jobId = 'cccccccc-cccc-4ccc-8ccc-' + ({install:'000000000001', update:'000000000002', uninstall:'000000000003'}[operation]);
@@ -469,11 +479,16 @@ function encodeMsiTableStreamName(name) {
             assert.equal(await endpointSelect.inputValue(), duplicateHostnameEndpointId,
                 'A delayed response for an older UUID cannot replace the selected endpoint');
             assert.match(await manualForm.locator('[data-operation-endpoint-identity]').innerText(), new RegExp(duplicateHostnameEndpointId));
+            assert.match(await manualForm.locator('[data-operation-endpoint-identity]').innerText(), /versão do heartbeat difere/,
+                'A stale heartbeat version is explained separately from physical endpoint identity');
             raceMode = false;
+            await manualForm.locator('[data-operation-endpoint-query]').fill('LAB-SOFTWARE-MANUAL');
+            await manualForm.locator('[data-operation-endpoint-search]').click();
             await page.waitForFunction(expectedPackageId => {
                 const options = Array.from(document.querySelectorAll('[data-operation-package] option'));
                 return options.some(option => option.value === expectedPackageId);
             }, packageId);
+            assert.equal(duplicateOptionsCalls, 2, 'Repeating endpoint search refreshes current eligibility options');
             await manualForm.locator('[data-operation-package]').selectOption(packageId);
             await manualForm.locator('[data-operation-profile-select]').selectOption('3:' + 'b'.repeat(64));
             assert.match(await manualForm.locator('[data-operation-profile]').innerText(), /Perfil aprovado rev\. 3/);
