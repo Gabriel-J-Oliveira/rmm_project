@@ -157,13 +157,16 @@ internal static class AdministrativeActionTests
         if (File.Exists(spooler))
         {
             WindowsAdministrativeActionNative.ValidateResource("SyntheticWindowsService", ServiceType.Win32OwnProcess, 0, spooler);
+            WindowsAdministrativeActionNative.ValidateResource("SyntheticWindowsService", ServiceType.Win32OwnProcess, 0,
+                @"%SystemRoot%\System32\spoolsv.exe");
             try { WindowsAdministrativeActionNative.ValidateResource("WinDefend", ServiceType.Win32OwnProcess, 0, spooler); throw new Exception("Critical service accepted"); }
             catch (InvalidOperationException) { }
         }
         foreach (var invalid in new[] { ("AcmePilotService", ServiceType.KernelDriver, 0u, exe), ("AcmePilotService", ServiceType.Win32ShareProcess, 0u, exe),
             ("AcmePilotService", ServiceType.Win32OwnProcess, 1u, exe), ("AcmePilotService", ServiceType.Win32OwnProcess, 0u, exe + " --anything"),
             ("AcmePilotService", ServiceType.Win32OwnProcess, 0u, Path.Combine(windows, "regedit.exe")),
-            ("Spooler", ServiceType.Win32OwnProcess, 0u, Path.Combine(windows, "System32", "not-spoolsv.exe")) })
+            ("Spooler", ServiceType.Win32OwnProcess, 0u, Path.Combine(windows, "System32", "not-spoolsv.exe")),
+            ("AcmePilotService", ServiceType.Win32OwnProcess, 0u, @"%NIGHTOWL_UNKNOWN_ROOT%\service.exe") })
         {
             try { WindowsAdministrativeActionNative.ValidateResource(invalid.Item1, invalid.Item2, invalid.Item3, invalid.Item4); throw new Exception("Unsafe service metadata accepted"); }
             catch (InvalidOperationException) { }

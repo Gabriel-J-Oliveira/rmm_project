@@ -32,6 +32,30 @@ class ActionAvailabilityTests(AdministrativeActionTests):
         self.assertEqual(item['reason_code'], 'action_capability_unconfirmed')
         self.assertIn('operational_action:start_service:1', item['reason'])
 
+    def test_restart_uses_specialized_capability_availability(self):
+        self.machine.status = 'online'
+        self.machine.save(update_fields=['status'])
+        with (patch('agents.operational_actions.authorize'),
+              patch('agents.operational_actions.authorize_scope'),
+              patch('agents.internal_jobs.internal_capability', return_value=False),
+              patch('agents.restart_management.endpoint_allowed', return_value=(True, '')) as endpoint_allowed):
+            item = operational_action_availability(self.machine, self.operator)['windows_restart']
+        self.assertTrue(item['enabled'])
+        self.assertEqual(item['reason'], '')
+        endpoint_allowed.assert_called_once_with(self.machine, manual=True)
+
+    def test_restart_surfaces_specialized_capability_block(self):
+        self.machine.status = 'online'
+        self.machine.save(update_fields=['status'])
+        with (patch('agents.operational_actions.authorize'),
+              patch('agents.operational_actions.authorize_scope'),
+              patch('agents.internal_jobs.internal_capability', return_value=False),
+              patch('agents.restart_management.endpoint_allowed',
+                    return_value=(False, 'restart_capability_unconfirmed'))):
+            item = operational_action_availability(self.machine, self.operator)['windows_restart']
+        self.assertFalse(item['enabled'])
+        self.assertEqual(item['reason'], 'restart_capability_unconfirmed')
+
     def test_endpoint_detail_requires_central_auth_for_standard_actions(self):
         self.machine.status = 'offline'
         self.machine.save(update_fields=['status'])
