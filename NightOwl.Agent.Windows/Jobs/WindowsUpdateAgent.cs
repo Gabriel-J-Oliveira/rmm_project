@@ -62,21 +62,28 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
         dynamic? searcher = null;
         dynamic? result = null;
         dynamic? updates = null;
+        string stage = "session_creation";
         try
         {
             session = CreateCom("Microsoft.Update.Session");
+            stage = "searcher_creation";
             searcher = session.CreateUpdateSearcher();
+            stage = "searcher_configuration";
             // ssDefault (0) preserves the source selected by Windows policy, including WSUS/GPO.
             searcher.ServerSelection = 0;
             searcher.Online = true;
+            stage = "search";
             result = searcher.Search("IsInstalled=0 and IsHidden=0");
+            stage = "result_validation";
             EnsureSuccessfulSearch(result);
+            stage = "result_enumeration";
             updates = result.Updates;
             var rows = new List<Dictionary<string, object?>>();
             int count = Convert.ToInt32(updates.Count, CultureInfo.InvariantCulture);
             if (count > 200) throw new InvalidOperationException("windows_update_result_limit_exceeded");
             for (int index = 0; index < count; index++)
             {
+                stage = "update_mapping";
                 dynamic update = updates.Item(index);
                 try
                 {
@@ -93,7 +100,60 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
             }
             return rows;
         }
+        catch (WindowsUpdateScanException)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            COMException? comException = FindComException(exception);
+            throw new WindowsUpdateScanException(stage, exception, hresult: comException is null ? null :
+                "0x" + unchecked((uint)comException.ErrorCode).ToString("X8", CultureInfo.InvariantCulture));
+        }
         finally { Release(updates); Release(result); Release(searcher); Release(session); }
+    }
+
+    internal static Dictionary<string, object?> BuildScanFailureEvidence(WindowsUpdateScanException exception)
+    {
+        var evidence = new Dictionary<string, object?>
+        {
+            ["stage"] = exception.Stage,
+            ["result_code"] = exception.ResultCode
+        };
+        string? hresult = exception.HResultCode;
+        COMException? comException = exception.InnerException is null ? null : FindComException(exception.InnerException);
+        if (hresult is null && comException is not null)
+            hresult = "0x" + unchecked((uint)comException.ErrorCode).ToString("X8", CultureInfo.InvariantCulture);
+        if (hresult is not null) evidence["hresult"] = hresult;
+        return evidence;
+    }
+
+    internal sealed class WindowsUpdateScanException : Exception
+    {
+        internal WindowsUpdateScanException(string stage, Exception? innerException,
+            int? resultCode = null, string? hresult = null)
+            : base("windows_update_source_unavailable", innerException)
+        {
+            Stage = stage;
+            ResultCode = resultCode;
+            HResultCode = hresult;
+            if (hresult is not null && hresult.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                && uint.TryParse(hresult.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint code))
+                HResult = unchecked((int)code);
+            else if (innerException is not null)
+                HResult = innerException.HResult;
+        }
+
+        internal string Stage { get; }
+        internal int? ResultCode { get; }
+        internal string? HResultCode { get; }
+    }
+
+    private static COMException? FindComException(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+            if (current is COMException comException) return comException;
+        return null;
     }
 
     public object Install(AgentConfig config, AgentJobRequest job, CancellationToken ct)
@@ -607,7 +667,7 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
         int resultCode = Convert.ToInt32(result.ResultCode, CultureInfo.InvariantCulture);
         string hresult = FormatHResult(result.HResult);
         if (!IsSuccessfulWuaOperation(resultCode, hresult))
-            throw new InvalidOperationException("windows_update_search_incomplete");
+            throw new WindowsUpdateScanException("result_validation", null, resultCode, hresult);
     }
 
     public static bool IsSuccessfulWuaOperation(int resultCode, string hresult) =>

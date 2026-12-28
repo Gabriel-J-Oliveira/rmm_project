@@ -8,7 +8,13 @@ const ctx = {agentLifecycleActionButtons: () => ['UNINSTALL'], purgeActionButton
     operationalLabels: {flush_dns: 'DNS', query_service: 'Serviço'}, asObject: x => x || {},
     escapeHtml: x => String(x)};
 vm.runInNewContext(source.slice(start, end) + ';this.render = renderTasks;', ctx);
-const groups = ctx.render({operationalActions: {flush_dns: {enabled: true}, query_service: {enabled: false}}});
+const nativeAction = (id, category, enabled, reason = '') => ({id, category, name: id, display_in_quick_actions: true,
+    availability: {enabled, reason}});
+const groups = ctx.render({nativeActions: {
+    ping: nativeAction('ping', 'diagnostics', true),
+    flush_dns: nativeAction('flush_dns', 'operations', true),
+    query_service: nativeAction('query_service', 'operations', false, 'Nenhum serviço autorizado.')
+}});
 assert(groups.core.includes('Diagnósticos'));
 assert(groups.core.includes('Operações'));
 assert(groups.core.includes('data-action-grid="four"'));
@@ -16,8 +22,8 @@ assert(groups.core.includes('data-action-grid="three"'));
 assert.match(groups.core, /<section class="endpoint-action-category/);
 assert.doesNotMatch(groups.core, /<details|<summary|<\/details>/, 'action categories remain open');
 assert(groups.core.includes('[ping]'));
-assert(groups.maintenance.includes('Manutenção do agente'));
-assert(groups.maintenance.indexOf('UPDATE') > groups.maintenance.indexOf('Manutenção do agente'));
+assert(groups.maintenance.includes('Manutenção'));
+assert(groups.maintenance.indexOf('UPDATE') > groups.maintenance.indexOf('Manutenção'));
 assert(groups.critical.includes('Ações críticas'));
 assert(groups.critical.indexOf('UNINSTALL') > groups.critical.indexOf('Ações críticas'));
 assert.match(groups.core, /data-endpoint-action="query_service" disabled/);

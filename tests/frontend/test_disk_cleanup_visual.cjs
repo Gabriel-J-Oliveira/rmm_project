@@ -41,7 +41,7 @@ const {chromium} = require('playwright');
                 const body = options.body ? JSON.parse(options.body) : {};
                 window.__diskCleanupCalls.push({method, pathname, body});
                 if (method === 'GET' && pathname.endsWith('/jobs/' + previewId + '/')) return response({job_id: previewId,
-                    status: 'completed', result: {mode: 'preview', job_id: previewId, preview_sha256: 'd'.repeat(64),
+                    status: 'completed', result: {mode: 'preview', preview_sha256: 'd'.repeat(64),
                         items, eligible_count_by_category: {windows_temp: 2}, estimated_bytes_by_category: {windows_temp: 3072},
                         skipped_by_category_reason: {'windows_temp:in_use': 1}, scan_limited: false, free_space_before_bytes: 100000}});
                 if (method === 'GET' && pathname.endsWith('/jobs/' + executeId + '/')) return response({job_id: executeId,
@@ -93,6 +93,7 @@ const {chromium} = require('playwright');
         assert(errors.length === 0, 'browser errors: ' + JSON.stringify(errors));
         const executeCalls = await page.evaluate(() => window.__diskCleanupCalls.filter(call => call.method === 'POST' && call.body.action === 'execute'));
         assert.equal(executeCalls.length, 1, 'one confirmed execution request');
+        assert.equal(executeCalls[0].body.preview_job_id, previewId, 'execution binds to the completed preview job returned by the API');
         assert.equal(executeCalls[0].body.preview_sha256, 'd'.repeat(64), 'execution bound to exact preview hash');
         assert(!Object.keys(executeCalls[0].body).some(key => /path|command/i.test(key)), 'no path or command parameter accepted');
         await page.screenshot({path: path.join(artifacts, 'disk-cleanup-mobile-result.png'), fullPage: true});

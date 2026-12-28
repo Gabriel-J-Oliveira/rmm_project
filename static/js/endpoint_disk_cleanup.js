@@ -120,8 +120,8 @@
             (historyRows ? '<ul>' + historyRows + '</ul>' : '<p class="dc-note">Nenhuma operação anterior deste operador neste endpoint.</p>') + '</section>');
     }
 
-    function showPreview(data) {
-        preview = data;
+    function showPreview(data, jobId) {
+        preview = { ...data, job_id: jobId };
         const categories = data.eligible_count_by_category || {};
         const estimates = data.estimated_bytes_by_category || {};
         const omitted = data.skipped_by_category_reason || {};
@@ -168,7 +168,7 @@
                 parameters: { categories, min_age_days: age, max_bytes: maxBytes, volume: volume.toUpperCase() } });
             const final = await poll(created.job_id, 15 * 60 * 1000);
             if (final.status !== "completed" || !final.result || final.result.mode !== "preview") throw new Error(final.error_code || "preview_unconfirmed");
-            showPreview(final.result);
+            showPreview(final.result, created.job_id);
             setStatus("Prévia concluída. Nenhum arquivo foi removido.", "success");
         } catch (error) { setStatus(error.message === "operation_status_pending" ? "A prévia ainda está pendente; não envie outra operação até consultar o job." : "Não foi possível validar a prévia: " + error.message, "error"); }
         finally { busy = false; const button = content.querySelector("[data-dc-preview]"); if (button) button.disabled = false; }

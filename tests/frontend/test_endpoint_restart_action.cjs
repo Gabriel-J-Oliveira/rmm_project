@@ -17,7 +17,28 @@ const context = {
 };
 vm.runInNewContext(source.slice(start, end) + '; this.renderQuickActions = renderQuickActions;', context);
 const html = context.renderQuickActions();
-assert.match(html, /data-endpoint-action="windows_restart"/);
-assert.match(html, /Gerenciar reinicialização/);
-assert.doesNotMatch(html, /data-endpoint-action="windows_restart" disabled/);
-console.log('endpoint restart quick action: visible and enabled when backend availability permits');
+assert.doesNotMatch(html, /Gerenciar reinicialização/, 'restart must not appear in generic quick actions');
+
+const tasksStart = source.indexOf('    function renderTasks(detail) {');
+const tasksEnd = source.indexOf('    function renderDiagnostics(detail) {', tasksStart);
+assert(tasksStart >= 0 && tasksEnd > tasksStart);
+const taskContext = {
+    agentLifecycleActionButtons: () => ['<button data-lifecycle>Encerrar</button>'],
+    agentManagementActionButtons: () => ['<button data-management>Gerenciar</button>'],
+    renderTaskCategory: (name, icon, buttons, options) => `<section data-category="${options.id}">${buttons.join('')}</section>`,
+    actionButton: (id, name) => `<button data-endpoint-action="${id}">${name}</button>`,
+    asObject: value => value && typeof value === 'object' ? value : {},
+    escapeHtml: value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]))
+};
+vm.runInNewContext(source.slice(tasksStart, tasksEnd) + ';this.renderTasks = renderTasks;', taskContext);
+const categories = taskContext.renderTasks({nativeActions: {windows_restart: context.endpointDetail.nativeActions.windows_restart}});
+assert.match(categories.critical, /data-endpoint-action="windows_restart"/, 'restart belongs in Ações Críticas');
+assert.doesNotMatch(categories.critical, /data-endpoint-action="windows_restart" disabled/, 'enabled specialized availability must leave the action enabled');
+assert.doesNotMatch(categories.maintenance, /windows_restart/, 'restart is not duplicated under maintenance');
+const unavailable = taskContext.renderTasks({nativeActions: {windows_restart: {
+    ...context.endpointDetail.nativeActions.windows_restart,
+    availability: {enabled: false, reason: 'restart_capability_unconfirmed'}
+}}});
+assert.match(unavailable.critical, /data-endpoint-action="windows_restart" disabled title="restart_capability_unconfirmed"/,
+  'specialized restart availability reason remains visible');
+console.log('endpoint restart action: specialized availability is rendered under Ações Críticas only');

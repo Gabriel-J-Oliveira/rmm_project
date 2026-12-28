@@ -882,7 +882,7 @@
 
     function renderQuickActions() {
         const items = Object.values(asObject(endpointDetail && endpointDetail.nativeActions)).filter(function (item) {
-            return item && item.display_in_quick_actions;
+            return item && item.display_in_quick_actions && item.id !== 'windows_restart';
         });
         if (!items.length) return emptyState("Nenhuma ação disponível", "As ações autorizadas aparecerão quando houver suporte e elegibilidade confirmados.", "lock");
         return '<div class="endpoint-action-groups"><section class="endpoint-action-group"><h3>Ações disponíveis</h3><div>' + items.map(function (item) {
@@ -894,10 +894,17 @@
 
     function jobResultLabel(job) {
         const result = job.resultJson || {};
+        if (job.status === "failed" && result.error_code === "admin_native_outcome_unconfirmed" && result.native_diagnostic) {
+            const diagnostic = result.native_diagnostic;
+            const nativeCode = Number.isInteger(diagnostic.native_error_code) ? " (Win32 " + diagnostic.native_error_code + ")" : "";
+            return "Falha nativa na etapa " + String(diagnostic.stage || "desconhecida") + nativeCode;
+        }
         if (job.type === "operational_action" && job.payload && job.payload.action_id === "gpupdate" && job.status === "completed") {
             const policyOutput = result.output || result;
             return policyOutput.processing_confirmed === true && policyOutput.scope === "computer"
                 ? "Processamento das políticas do computador concluído (gpupdate confirmou código 0)"
+                : Number.isInteger(policyOutput.process_exit_code) && policyOutput.process_exit_code !== 0
+                    ? "gpupdate terminou com código " + policyOutput.process_exit_code + "; aplicação da política não confirmada"
                 : "Solicitação aceita; aplicação da política não confirmada";
         }
         if (job.progressMessage || job.progress_message) return job.progressMessage || job.progress_message;
@@ -1444,8 +1451,8 @@
         return {
             core: renderTaskCategory("Diagnósticos", "stethoscope", diagnosticButtons, {id:"diagnostics",grid:"four"}) +
                 renderTaskCategory("Operações", "settings-2", operationalButtons, {id:"operations",grid:"three"}),
-            maintenance: renderTaskCategory("Manutenção", "wrench", agentManagementButtons.concat(restartButtons), {id:"maintenance",grid:"four"}),
-            critical: renderTaskCategory("Ações críticas", "shield-alert", lifecycleButtons, {id:"critical",grid:"two",danger:true})
+            maintenance: renderTaskCategory("Manutenção", "wrench", agentManagementButtons, {id:"maintenance",grid:"four"}),
+            critical: renderTaskCategory("Ações críticas", "shield-alert", lifecycleButtons.concat(restartButtons), {id:"critical",grid:"three",danger:true})
         };
     }
 
