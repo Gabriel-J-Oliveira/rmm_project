@@ -2004,6 +2004,33 @@ class AgentOperationalJobProgressTests(TestCase):
         job.refresh_from_db()
         self.assertEqual(job.status, AgentJob.STATUS_TIMED_OUT)
 
+    def test_late_job_interrupted_cannot_overwrite_confirmed_update_success(self):
+        job, success_result_id, success_payload = self._timed_out_update_completion()
+        success = self.client.post(
+            '/api/agent/jobs/result/', data=success_payload, content_type='application/json',
+            HTTP_IDEMPOTENCY_KEY=success_result_id,
+        )
+        self.assertEqual(success.status_code, 200)
+
+        interrupted = self.client.post(
+            '/api/agent/jobs/result/',
+            data={
+                'job_id': str(job.id),
+                'status': 'failed',
+                'error_code': 'JOB_INTERRUPTED',
+                'result': {'update_status': 'runner_started', 'target_version': '0.1.1.0-rc49.10'},
+            },
+            content_type='application/json',
+            HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+        )
+
+        self.assertEqual(interrupted.status_code, 200)
+        self.assertTrue(interrupted.json()['ignored'])
+        job.refresh_from_db()
+        self.assertEqual(job.status, AgentJob.STATUS_COMPLETED)
+        self.assertEqual(job.error_code, '')
+        self.assertTrue(AuditEvent.objects.filter(endpoint=self.machine, event_type='update.reconciled').exists())
+
     def test_update_restart_interruption_can_reconcile_to_rollback(self):
         job = AgentJob.objects.create(
             endpoint=self.machine,
