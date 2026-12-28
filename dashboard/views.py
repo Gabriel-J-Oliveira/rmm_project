@@ -2750,6 +2750,13 @@ def operational_action_availability(endpoint, user):
         try:
             authorize(user, name)
             authorize_scope(user, endpoint, name)
+            if name == 'windows_restart':
+                from agents.restart_management import endpoint_allowed
+                allowed, reason = endpoint_allowed(endpoint, manual=True)
+                result[name]['enabled'] = allowed
+                if not allowed:
+                    result[name]['reason'] = reason
+                continue
             if not internal_capability(endpoint, f'operational_action:{name}:1'):
                 result[name]['reason'] = 'Capacidade do agente não confirmada em heartbeat recente.'
                 continue

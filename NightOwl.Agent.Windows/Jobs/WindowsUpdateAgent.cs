@@ -120,6 +120,7 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
             ["stage"] = exception.Stage,
             ["result_code"] = exception.ResultCode
         };
+        if (exception.WarningCount is int warningCount) evidence["warnings_count"] = warningCount;
         string? hresult = exception.HResultCode;
         COMException? comException = exception.InnerException is null ? null : FindComException(exception.InnerException);
         if (hresult is null && comException is not null)
@@ -131,12 +132,13 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
     internal sealed class WindowsUpdateScanException : Exception
     {
         internal WindowsUpdateScanException(string stage, Exception? innerException,
-            int? resultCode = null, string? hresult = null)
+            int? resultCode = null, string? hresult = null, int? warningCount = null)
             : base("windows_update_source_unavailable", innerException)
         {
             Stage = stage;
             ResultCode = resultCode;
             HResultCode = hresult;
+            WarningCount = warningCount;
             if (hresult is not null && hresult.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
                 && uint.TryParse(hresult.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint code))
                 HResult = unchecked((int)code);
@@ -147,6 +149,7 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
         internal string Stage { get; }
         internal int? ResultCode { get; }
         internal string? HResultCode { get; }
+        internal int? WarningCount { get; }
     }
 
     private static COMException? FindComException(Exception exception)
@@ -665,10 +668,20 @@ public sealed class WindowsUpdateAgent : IWindowsUpdateAction
     private static void EnsureSuccessfulSearch(dynamic result)
     {
         int resultCode = Convert.ToInt32(result.ResultCode, CultureInfo.InvariantCulture);
-        string hresult = FormatHResult(result.HResult);
-        if (!IsSuccessfulWuaOperation(resultCode, hresult))
-            throw new WindowsUpdateScanException("result_validation", null, resultCode, hresult);
+        dynamic? warnings = null;
+        int warningCount;
+        try
+        {
+            warnings = result.Warnings;
+            warningCount = Convert.ToInt32(warnings.Count, CultureInfo.InvariantCulture);
+        }
+        finally { Release(warnings); }
+        if (!IsCompleteSuccessfulSearch(resultCode, warningCount))
+            throw new WindowsUpdateScanException("result_validation", null, resultCode, warningCount: warningCount);
     }
+
+    public static bool IsCompleteSuccessfulSearch(int resultCode, int warningCount) =>
+        resultCode == 2 && warningCount == 0;
 
     public static bool IsSuccessfulWuaOperation(int resultCode, string hresult) =>
         resultCode == 2 && string.Equals(hresult, "0x00000000", StringComparison.OrdinalIgnoreCase);

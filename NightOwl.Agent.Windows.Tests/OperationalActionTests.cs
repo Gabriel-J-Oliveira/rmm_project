@@ -219,7 +219,10 @@ internal static class OperationalActionTests
                     (string)expiredEvaluation["operator"]! == "all",
                     "Expired policy window did not fail closed with the complete result envelope");
             }
-            Check(WindowsUpdateAgent.IsSuccessfulWuaOperation(2, "0x00000000") &&
+            Check(WindowsUpdateAgent.IsCompleteSuccessfulSearch(2, 0) &&
+                !WindowsUpdateAgent.IsCompleteSuccessfulSearch(2, 1) &&
+                !WindowsUpdateAgent.IsCompleteSuccessfulSearch(3, 0) &&
+                WindowsUpdateAgent.IsSuccessfulWuaOperation(2, "0x00000000") &&
                 !WindowsUpdateAgent.IsSuccessfulWuaOperation(3, "0x00000000") &&
                 !WindowsUpdateAgent.IsSuccessfulWuaOperation(2, "0x80244022"),
                 "Partial or failed WUA search/operation was treated as complete");

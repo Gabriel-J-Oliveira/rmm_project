@@ -233,6 +233,7 @@ internal sealed class WindowsAdministrativeActionNative : IAdministrativeActionN
     {
         if (!AdministrativeActions.SafeService(serviceName) || type != ServiceType.Win32OwnProcess || protection != 0)
             throw new InvalidOperationException();
+        image = Environment.ExpandEnvironmentVariables(image);
         if (image.StartsWith('"') && image.EndsWith('"')) image = image[1..^1];
         else if (image.Any(char.IsWhiteSpace)) throw new InvalidOperationException();
         if (!Path.IsPathFullyQualified(image) || !Regex.IsMatch(image, @"\A[A-Za-z]:\\") || image.Contains('"') || image.Contains('%') || !image.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))

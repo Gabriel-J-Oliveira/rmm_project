@@ -32,6 +32,17 @@ internal static class WindowsUpdateScanDiagnosticsTests
             failedSearch.HResult != unchecked((int)0x80244022))
             throw new InvalidOperationException("A failed WUA search must expose its numeric result and HRESULT.");
 
+        var partialSearch = new WindowsUpdateAgent.WindowsUpdateScanException("result_validation", null, 2,
+            warningCount: 3);
+        Dictionary<string, object?> partialEvidence = WindowsUpdateAgent.BuildScanFailureEvidence(partialSearch);
+        if (!Equals(partialEvidence["result_code"], 2) || !Equals(partialEvidence["warnings_count"], 3) ||
+            WindowsUpdateAgent.IsCompleteSuccessfulSearch(2, 3))
+            throw new InvalidOperationException("A WUA search with warnings was reported as complete success.");
+        if (!WindowsUpdateAgent.IsCompleteSuccessfulSearch(2, 0) ||
+            WindowsUpdateAgent.IsCompleteSuccessfulSearch(3, 0) ||
+            WindowsUpdateAgent.IsCompleteSuccessfulSearch(4, 0))
+            throw new InvalidOperationException("Only an orcSucceeded search without WUA warnings is complete.");
+
         if (WindowsUpdateAgent.IsSuccessfulWuaOperation(3, "0x00000000") ||
             WindowsUpdateAgent.IsSuccessfulWuaOperation(2, "0x80244022"))
             throw new InvalidOperationException("A failed or incomplete search must not be treated as an empty successful result.");
