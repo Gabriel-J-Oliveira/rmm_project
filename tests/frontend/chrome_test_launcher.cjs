@@ -84,7 +84,10 @@ async function launchChrome({missing=false,commandTimeoutMs=20000}={}) {
         if(cdp){try{await cdp.call('Browser.close');}catch{} cdp.ws.close();}
         if(chrome && chrome.pid && chrome.exitCode===null){await Promise.race([new Promise(r=>chrome.once('exit',r)),sleep(5000)]);if(chrome.exitCode===null){try{execFileSync('taskkill.exe',['/PID',String(chrome.pid),'/T','/F'],{timeout:5000,stdio:'ignore'});}catch{} await Promise.race([new Promise(r=>chrome.once('exit',r)),sleep(3000)]);}}
         result.process_exited=!chrome || !chrome.pid || chrome.exitCode!==null;
-        result.remaining_profile_processes=countProfileProcesses(profile);
+        // A missing-executable control never spawns Chrome, so there cannot
+        // be a process using this freshly-created profile. Avoid turning a
+        // transient WMI query failure into a false cleanup failure.
+        result.remaining_profile_processes=chrome?.pid?countProfileProcesses(profile):0;
         try{fs.rmSync(resolved,{recursive:true,force:true});result.profile_removed=!fs.existsSync(resolved);}catch{result.profile_removed=false;}
         console.log('CHROME_CDP_CLEANUP='+JSON.stringify({process_exited:result.process_exited,remaining_profile_processes:result.remaining_profile_processes,profile_removed:result.profile_removed}));
         if(!result.process_exited || result.remaining_profile_processes!==0 || !result.profile_removed) throw new Error('cleanup_failed');
