@@ -2034,6 +2034,64 @@ class AgentOperationalJobProgressTests(TestCase):
         self.assertEqual(job.error_code, '')
         self.assertTrue(AuditEvent.objects.filter(endpoint=self.machine, event_type='update.reconciled').exists())
 
+    def test_stored_success_receipt_command_reconciles_once_and_preserves_timeout_audit(self):
+        job, result_id, payload = self._timed_out_update_completion()
+        self.machine.agent_version = '0.1.1.0-rc49.10'
+        self.machine.save(update_fields=['agent_version', 'updated_at'])
+        AgentJobResultReceipt.objects.create(
+            result_id=result_id,
+            job=job,
+            endpoint=self.machine,
+            payload_sha256='a' * 64,
+            first_payload=payload,
+        )
+        AuditEvent.objects.create(
+            endpoint=self.machine,
+            event_type='job.admin_timeout',
+            title='Running job timed out administratively',
+            metadata={'job_id': str(job.id), 'status': AgentJob.STATUS_TIMED_OUT},
+        )
+
+        call_command(
+            'reconcile_timed_out_update_receipt', '--job-id', str(job.id),
+            '--result-id', result_id, '--actor', 'gabriel.oliveira', '--reason', 'late result proven', stdout=StringIO(),
+        )
+        call_command(
+            'reconcile_timed_out_update_receipt', '--job-id', str(job.id),
+            '--result-id', result_id, '--actor', 'gabriel.oliveira', '--reason', 'late result proven', stdout=StringIO(),
+        )
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, AgentJob.STATUS_COMPLETED)
+        self.assertEqual(job.result_id, result_id)
+        self.assertTrue(AuditEvent.objects.filter(endpoint=self.machine, event_type='job.admin_timeout').exists())
+        audit = AuditEvent.objects.get(endpoint=self.machine, event_type='update.reconciled')
+        self.assertEqual(audit.metadata['previous_error_code'], 'JOB_RUNNING_TIMEOUT')
+        self.assertEqual(audit.metadata['reconciliation_source'], 'authenticated_stored_receipt')
+        self.assertEqual(AuditEvent.objects.filter(endpoint=self.machine, event_type='update.reconciled').count(), 1)
+
+    def test_stored_success_receipt_command_rejects_conflicts(self):
+        job, result_id, payload = self._timed_out_update_completion()
+        self.machine.agent_version = '0.1.1.0-rc49.10'
+        self.machine.save(update_fields=['agent_version', 'updated_at'])
+        AgentJobResultReceipt.objects.create(
+            result_id=result_id,
+            job=job,
+            endpoint=self.machine,
+            payload_sha256='b' * 64,
+            first_payload=payload,
+            conflict_count=1,
+            last_conflict_at=timezone.now(),
+        )
+
+        with self.assertRaises(CommandError):
+            call_command(
+                'reconcile_timed_out_update_receipt', '--job-id', str(job.id),
+                '--result-id', result_id, '--actor', 'gabriel.oliveira', '--reason', 'late result proven', stdout=StringIO(),
+            )
+        job.refresh_from_db()
+        self.assertEqual(job.status, AgentJob.STATUS_TIMED_OUT)
+
     def test_update_restart_interruption_can_reconcile_to_rollback(self):
         job = AgentJob.objects.create(
             endpoint=self.machine,
