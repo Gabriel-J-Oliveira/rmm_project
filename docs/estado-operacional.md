@@ -1,6 +1,6 @@
 # NightOwl — estado operacional vigente
 
-**Referência operacional atualizada em 22/12/2026**, com base na main `b71f9c1576a04476a243a2654ffea473e488e6e6` e no deploy verificado de REC-03/04. A homologação humana do terminal permanece encerrada em 16/12/2026; REC-02 ainda aguarda homologação funcional em endpoint. A assinatura e implantação da GPO REC-04 estão sendo tratadas separadamente pelo administrador e não bloqueiam os demais módulos. Para ações futuras, confirme o estado no destino e aplique a decisão explícita mais recente do responsável.
+**Última evidência operacional adicionada em 28/12/2026**, com a main `e26c93ba6b8d0f03dc48233c891ea5327c875805`. Os snapshots anteriores abaixo mantêm suas datas e servem como histórico; confirme o estado no destino antes de qualquer ação e aplique a decisão explícita mais recente do responsável.
 
 ## Prioridade e estado registrado
 
@@ -19,6 +19,15 @@
 - **Assets:** os JS do terminal responderam HTTP 200 com TLS válido; três arquivos estáticos órfãos das telas removidas foram excluídos. O diretório local `certs/` foi preservado.
 - **REC-03/04:** deploy concluído sem migrations nem atualização de agentes. A assinatura/implantação da GPO não foi executada por este deploy e segue com o administrador.
 - **Limitação de diagnóstico:** a execução ampla de `diagnose_rc49_runtime` não concluiu; os checks Django, plano de migrations, consultas específicas de permissão/jobs/sessões, flags e estado de serviços concluíram. Isso não equivale a uma auditoria ampla do inventário.
+
+## Estado verificado em 28/12/2026
+
+- **Backend:** PR #143 adicionou busca por UUID completo no seletor da operação manual de software. Main `e26c93ba6b8d0f03dc48233c891ea5327c875805` está implantada; `manage.py check` passou, `migrate --plan` não mostrou operações e a mudança não altera arquivos estáticos. `nightowl.service` foi reiniciado; terminal, Nginx e timer de manutenção permaneceram ativos. A rota pública redireciona para autenticação.
+- **Piloto CS-CVEL-0281:** consulta direta confirmou UUID `c97045f2-35ff-48f1-afa5-095173fbb3dd`, Machine ID `1eca4af2-4950-4a2d-9b9f-fa7010a62464`, registro ativo, identidade válida/única por Machine ID e estado online. O inventário aponta dois registros ativos com esse hostname, portanto a seleção deve continuar por UUID. O agente reportou `0.1.1.0-rc49.9` no heartbeat observado, embora RC49.10 tenha sido informada como publicada; essa diferença de versão instalada fica registrada.
+- **Operações manuais de software:** o heartbeat confirmou `software_publisher_policy_sync:1` e as seis capabilities MSI/EXE de instalação, atualização e desinstalação. A política de publishers está `current` na revisão 21. Dois cadastros aprovados (um MSI e um EXE) têm perfil aprovado, binding ao artefato e publisher autorizando as três operações. A API de opções retornou as seis ações disponíveis para o UUID exato; nenhum job de software foi criado.
+- **Configuração:** despacho manual de software está habilitado e campanhas e dispatch de campanhas permanecem desabilitados. Não houve instalação, atualização, desinstalação ou mudança de flag nesta verificação.
+- **Job preexistente:** havia um `update_agent` em estado `running` em outro endpoint, sem atualização do registro desde o despacho e com prazo de expiração ultrapassado. O job não foi criado nem cancelado por esta mudança e permaneceu em acompanhamento; não atribuir a ele um resultado concluído sem evidência posterior.
+- **CI:** os quatro gates da PR #143 passaram, incluindo regressões PostgreSQL e SQLite e os gates Windows de contrato e browser. [Run 52304744567](https://github.com/Gabriel-J-Oliveira/rmm_project/actions/runs/52304744567).
 
 ## Limites operacionais
 
