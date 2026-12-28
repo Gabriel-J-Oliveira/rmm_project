@@ -669,9 +669,41 @@ class SoftwarePackageApiTests(TransactionTestCase):
         response = client.get(reverse('api-software-operation-endpoints'), {'q': endpoint.machine_id})
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual([item['id'] for item in response.json()['items']], [str(endpoint.pk)])
+        by_uuid = client.get(reverse('api-software-operation-endpoints'), {'q': str(endpoint.pk)})
+        self.assertEqual(by_uuid.status_code, 200, by_uuid.content)
+        self.assertEqual([item['id'] for item in by_uuid.json()['items']], [str(endpoint.pk)])
+        self.assertEqual(by_uuid.json()['items'][0]['machine_id'], endpoint.machine_id)
         self.assertFalse(AgentJob.objects.exists())
         denied = Client().get(reverse('api-software-operation-endpoints'))
         self.assertIn(denied.status_code, (302, 403))
+
+    def test_manual_endpoint_uuid_search_disambiguates_duplicate_hostnames(self):
+        from uuid import uuid4
+        from django.utils import timezone
+
+        selected = self._endpoint_with_software_capability()
+        duplicate = AgentMachine.objects.create(
+            hostname=selected.hostname,
+            machine_id='duplicate-' + uuid4().hex,
+            agent_token_hash=hash_agent_token('duplicate-software-token-' + uuid4().hex),
+            status=AgentMachine.STATUS_ONLINE,
+            last_seen_at=timezone.now(),
+            agent_version='03c-c-test',
+        )
+        user = get_user_model().objects.create_user('software-endpoint-uuid-search')
+        user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
+        client = Client()
+        client.force_login(user)
+
+        by_uuid = client.get(reverse('api-software-operation-endpoints'), {'q': str(selected.pk)})
+        self.assertEqual(by_uuid.status_code, 200, by_uuid.content)
+        self.assertEqual([item['id'] for item in by_uuid.json()['items']], [str(selected.pk)])
+
+        by_hostname = client.get(reverse('api-software-operation-endpoints'), {'q': selected.hostname})
+        self.assertEqual(by_hostname.status_code, 200, by_hostname.content)
+        self.assertEqual({item['id'] for item in by_hostname.json()['items']},
+                         {str(selected.pk), str(duplicate.pk)})
+        self.assertFalse(AgentJob.objects.exists())
 
     def test_package_details_drawer_metadata_is_readable_to_homologated_operator(self):
         package = self._approved_profile_package()

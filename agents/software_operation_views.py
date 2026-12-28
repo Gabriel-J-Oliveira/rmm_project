@@ -175,7 +175,14 @@ def software_operation_endpoints(request):
     endpoints = AgentMachine.objects.filter(is_active=True).order_by('hostname', 'pk')
     if query:
         from django.db.models import Q
-        endpoints = endpoints.filter(Q(hostname__icontains=query) | Q(machine_id__icontains=query))
+        try:
+            # UUID lookup is exact: never collapse duplicate hostnames or use
+            # a partial UUID as an endpoint identity.
+            endpoint_uuid = uuid.UUID(query)
+        except (TypeError, ValueError, AttributeError):
+            endpoints = endpoints.filter(Q(hostname__icontains=query) | Q(machine_id__icontains=query))
+        else:
+            endpoints = endpoints.filter(pk=endpoint_uuid)
     page = Paginator(endpoints.only('id', 'hostname', 'machine_id', 'status'), 50).get_page(page_number)
     return _no_store(JsonResponse({
         'items': [{'id': str(endpoint.pk), 'hostname': endpoint.hostname,
