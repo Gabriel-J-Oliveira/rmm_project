@@ -6,6 +6,7 @@ import uuid
 from datetime import timedelta
 from pathlib import Path
 from unittest import skipUnless
+from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -259,6 +260,50 @@ class SoftwareCenterVisualTests(StaticLiveServerTestCase):
                 'driver': {'strategy':'preinstalled', 'name':'Contoso Universal', 'architecture':'x64'},
             })
         jobs_before_browser = AgentJob.objects.count()
+        analysis_fixture = {
+            'schema_version': 1, 'status': 'complete', 'analyzed_at': timezone.now().isoformat(),
+            'artifact_size_bytes': 512,
+            'fields': {
+                'product_name': {'value': 'Visual MSI Product', 'state': 'detected',
+                                 'source': 'MSI Property table.ProductName', 'interpretation': ''},
+                'manufacturer': {'value': 'Visual Vendor', 'state': 'detected',
+                                 'source': 'MSI Property table.Manufacturer', 'interpretation': ''},
+                'product_version': {'value': '2.4.1', 'state': 'detected',
+                                    'source': 'MSI Property table.ProductVersion',
+                                    'interpretation': 'Não confirma a versão instalada.'},
+                'product_code': {'value': '11111111-1111-4111-8111-111111111111', 'state': 'detected',
+                                 'source': 'MSI Property table.ProductCode', 'interpretation': ''},
+                'upgrade_code': {'value': None, 'state': 'unknown', 'source': None, 'interpretation': ''},
+                'architecture': {'value': 'x64', 'state': 'detected', 'source': 'MSI summary', 'interpretation': ''},
+                'technology': {'value': 'Windows Installer (MSI)', 'state': 'detected',
+                               'source': 'validated MSI structure', 'interpretation': ''},
+                'file_version': {'value': None, 'state': 'unknown', 'source': None, 'interpretation': ''},
+                'original_filename': {'value': None, 'state': 'unknown', 'source': None, 'interpretation': ''},
+                'file_description': {'value': None, 'state': 'unknown', 'source': None, 'interpretation': ''},
+                'internal_name': {'value': None, 'state': 'unknown', 'source': None, 'interpretation': ''},
+            },
+            'signature': {'metadata_present': False, 'validation_status': 'not_performed', 'candidates': [],
+                          'note': 'Metadados não validam Authenticode.'},
+            'profile_suggestions': {
+                'operations': {
+                    'install': {'status': 'suggested', 'method': 'msi', 'arguments': [],
+                                'product_code': '11111111-1111-4111-8111-111111111111',
+                                'source': 'MSI Property table.ProductCode', 'review_required': True},
+                    'update': {'status': 'suggested', 'method': 'msi_upgrade', 'arguments': [],
+                               'product_code': '11111111-1111-4111-8111-111111111111',
+                               'source': 'MSI Property table.ProductCode', 'review_required': True},
+                    'uninstall': {'status': 'suggested', 'method': 'msi_product_code',
+                                  'product_code': '11111111-1111-4111-8111-111111111111',
+                                  'source': 'MSI Property table.ProductCode', 'review_required': True},
+                    'detection': {'status': 'suggested', 'method': 'msi_product_code',
+                                  'product_code': '11111111-1111-4111-8111-111111111111',
+                                  'source': 'MSI Property table.ProductCode', 'review_required': True},
+                },
+                'expected_installed_version': {'value': '2.4.1', 'source': 'MSI Property table.ProductVersion',
+                                               'status': 'candidate', 'note': 'Confirme após instalação.'},
+            },
+            'warnings': [],
+        }
         with override_settings(
             NIGHTOWL_PRINTER_CAMPAIGNS_ENABLED=True,
             NIGHTOWL_PRINTER_CAMPAIGNS_DISPATCH_ENABLED=False,
@@ -267,13 +312,14 @@ class SoftwareCenterVisualTests(StaticLiveServerTestCase):
             NIGHTOWL_PRINTER_OPERATIONS_ALLOWED_ENDPOINT_IDS=(str(campaign_endpoint.pk),),
             NIGHTOWL_OPERATIONAL_ACTIONS_ENABLED=True,
         ):
-            result = subprocess.run(
-                ['node', str(Path(settings.BASE_DIR) / 'tests/frontend/test_software_center_visual.cjs')],
-                env={**os.environ, 'NIGHTOWL_E2E_SERVER': self.live_server_url,
-                     'NIGHTOWL_E2E_SESSION': self.client.cookies['sessionid'].value,
-                     'NIGHTOWL_E2E_PRINTER_ENDPOINT': str(campaign_endpoint.pk)},
-                capture_output=True, encoding='utf-8', timeout=120,
-            )
+            with patch('dashboard.software_package_views.analyze_installer_file', return_value=analysis_fixture):
+                result = subprocess.run(
+                    ['node', str(Path(settings.BASE_DIR) / 'tests/frontend/test_software_center_visual.cjs')],
+                    env={**os.environ, 'NIGHTOWL_E2E_SERVER': self.live_server_url,
+                         'NIGHTOWL_E2E_SESSION': self.client.cookies['sessionid'].value,
+                         'NIGHTOWL_E2E_PRINTER_ENDPOINT': str(campaign_endpoint.pk)},
+                    capture_output=True, encoding='utf-8', timeout=120,
+                )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(AgentJob.objects.count(), jobs_before_browser,
                          'Printer profile management must never create remote jobs.')
