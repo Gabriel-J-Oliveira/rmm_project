@@ -43,6 +43,7 @@ internal static class SoftwareExeV2Tests
         await NumericVersionsCompareWithoutChangingReportedValues();
         await VersionlessInstallUsesPresenceEvidenceAndVersionlessUpdateFailsClosed();
         await Schema3AllChecksMapToOrderedEvidenceRecords();
+        Schema3RegistryUninstallRequiresDeterminableIdentity();
         await UncertainResultBlocksASecondRequest();
         await ExplicitUninstallerIsCopiedAndPublisherChecked();
         FileDetectionDistinguishesAbsentFromInaccessible();
@@ -265,15 +266,17 @@ internal static class SoftwareExeV2Tests
             AgentConfig config = ReadyConfig(root);
             const string fileIdentity = @"%ProgramFiles%\Vendor\App\app.exe";
             const string serviceIdentity = "VendorService";
+            const string uninstallIdentity = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NightOwlTest";
+            string uninstallEvidenceIdentity = "HKLM/registry64/" + uninstallIdentity + "/NightOwl Test";
             Guid msiProduct = Guid.NewGuid();
             object detection = new
             {
                 mode = "all",
                 checks = new object[]
                 {
-                    new { method = "registry_value", hive = "HKLM", view = "registry64", key = @"SOFTWARE\Vendor\Product", value_name = "DisplayVersion" },
+                    new { method = "registry_uninstall", registry_key = uninstallIdentity, display_name = "NightOwl Test", publisher = "ControlSul" },
                     new { method = "file_version", path = fileIdentity, version_field = "file_version" },
-                    new { method = "msi_product_code", product_code = msiProduct.ToString("B").ToUpperInvariant() },
+                    new { method = "msi_product_code", product_code = msiProduct.ToString("D") },
                     new { method = "windows_service", service_name = serviceIdentity, expected_status = "running" },
                 },
             };
@@ -287,7 +290,7 @@ internal static class SoftwareExeV2Tests
                     string method = check.GetProperty("method").GetString()!;
                     string identity = method switch
                     {
-                        "registry_value" => RegistryIdentity,
+                        "registry_uninstall" => uninstallEvidenceIdentity,
                         "file_version" => fileIdentity,
                         "windows_service" => serviceIdentity,
                         _ => "",
@@ -304,9 +307,9 @@ internal static class SoftwareExeV2Tests
             using JsonDocument data = JsonDocument.Parse(JsonSerializer.Serialize(result.Result));
             JsonElement output = data.RootElement;
             JsonElement evidence = output.GetProperty("evidence");
-            string[] expectedMethods = ["registry_value", "file_version", "msi_product_code", "windows_service"];
+            string[] expectedMethods = ["registry_uninstall", "file_version", "msi_product_code", "windows_service"];
             string[] expectedIdentities =
-            [RegistryIdentity, fileIdentity, msiProduct.ToString("B").ToUpperInvariant(), serviceIdentity];
+            [uninstallEvidenceIdentity, fileIdentity, msiProduct.ToString("D").ToUpperInvariant(), serviceIdentity];
             Check(result.Status == "completed" && output.GetProperty("schema_version").GetInt32() == 2
                 && evidence.ValueKind == JsonValueKind.Array && evidence.GetArrayLength() == expectedMethods.Length,
                 "Schema-3 result changed the outer operation envelope or did not return one evidence item per check: "
@@ -319,7 +322,7 @@ internal static class SoftwareExeV2Tests
                     "Schema-3 evidence record did not have the exact contract fields.");
                 Check(item.GetProperty("method").GetString() == expectedMethods[index]
                     && item.GetProperty("identity").GetString() == expectedIdentities[index]
-                    && item.GetProperty("state").GetString() == "present"
+                    && item.GetProperty("state").GetString() == (index == 3 ? "running" : "present")
                     && item.GetProperty("installed").GetBoolean(),
                     "Schema-3 result evidence did not map to its profile check in order.");
             }
@@ -335,7 +338,7 @@ internal static class SoftwareExeV2Tests
                     string method = check.GetProperty("method").GetString()!;
                     string identity = method switch
                     {
-                        "registry_value" => RegistryIdentity,
+                        "registry_uninstall" => uninstallEvidenceIdentity,
                         "file_version" => fileIdentity,
                         "windows_service" => serviceIdentity,
                         _ => "",
@@ -363,6 +366,40 @@ internal static class SoftwareExeV2Tests
                 "An all-absent check set did not prove the uninstall target state.");
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static void Schema3RegistryUninstallRequiresDeterminableIdentity()
+    {
+        const string registryKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NightOwlTest";
+        using JsonDocument detection = JsonDocument.Parse(JsonSerializer.Serialize(new
+        { method = "registry_uninstall", registry_key = registryKey, display_name = "NightOwl Test" }));
+        using JsonDocument optionalPublisherProfile = JsonDocument.Parse(JsonSerializer.Serialize(new
+        { mode = "all", checks = new[] { new { method = "registry_uninstall", registry_key = registryKey, display_name = "NightOwl Test" } } }));
+        SoftwareInstallation.ValidateSchema3Detection(optionalPublisherProfile.RootElement, "install", "");
+        string evidenceIdentity = "HKLM/registry64/" + registryKey + "/NightOwl Test";
+        ExeDetectionEvidence present = SoftwareInstallation.DetectRegistryUninstall(detection.RootElement,
+            key => key == registryKey ? new("NightOwl Test", "ControlSul", "6.7.2.0") : null);
+        Check(present.Installed == true && present.Identity == evidenceIdentity && present.Version == "6.7.2.0"
+            && present.State == "present", "Registry uninstall evidence did not preserve exact identity and version.");
+        ExeDetectionEvidence absent = SoftwareInstallation.DetectRegistryUninstall(detection.RootElement, _ => null);
+        Check(absent.Installed == false && absent.State == "absent", "Missing uninstall key was not reported absent.");
+        ExeDetectionEvidence mismatch = SoftwareInstallation.DetectRegistryUninstall(detection.RootElement,
+            _ => new("Different Product", "ControlSul", "6.7.2.0"));
+        Check(mismatch.Installed == false && mismatch.State == "absent", "A different display name was accepted.");
+        ExeDetectionEvidence incomplete = SoftwareInstallation.DetectRegistryUninstall(detection.RootElement,
+            _ => new("NightOwl Test", "", "6.7.2.0"));
+        Check(incomplete.Installed is null && incomplete.State == "unknown",
+            "Unverifiable publisher identity was treated as a conclusive registry result.");
+        ExeDetectionEvidence inaccessible = SoftwareInstallation.DetectRegistryUninstall(detection.RootElement,
+            _ => throw new UnauthorizedAccessException());
+        Check(inaccessible.Installed is null && inaccessible.State == "unknown",
+            "An inaccessible uninstall key was treated as absent.");
+        using JsonDocument publisherDetection = JsonDocument.Parse(JsonSerializer.Serialize(new
+        { method = "registry_uninstall", registry_key = registryKey, display_name = "NightOwl Test", publisher = "ControlSul" }));
+        ExeDetectionEvidence publisherMismatch = SoftwareInstallation.DetectRegistryUninstall(publisherDetection.RootElement,
+            _ => new("NightOwl Test", "Another Publisher", "6.7.2.0"));
+        Check(publisherMismatch.Installed == false && publisherMismatch.State == "absent",
+            "A configured exact publisher mismatch was accepted.");
     }
 
     private static async Task UncertainResultBlocksASecondRequest()

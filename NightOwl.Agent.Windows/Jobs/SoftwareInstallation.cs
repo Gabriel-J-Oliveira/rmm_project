@@ -90,6 +90,7 @@ internal sealed record ApprovedSoftware(string Id,string Url,string Sha256,long 
 internal sealed record ExeDetectionEvidence(bool? Installed, string Version, string State, string Identity);
 internal sealed record SoftwareCheckEvidence(string Method, string Identity, string State, string? Version,
     bool? Installed, string? ServiceState);
+internal sealed record RegistryUninstallValues(string? DisplayName, string? Publisher, string? DisplayVersion);
 
 internal sealed class SoftwareInstallation
 {
@@ -713,6 +714,19 @@ internal sealed class SoftwareInstallation
                 throw new SoftwareOperationException("SOFTWARE_SERVICE_DETECTION_INVALID");
             return name;
         }
+        if (method == "registry_uninstall")
+        {
+            string key = detection.GetProperty("registry_key").GetString() ?? "";
+            string name = detection.GetProperty("display_name").GetString() ?? "";
+            string publisher = detection.TryGetProperty("publisher", out JsonElement publisherValue)
+                && publisherValue.ValueKind == JsonValueKind.String ? publisherValue.GetString() ?? "" : "";
+            if (!Regex.IsMatch(key, @"^SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\[^\\]{1,128}$",
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+                || string.IsNullOrWhiteSpace(name) || name.Length > 180 || name.Any(char.IsControl)
+                || publisher.Length > 180 || publisher.Any(char.IsControl))
+                throw new SoftwareOperationException("SOFTWARE_REGISTRY_UNINSTALL_DETECTION_INVALID");
+            return $"HKLM/registry64/{key}/{name.Trim()}";
+        }
         throw new SoftwareOperationException("SOFTWARE_DETECTION_METHOD_INVALID");
     }
 
@@ -735,6 +749,8 @@ internal sealed class SoftwareInstallation
                 string version = value as string ?? throw new InvalidDataException("SOFTWARE_REGISTRY_VERSION_INVALID");
                 return new(true, version, "present", identity);
             }
+            if (method == "registry_uninstall")
+                return DetectRegistryUninstall(detection, ReadRegistryUninstallValues);
             if (method == "file_version")
             {
                 string path = ResolveConfiguredPath(detection.GetProperty("path").GetString() ?? "", allowLocalAppData: false);
@@ -776,6 +792,41 @@ internal sealed class SoftwareInstallation
         catch (DirectoryNotFoundException) { return new(false, "", "absent", identity); }
         catch (Exception) { return new(null, "", "unknown", identity); }
         return new(null, "", "unknown", identity);
+    }
+
+    internal static ExeDetectionEvidence DetectRegistryUninstall(JsonElement detection,
+        Func<string, RegistryUninstallValues?> readValues)
+    {
+        string identity = ExeDetectionIdentity(detection);
+        try
+        {
+            string registryKey = detection.GetProperty("registry_key").GetString()!;
+            RegistryUninstallValues? values = readValues(registryKey);
+            if (values is null) return new(false, "", "absent", identity);
+            string expectedName = detection.GetProperty("display_name").GetString()!.Trim();
+            if (string.IsNullOrWhiteSpace(values.DisplayName) || string.IsNullOrWhiteSpace(values.Publisher))
+                return new(null, "", "unknown", identity);
+            if (!string.Equals(values.DisplayName.Trim(), expectedName, StringComparison.OrdinalIgnoreCase))
+                return new(false, "", "absent", identity);
+            if (detection.TryGetProperty("publisher", out JsonElement expectedPublisher)
+                && !string.Equals(values.Publisher.Trim(), expectedPublisher.GetString()?.Trim(), StringComparison.OrdinalIgnoreCase))
+                return new(false, "", "absent", identity);
+            return new(true, values.DisplayVersion ?? "", "present", identity);
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException
+            or InvalidOperationException or System.Security.SecurityException)
+        { return new(null, "", "unknown", identity); }
+    }
+
+    private static RegistryUninstallValues? ReadRegistryUninstallValues(string registryKey)
+    {
+        using RegistryKey root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using RegistryKey? key = root.OpenSubKey(registryKey, writable: false);
+        if (key is null) return null;
+        return new(
+            key.GetValue("DisplayName", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string,
+            key.GetValue("Publisher", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string,
+            key.GetValue("DisplayVersion", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string);
     }
 
     internal static bool VersionsEquivalent(string? actual, string? expected)
@@ -854,7 +905,7 @@ internal sealed class SoftwareInstallation
                     || check.GetProperty("product_code").ValueKind != JsonValueKind.String
                     || !Guid.TryParse(check.GetProperty("product_code").GetString(), out Guid productCode))
                     throw new InvalidDataException("SOFTWARE_MSI_DETECTION_INVALID");
-                identity = productCode.ToString("B").ToUpperInvariant();
+                identity = productCode.ToString("D").ToUpperInvariant();
                 (bool? installed, string version) = detectMsi(identity);
                 observed = new(installed, version, installed switch { true => "present", false => "absent", _ => "unknown" }, identity);
             }
@@ -899,7 +950,7 @@ internal sealed class SoftwareInstallation
             if (!string.IsNullOrEmpty(expectedVersion) && observed.Version is not null)
             {
                 if (!VersionsEquivalent(observed.Version, expectedVersion)) return false;
-                if (method is "registry_value" or "file_version" or "msi_product_code")
+                if (method is "registry_value" or "registry_uninstall" or "file_version" or "msi_product_code")
                     hasTargetVersionProof = true;
             }
         }
@@ -941,7 +992,7 @@ internal sealed class SoftwareInstallation
                     || check.GetProperty("product_code").ValueKind != JsonValueKind.String
                     || !Guid.TryParse(check.GetProperty("product_code").GetString(), out Guid productCode))
                     throw new InvalidDataException("SOFTWARE_MSI_DETECTION_INVALID");
-                identity = productCode.ToString("B").ToUpperInvariant();
+                identity = productCode.ToString("D").ToUpperInvariant();
             }
             else
             {
@@ -950,15 +1001,19 @@ internal sealed class SoftwareInstallation
                     "registry_value" => ["method", "hive", "view", "key", "value_name"],
                     "file_version" => ["method", "path", "version_field"],
                     "windows_service" => ["method", "service_name", "expected_status"],
+                    "registry_uninstall" => ["method", "registry_key", "display_name"],
                     _ => throw new InvalidDataException("SOFTWARE_DETECTION_METHOD_INVALID"),
                 };
-                if (!HasExactProperties(check, fields))
+                bool validProperties = HasExactProperties(check, fields)
+                    || method == "registry_uninstall"
+                        && HasExactProperties(check, "method", "registry_key", "display_name", "publisher");
+                if (!validProperties)
                     throw new InvalidDataException("SOFTWARE_DETECTION_CHECK_INVALID");
                 identity = Schema3CheckIdentity(check);
             }
             if (!identities.Add(method + "/" + identity))
                 throw new InvalidDataException("SOFTWARE_DETECTION_CHECK_DUPLICATE");
-            if (method is "registry_value" or "file_version" or "msi_product_code")
+            if (method is "registry_value" or "registry_uninstall" or "file_version" or "msi_product_code")
                 hasVersionCapableCheck = true;
         }
         if (operation != "uninstall" && !string.IsNullOrWhiteSpace(expectedVersion) && !hasVersionCapableCheck)
@@ -970,7 +1025,8 @@ internal sealed class SoftwareInstallation
         {
             method = check.Method,
             identity = check.Identity,
-            state = check.State,
+            state = check.Method == "windows_service" && check.ServiceState is not null
+                ? check.ServiceState : check.State,
             version = check.Version,
             installed = check.Installed,
         }).ToArray();
@@ -981,7 +1037,17 @@ internal sealed class SoftwareInstallation
 
     private static string Schema3CheckIdentity(JsonElement check)
     {
-        try { return ExeDetectionIdentity(check); }
+        try
+        {
+            if (check.GetProperty("method").GetString() == "msi_product_code")
+            {
+                if (!HasExactProperties(check, "method", "product_code")
+                    || !Guid.TryParse(check.GetProperty("product_code").GetString(), out Guid productCode))
+                    throw new InvalidDataException("SOFTWARE_MSI_DETECTION_INVALID");
+                return productCode.ToString("D").ToUpperInvariant();
+            }
+            return ExeDetectionIdentity(check);
+        }
         catch (Exception error) when (error is InvalidOperationException or KeyNotFoundException or FormatException)
         { throw new InvalidDataException("SOFTWARE_DETECTION_CHECK_INVALID"); }
     }
