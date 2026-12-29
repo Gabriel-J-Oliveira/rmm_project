@@ -123,7 +123,7 @@ function encodeMsiTableStreamName(name) {
         await uploadGrid.getByRole('link', {name: 'Visual Installer'}).click();
         const drawer = page.locator('[data-software-drawer]');
         await drawer.getByText('Anexe primeiro um instalador válido.').waitFor();
-        await drawer.getByText('SOFTWARE_INSTALLED_STATE_UNCONFIRMED', {exact: true}).waitFor();
+        await drawer.getByText(/Erro original: SOFTWARE_INSTALLED_STATE_UNCONFIRMED/).waitFor();
         await drawer.getByText('Estado desejado confirmado', {exact: true}).waitFor();
         const reconcileButton = drawer.getByRole('button', {name: 'Reconciliar novamente com inventário atual'});
         assert.equal(await reconcileButton.count(), 1, 'Operators can reconcile from the package drawer without the developer console');
