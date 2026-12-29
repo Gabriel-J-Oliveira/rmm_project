@@ -42,6 +42,26 @@ def _version_parts(value):
     return value if value and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+_ -]{0,119}', value) else None
 
 
+def _normalized_numeric_version(value):
+    """Canonical display candidate matching the v3 numeric-version equivalence rule.
+
+    Keep the original version as a separate fact. Normalize numeric components
+    while preserving any vendor/prerelease suffix exactly.
+    """
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r'(\d+(?:\.\d+){0,15})(.*)', value)
+    if not match:
+        return None
+    numeric, suffix = match.groups()
+    if suffix and not suffix.startswith(('-', '+')):
+        return None
+    parts = [part.lstrip('0') or '0' for part in numeric.split('.')]
+    while len(parts) > 1 and parts[-1] == '0':
+        parts.pop()
+    return '.'.join(parts) + suffix
+
+
 def _guid(value):
     value = _clean(value, 80)
     if not value:
@@ -212,8 +232,19 @@ def _analyze_exe(path, size_bytes):
 def _profile_suggestions(package_type, fields):
     product_code = fields['product_code']['value']
     product_version = fields['product_version']['value']
+    expected_version = {
+        'value': _normalized_numeric_version(product_version) or product_version,
+        'raw_value': product_version,
+        'normalized_value': _normalized_numeric_version(product_version),
+        'source': 'MSI Property table.ProductVersion' if product_version else None,
+        'status': 'candidate' if product_version else 'unknown',
+        'note': ('Versão declarada pelo pacote; confirme a versão registrada após instalar. '
+                 'A forma numérica normalizada remove zeros finais e zeros à esquerda; sufixos permanecem exatos.'),
+    }
     if package_type == 'msi':
         operations = {}
+        detection = {'status': 'manual_required', 'mode': 'all', 'checks': [],
+                     'note': 'Adicione somente evidências de instalação que o fornecedor ou a instalação confirmar.'}
         if product_code:
             operations = {
                 'install': {'status': 'suggested', 'method': 'msi', 'arguments': [], 'product_code': product_code,
@@ -225,11 +256,11 @@ def _profile_suggestions(package_type, fields):
                 'detection': {'status': 'suggested', 'method': 'msi_product_code', 'product_code': product_code,
                               'source': 'MSI Property table.ProductCode', 'review_required': True},
             }
-        return {'operations': operations, 'expected_installed_version': {
-            'value': product_version, 'source': 'MSI Property table.ProductVersion',
-            'status': 'candidate' if product_version else 'unknown',
-            'note': 'Versão declarada pelo pacote; confirme o valor que o produto registra após instalar.',
-        }}
+            detection = {'status': 'suggested', 'mode': 'all',
+                         'checks': [{'method': 'msi_product_code', 'product_code': product_code}],
+                         'source': 'MSI Property table.ProductCode', 'review_required': True}
+        return {'schema_version': 3, 'operations': operations, 'detection': detection,
+                'expected_installed_version': expected_version}
 
     technology = fields['technology']['value']
     arguments = {'Inno Setup': ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-'], 'NSIS': ['/S']}.get(technology)
@@ -240,10 +271,14 @@ def _profile_suggestions(package_type, fields):
             'source': fields['technology']['source'], 'review_required': True,
             'note': 'Sugestão heurística; valide os argumentos na documentação do fornecedor.',
         }
-    return {'operations': operations, 'expected_installed_version': {
-        'value': None, 'source': None, 'status': 'unknown',
-        'note': 'A versão do executável não estabelece a versão instalada do produto.',
-    }}
+    return {'schema_version': 3, 'operations': operations,
+            'detection': {'status': 'manual_required', 'mode': 'all', 'checks': [],
+                          'note': 'A análise não conhece a identidade instalada. Configure evidências exatas de registro, arquivo ou serviço.'},
+            'expected_installed_version': {
+                'value': None, 'raw_value': None, 'normalized_value': None,
+                'source': None, 'status': 'unknown',
+                'note': 'A versão do executável do instalador não estabelece a versão instalada do produto.',
+            }}
 
 
 def analyze_installer_file(path, package_type, size_bytes, signer_candidates=None):

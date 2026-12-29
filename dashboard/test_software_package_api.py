@@ -19,7 +19,9 @@ from django.test import Client, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from agents.models import AgentJob, AgentJobResultReceipt, AgentMachine, AuditEvent, InventorySnapshot, SoftwarePackageOperation, SoftwarePackageRecord, hash_agent_token
+from agents.models import (AgentJob, AgentJobResultReceipt, AgentMachine, AuditEvent, InventorySnapshot,
+                           SoftwareOperationReconciliation, SoftwarePackageOperation, SoftwarePackageRecord,
+                           hash_agent_token)
 from agents.internal_jobs import required_internal_capability, validate_internal_payload
 from agents.software_operation_contract import (
     SoftwareOperationBlocked, create_software_operation_job,
@@ -439,6 +441,93 @@ class SoftwarePackageApiTests(TransactionTestCase):
         self.assertEqual(changed.json()['item']['operation_readiness'], {
             'install': False, 'update': False, 'uninstall': False,
         })
+
+    def test_profile_v3_accepts_multiple_exact_evidence_and_versionless_product(self):
+        package, _ = self.create_package(filename='versionless.msi', friendly_name='Versionless MSI')
+        profile = {
+            'schema_version': 3,
+            'install': {'method': 'msi', 'arguments': [],
+                        'product_code': '11111111-1111-4111-8111-111111111111'},
+            'update': None,
+            'uninstall': None,
+            'detection': {'mode': 'all', 'checks': [
+                {'method': 'msi_product_code', 'product_code': '11111111-1111-4111-8111-111111111111'},
+                {'method': 'registry_uninstall',
+                 'registry_key': r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Versionless',
+                 'display_name': 'Versionless App'},
+            ]},
+            'expected_version': '', 'reboot_behavior': 'defer_to_policy',
+        }
+        configured = self.configure_msi_profile(package, profile=profile)
+        self.assertEqual(configured.status_code, 200, configured.content)
+        saved = configured.json()['item']['execution_profile']
+        self.assertEqual(saved['schema_version'], 3)
+        self.assertEqual(len(saved['detection']['checks']), 2)
+        self.assertEqual(saved['expected_version'], '')
+
+    def test_legacy_profile_remains_readable_and_can_be_explicitly_replaced_by_v3(self):
+        package, _ = self.create_package()
+        self.assertEqual(self.configure_msi_profile(package, profile=valid_msi_profile()).status_code, 200)
+        legacy = self.client.get(reverse('software-package-detail', kwargs={'pk': package.pk})).json()['item']
+        self.assertEqual(legacy['execution_profile']['schema_version'], 1)
+        package.refresh_from_db()
+        v3 = {
+            'schema_version': 3,
+            'install': {'method': 'msi', 'arguments': [],
+                        'product_code': valid_msi_profile()['install']['product_code']},
+            'update': None,
+            'uninstall': None,
+            'detection': {'mode': 'all', 'checks': [
+                {'method': 'msi_product_code', 'product_code': valid_msi_profile()['install']['product_code']},
+                {'method': 'registry_uninstall',
+                 'registry_key': r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LegacyFixture',
+                 'display_name': 'Legacy Fixture'},
+            ]},
+            'expected_version': '', 'reboot_behavior': 'defer_to_policy',
+        }
+        updated = self.configure_msi_profile(package, profile=v3)
+        self.assertEqual(updated.status_code, 200, updated.content)
+        current = self.client.get(reverse('software-package-detail', kwargs={'pk': package.pk})).json()['item']
+        self.assertEqual(current['execution_profile']['schema_version'], 3)
+        self.assertEqual(len(current['execution_profile']['detection']['checks']), 2)
+
+    def test_package_detail_keeps_original_job_and_lists_reconciliation_separately(self):
+        package, _ = self.create_package()
+        endpoint = AgentMachine.objects.create(
+            hostname='LAB-RECONCILIATION-HISTORY', machine_id='machine-reconciliation-history',
+            agent_token_hash=hash_agent_token('history-token'), status=AgentMachine.STATUS_ONLINE,
+        )
+        job = AgentJob.objects.create(endpoint=endpoint, job_type=AgentJob.TYPE_INSTALL_SOFTWARE,
+            status=AgentJob.STATUS_FAILED, error_code='SOFTWARE_INSTALLED_STATE_UNCONFIRMED', exit_code=0,
+            finished_at=timezone.now(), payload={'fixture': 'immutable-original'})
+        operation = SoftwarePackageOperation.objects.create(
+            request_id=UUID('e28c6229-3354-4b91-9e60-087ec31ccb7f'), job=job, endpoint=endpoint,
+            endpoint_uuid_snapshot=endpoint.pk, machine_id_snapshot=endpoint.machine_id, package=package,
+            operation='install', artifact_sha256=package.sha256, artifact_revision=package.artifact_revision,
+            profile_revision=1, profile_sha256='a' * 64, operator=self.operator,
+            authorization='test fixture', snapshot={'package': {'friendly_name': package.friendly_name}},
+        )
+        SoftwareOperationReconciliation.objects.create(
+            operation=operation, job=job, package=package, endpoint_uuid_snapshot=endpoint.pk,
+            machine_id_snapshot=endpoint.machine_id,
+            outcome=SoftwareOperationReconciliation.OUTCOME_TARGET_STATE_REACHED,
+            evidence={'source': 'authenticated_software_collection', 'inventory_snapshot_id': 'fixture-snapshot',
+                      'identity_method': 'package_name_and_publisher',
+                      'observed': {'identity': 'Installer', 'present': True, 'version': '1.2.3', 'publisher': 'Vendor'}},
+            evidence_sha256='b' * 64, actor=self.operator, actor_snapshot=self.operator.get_username(),
+        )
+        response = self.client.get(reverse('software-package-detail', kwargs={'pk': package.pk}))
+        self.assertEqual(response.status_code, 200, response.content)
+        original = response.json()['operations'][0]
+        self.assertEqual(original['job_id'], str(job.pk))
+        self.assertEqual(original['job_status'], AgentJob.STATUS_FAILED)
+        self.assertEqual(original['job_error_code'], 'SOFTWARE_INSTALLED_STATE_UNCONFIRMED')
+        self.assertTrue(original['reconciliation_available'])
+        self.assertEqual(original['reconciliations'][0]['outcome'],
+                         SoftwareOperationReconciliation.OUTCOME_TARGET_STATE_REACHED)
+        job.refresh_from_db()
+        self.assertEqual(job.status, AgentJob.STATUS_FAILED)
+        self.assertEqual(job.error_code, 'SOFTWARE_INSTALLED_STATE_UNCONFIRMED')
 
     def test_profile_cannot_be_configured_until_a_binary_is_associated(self):
         package = SoftwarePackageRecord.objects.create(

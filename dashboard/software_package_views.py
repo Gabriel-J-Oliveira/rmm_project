@@ -5,6 +5,7 @@ from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
+from django.db.models import Prefetch
 from django.http import FileResponse, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -361,11 +362,43 @@ def software_package_detail(request, pk):
         'execution_profile_approved_by'), pk=pk)
     events = AuditEvent.objects.filter(metadata__software_package_id=str(package.pk),
         event_type__startswith='software_package.').order_by('-created_at')[:100]
+    # Keep original job history immutable and return reconciliation decisions as
+    # separate records beside it. The limit bounds the drawer response for a
+    # long-lived package; prefetch avoids one query per operation.
+    from agents.models import SoftwareOperationReconciliation
+    operations = (SoftwarePackageOperation.objects.filter(package=package)
+        .select_related('job')
+        .prefetch_related(Prefetch('reconciliations', queryset=
+            SoftwareOperationReconciliation.objects.order_by('-created_at')))
+        .order_by('-created_at')[:100])
+    operation_rows = []
+    can_reconcile = has_homologated_operations_access(request.user)
+    for operation in operations:
+        job = operation.job
+        if job is None:
+            continue
+        reconciliations = [{
+            'id': str(record.pk), 'outcome': record.outcome,
+            'evidence': record.evidence, 'evidence_sha256': record.evidence_sha256,
+            'actor': record.actor_snapshot, 'created_at': record.created_at.isoformat(),
+        } for record in operation.reconciliations.all()]
+        operation_rows.append({
+            'id': str(operation.pk), 'job_id': str(job.pk),
+            'endpoint_uuid': str(operation.endpoint_uuid_snapshot),
+            'machine_id': operation.machine_id_snapshot,
+            'operation': operation.operation, 'request_id': str(operation.request_id),
+            'created_at': operation.created_at.isoformat(),
+            'job_status': job.status, 'job_error_code': job.error_code or None,
+            'job_exit_code': job.exit_code, 'job_finished_at': job.finished_at.isoformat() if job.finished_at else None,
+            'reconciliation_available': (can_reconcile and job.status == AgentJob.STATUS_FAILED
+                and job.error_code == 'SOFTWARE_INSTALLED_STATE_UNCONFIRMED'),
+            'reconciliations': reconciliations,
+        })
     return JsonResponse({'item': _package_data(package, request), 'audit': [{
         'event_type': event.event_type, 'title': event.title, 'reason': event.description,
         'actor': event.actor_name, 'created_at': event.created_at.isoformat(),
         'before': event.metadata.get('before'), 'after': event.metadata.get('after'),
-    } for event in events]})
+    } for event in events], 'operations': operation_rows})
 
 
 @login_required

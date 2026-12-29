@@ -42,6 +42,18 @@ function encodeMsiTableStreamName(name) {
         const page = await context.newPage();
         const errors = [];
         const writes = [];
+        let reconcilePost = null;
+        await page.route('**/software-operations/*/reconcile/', async route => {
+            if (route.request().method() === 'POST') {
+                reconcilePost = {body: route.request().postData(), method: route.request().method()};
+                await route.fulfill({status: 201, contentType: 'application/json', body: JSON.stringify({
+                    operation_id: '00000000-0000-4000-8000-000000000001',
+                    outcome: 'target_state_reached', created: true, job_history_preserved: true,
+                })});
+                return;
+            }
+            await route.continue();
+        });
         page.on('pageerror', error => errors.push(error.name));
         page.on('request', request => {
             if (request.url().includes('/software/') && !request.url().includes('/software/data/') && request.method() !== 'GET') {
@@ -69,7 +81,11 @@ function encodeMsiTableStreamName(name) {
 
         await page.getByRole('tab', {name: 'Publishers confiáveis'}).click();
         await page.getByRole('heading', {name: 'Publishers confiáveis'}).waitFor();
-        await page.getByText('Nenhum publisher cadastrado. Não há dados demonstrativos.', {exact: true}).waitFor();
+        await page.waitForFunction(() => {
+            const state = document.querySelector('[data-publishers-state]');
+            return state && !state.textContent.includes('Carregando');
+        });
+        assert.equal(await page.locator('[data-publishers-list]').innerText(), 'Nenhum publisher cadastrado. Não há dados demonstrativos.');
         await page.getByText(/Reconciliação pelo timer de manutenção existente: desabilitada; padrão seguro/).waitFor();
         await page.getByRole('button', {name: 'Cadastrar certificado'}).click();
         assert.equal(await page.locator('[data-publisher-replacement]').count(), 1,
@@ -102,6 +118,15 @@ function encodeMsiTableStreamName(name) {
         await uploadGrid.getByRole('link', {name: 'Visual Installer'}).click();
         const drawer = page.locator('[data-software-drawer]');
         await drawer.getByText('Anexe primeiro um instalador válido.').waitFor();
+        await drawer.getByText('SOFTWARE_INSTALLED_STATE_UNCONFIRMED', {exact: true}).waitFor();
+        await drawer.getByText('Estado desejado confirmado', {exact: true}).waitFor();
+        const reconcileButton = drawer.getByRole('button', {name: 'Reconciliar novamente com inventário atual'});
+        assert.equal(await reconcileButton.count(), 1, 'Operators can reconcile from the package drawer without the developer console');
+        const reconciliationResponse = page.waitForResponse(response => response.url().includes('/software-operations/') && response.url().endsWith('/reconcile/') && response.request().method() === 'POST');
+        await reconcileButton.click();
+        assert.equal((await reconciliationResponse).status(), 201);
+        assert.deepEqual(reconcilePost, {body: '{}', method: 'POST'});
+        await drawer.getByText('Estado desejado confirmado', {exact: true}).waitFor();
         assert.equal(await drawer.locator('[data-package-form="profile"]').count(), 0, 'A profile cannot be saved without an artifact');
         assert.equal(await drawer.locator('[data-package-action="approve-profile"]').count(), 0, 'A profile cannot be approved without an artifact');
         await drawer.locator('[data-software-drawer-close]').click();
@@ -142,8 +167,17 @@ function encodeMsiTableStreamName(name) {
         await drawer.getByRole('button', {name: 'Aplicar sugestões ao formulário'}).click();
         const assistedProfileForm = drawer.locator('[data-package-form="profile"]');
         assert.equal(await assistedProfileForm.locator('input[name="product_code"]').inputValue(), '11111111-1111-4111-8111-111111111111');
-        assert.equal(await assistedProfileForm.locator('input[name="expected_version"]').inputValue(), '2.4.1');
+        assert.equal(await assistedProfileForm.locator('input[name="expected_version"]').inputValue(), '',
+            'A package ProductVersion is not copied into the installed-product target without version-capable detection evidence');
         assert.equal(await assistedProfileForm.locator('input[name="uninstall_enabled"]').isChecked(), true);
+        assert.equal(await assistedProfileForm.locator('[data-detection-check-row]').count(), 1,
+            'The analyzer suggestion is projected into the v3 evidence editor for operator review');
+        await assistedProfileForm.getByRole('button', {name: 'Adicionar evidência'}).click();
+        assert.equal(await assistedProfileForm.locator('[data-detection-check-row]').count(), 2,
+            'The v3 profile supports multiple ANDed detection evidence rows');
+        await assistedProfileForm.locator('[data-detection-check-row]').nth(1).locator('select[name="check_method"]').selectOption('registry_uninstall');
+        await assistedProfileForm.locator('[data-detection-check-row]').nth(1).locator('input[name="check_registry_key"]').fill('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VisualProduct');
+        await assistedProfileForm.locator('[data-detection-check-row]').nth(1).locator('input[name="check_display_name"]').fill('Visual MSI Product');
         assert.equal(await uploadGrid.locator('.software-upload-card').count(), 2);
         const firstHash = await drawer.locator('.software-mono').textContent();
         await drawer.locator('[data-package-reason]').fill('Origem revisada pelo operador');
@@ -153,9 +187,7 @@ function encodeMsiTableStreamName(name) {
         assert.equal(artifactApproval.status(), 200, 'Package approval response: ' + await artifactApproval.text());
         await drawer.locator('.software-detail-grid').getByText('Aprovado', {exact: true}).waitFor();
         const profileForm = drawer.locator('[data-package-form="profile"]');
-        await drawer.getByRole('button', {name: 'Aplicar sugestões ao formulário'}).click();
-        assert.equal(await profileForm.locator('input[name="product_code"]').inputValue(), '11111111-1111-4111-8111-111111111111');
-        await profileForm.locator('input[name="expected_version"]').fill('1.2.3');
+        await profileForm.locator('input[name="expected_version"]').fill('2.4.1');
         await profileForm.locator('input[name="reason"]').fill('Perfil MSI documentado para o fixture visual');
         const profileValidity = await profileForm.evaluate(form => ({
             valid: form.checkValidity(),
@@ -164,8 +196,13 @@ function encodeMsiTableStreamName(name) {
         }));
         assert.equal(profileValidity.valid, true, JSON.stringify(profileValidity));
         const profileResponse = page.waitForResponse(response => response.url().endsWith('/profile/') && response.request().method() === 'POST', {timeout: 5000});
-        await profileForm.getByRole('button', {name: 'Salvar perfil como rascunho'}).click();
-        assert.equal((await profileResponse).status(), 200);
+        await profileForm.getByRole('button', {name: 'Salvar perfil v3 como rascunho'}).click();
+        const msiProfileSaved = await profileResponse;
+        assert.equal(msiProfileSaved.status(), 200);
+        const savedMsiProfile = await msiProfileSaved.json();
+        assert.equal(savedMsiProfile.item.execution_profile.schema_version, 3);
+        assert.equal(savedMsiProfile.item.execution_profile.detection.checks.length, 2,
+            'The saved profile retains both exact detection evidences');
         await drawer.locator('[data-profile-state="draft"]').waitFor();
         await drawer.locator('[data-package-reason]').fill('Revisão do perfil MSI de teste');
         const profileApprovalResponse = page.waitForResponse(response => response.url().endsWith('/profile/approve/') && response.request().method() === 'POST');
@@ -195,16 +232,21 @@ function encodeMsiTableStreamName(name) {
         await exeProfileForm.locator('input[name="install_timeout_seconds"]').fill('180');
         await exeProfileForm.locator('textarea[name="install_accepted_exit_codes"]').fill('[0, 3010]');
         await exeProfileForm.locator('textarea[name="install_reboot_exit_codes"]').fill('[3010]');
-        await exeProfileForm.locator('input[name="detection_registry_key"]').fill('SOFTWARE\\Vendor\\App');
-        await exeProfileForm.locator('input[name="detection_registry_value_name"]').fill('DisplayVersion');
+        await exeProfileForm.locator('[data-detection-check-row]').nth(0).locator('input[name="check_registry_key"]').fill('SOFTWARE\\Vendor\\App');
+        await exeProfileForm.locator('[data-detection-check-row]').nth(0).locator('input[name="check_display_name"]').fill('Visual EXE App');
+        await exeProfileForm.getByRole('button', {name: 'Adicionar evidência'}).click();
+        await exeProfileForm.locator('[data-detection-check-row]').nth(1).locator('select[name="check_method"]').selectOption('file_version');
+        await exeProfileForm.locator('[data-detection-check-row]').nth(1).locator('input[name="check_path"]').fill('%ProgramFiles%\\Visual EXE App\\app.exe');
         await exeProfileForm.locator('input[name="expected_version"]').fill('2.0.0');
         await exeProfileForm.locator('input[name="reason"]').fill('Perfil EXE específico do fornecedor para fixture visual');
         const profileRevisionBeforeSave = await drawer.getAttribute('data-package-revision');
         const exeProfileResponse = page.waitForResponse(response => response.url().endsWith('/profile/') && response.request().method() === 'POST');
-        await exeProfileForm.getByRole('button', {name: 'Salvar perfil como rascunho'}).click();
+        await exeProfileForm.getByRole('button', {name: 'Salvar perfil v3 como rascunho'}).click();
         const savedExeProfileResponse = await exeProfileResponse;
         assert.equal(savedExeProfileResponse.status(), 200);
         const profilePayload = await savedExeProfileResponse.json();
+        assert.equal(profilePayload.item.execution_profile.schema_version, 3);
+        assert.equal(profilePayload.item.execution_profile.detection.checks.length, 2);
         assert.ok(profilePayload.item && profilePayload.item.revision > Number(profileRevisionBeforeSave), 'Saving an execution profile must advance the package revision');
         await page.waitForFunction(expectedRevision => {
             const currentDrawer = document.querySelector('[data-software-drawer]');

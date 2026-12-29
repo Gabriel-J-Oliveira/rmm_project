@@ -213,5 +213,12 @@ body.page-software .software-analysis-status{color:var(--text-secondary);font-si
 body.page-software .software-analysis-suggestions{color:var(--text-secondary);font-size:12px;line-height:1.55;padding-left:20px}
 body.page-software .software-analysis-actions{align-items:center;display:flex;flex-wrap:wrap;gap:8px}
 body.page-software [data-analysis-action-message]{color:var(--text-secondary);font-size:11px;line-height:1.4}
+body.page-software .software-profile-evidence-row{border:1px solid var(--border);border-radius:8px;display:grid;gap:10px;margin:9px 0;padding:12px;min-width:0}
+body.page-software .software-profile-evidence-row legend{color:var(--text-primary);font-size:12px;font-weight:700;padding:0 5px}
+body.page-software .software-profile-detection{border-top:1px solid var(--border);margin-top:14px;padding-top:10px}
+body.page-software .software-operation-history-item{display:grid;gap:6px;min-width:0;overflow-wrap:anywhere}
+body.page-software .software-reconciliation-list{display:grid;gap:8px;padding-left:20px}
+body.page-software .software-reconciliation-record{background:var(--surface-muted,#f7f9fc);border:1px solid var(--border);border-radius:7px;display:grid;gap:4px;padding:9px}
+body.page-software .software-reconciliation-record small,body.page-software .software-operation-history-item small{color:var(--text-muted);display:block;font-size:10px;line-height:1.45;overflow-wrap:anywhere}
 @media(max-width:600px){body.page-software .software-analysis-grid{grid-template-columns:1fr}}
 @media(max-width:760px){body.page-software .software-campaign-form{grid-template-columns:1fr;padding:13px}body.page-software .software-campaign-form h3,body.page-software .software-campaign-form .campaign-endpoint-search,body.page-software .software-campaign-form .software-campaign-endpoints,body.page-software .software-campaign-form .software-campaign-form-actions,body.page-software .software-campaign-form .software-campaign-preview,body.page-software .software-campaign-form [data-campaign-form-message]{grid-column:auto}body.page-software .software-campaign-endpoints,body.page-software .software-campaign-list{grid-template-columns:1fr}body.page-software .software-campaign-detail-card header{display:grid}}

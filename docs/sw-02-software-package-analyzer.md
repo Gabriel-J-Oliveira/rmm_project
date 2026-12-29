@@ -12,6 +12,12 @@ Cada campo mantém valor, estado (`detected` ou `unknown`), origem e interpreta�
 - EXE: arquitetura vem do cabeçalho PE; nome, fabricante, versões e demais itens disponíveis vêm de `VERSIONINFO`. Reconhecimento Inno Setup/NSIS usa marcadores estáticos e é heurístico.
 - Certificados: o analisador pode mostrar certificados candidatos extraídos da tabela MSI ou do diretório de certificados PE. Isso não valida o digest Authenticode, cadeia, timestamp, revogação nem publisher. O estado continua `not_performed` e não aprova pacote, publisher ou perfil.
 - MSI: sugestões de operações e detecção dependem de ProductCode. EXE: só são sugeridos argumentos de instalação para marcadores Inno Setup/NSIS reconhecidos. São rascunhos para revisão; argumentos e regras de detecção variam por fornecedor. Não há comandos universais nem uso de `UninstallString`.
+- Perfis v3 podem combinar de uma a quatro evidências exatas (`all`): ProductCode MSI, chave/valor de Registro, entrada de desinstalação, versão de arquivo ou serviço conforme o tipo de pacote. Software sem versão pode ser configurado com identidade/presença e `expected_version` vazio; atualização exige um alvo de versão quando o contrato precisa verificá-la. A edição de perfis legados os converte no formulário v3 para revisão explícita; salvar cria rascunho e invalida a aprovação anterior.
+- A sugestão MSI de versão conserva o valor bruto e mostra uma forma normalizada compatível com a equivalência do contrato v3 (componentes numéricos sem zeros à esquerda/finais e sufixo preservado exatamente). Nenhum valor sugerido comprova a instalação real.
+
+## Reconciliação de operação inconclusiva
+
+O drawer do pacote apresenta o job original, incluindo estado, erro e código de saída, junto aos registros separados de reconciliação. Para um job falho com `SOFTWARE_INSTALLED_STATE_UNCONFIRMED`, operador com acesso homologado pode solicitar reconciliação por botão. O backend aceita somente evidência autenticada, completa, posterior à tentativa e vinculada à identidade congelada. Cada evidência é auditada; o job/result original não é reescrito e nenhuma nova instalação é despachada.
 
 No drawer, o operador pode adotar o nome detectado e copiar sugestões para o formulário de perfil. A cópia não salva nem aprova o perfil. Campos sem evidência são deixados para configuração manual. Nome amigável e versão cadastrada são informações editoriais manuais, distintas dos metadados detectados.
 
