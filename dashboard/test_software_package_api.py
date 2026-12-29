@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 from unittest import skipUnless
+from unittest.mock import patch
 from uuid import UUID
 
 from django.conf import settings
@@ -152,6 +153,69 @@ class SoftwarePackageApiTests(TransactionTestCase):
         self.assertEqual(response.json()['item']['package_type'], 'msi')
         package = SoftwarePackageRecord.objects.get(pk=response.json()['item']['id'])
         self.assertEqual(package.metadata['detected_format'], 'ole_msi_directory')
+
+    def test_package_upload_persists_versioned_static_analysis_without_approving_signature(self):
+        response = self.upload(filename='winscp.msi', content=msi_bytes())
+        self.assertEqual(response.status_code, 201, response.content)
+        item = response.json()['item']
+        analysis = item['metadata']['analysis']
+        self.assertEqual(analysis['schema_version'], 1)
+        self.assertEqual(analysis['artifact_sha256'], item['sha256'])
+        self.assertEqual(analysis['artifact_revision'], item['artifact_revision'])
+        self.assertEqual(analysis['signature']['validation_status'], 'not_performed')
+        self.assertEqual(item['approval_status'], SoftwarePackageRecord.STATUS_DRAFT)
+
+    def test_reanalysis_is_audited_bound_to_current_artifact_and_does_not_change_approval(self):
+        package, _ = self.create_package()
+        package.approval_status = SoftwarePackageRecord.STATUS_APPROVED
+        package.execution_profile_status = 'approved'
+        package.save(update_fields=['approval_status', 'execution_profile_status', 'updated_at'])
+        result = {
+            'schema_version': 1, 'status': 'complete', 'analyzed_at': timezone.now().isoformat(),
+            'artifact_size_bytes': package.size_bytes, 'fields': {'product_name': {
+                'value': 'Detected Name', 'state': 'detected', 'source': 'MSI Property table.ProductName',
+                'interpretation': '',
+            }}, 'signature': {'metadata_present': False, 'validation_status': 'not_performed', 'candidates': [],
+                             'note': 'Static only'},
+            'profile_suggestions': {'operations': {}}, 'warnings': [],
+        }
+        with patch('dashboard.software_package_views.analyze_installer_file', return_value=result):
+            response = self.client.post(reverse('software-package-analyze', kwargs={'pk': package.pk}),
+                data=json.dumps({'revision': package.revision}), content_type='application/json')
+        self.assertEqual(response.status_code, 200, response.content)
+        package.refresh_from_db()
+        self.assertEqual(package.metadata['analysis']['artifact_sha256'], package.sha256)
+        self.assertEqual(package.metadata['analysis']['artifact_revision'], package.artifact_revision)
+        self.assertEqual(package.metadata['analysis']['fields']['product_name']['source'],
+                         'MSI Property table.ProductName')
+        self.assertEqual(package.approval_status, SoftwarePackageRecord.STATUS_APPROVED)
+        self.assertEqual(package.execution_profile_status, 'approved')
+        event = AuditEvent.objects.get(event_type='software_package.analyzed')
+        self.assertEqual(event.actor_name, self.operator.get_username())
+        self.assertIn(package.sha256, event.description)
+
+    def test_reanalysis_rejects_stale_revision_and_modified_artifact(self):
+        package, _ = self.create_package()
+        stale = self.client.post(reverse('software-package-analyze', kwargs={'pk': package.pk}),
+            data=json.dumps({'revision': package.revision + 1}), content_type='application/json')
+        self.assertEqual(stale.status_code, 409)
+        stored = Path(self.temp.name) / 'private-store' / package.artifact_key
+        stored.write_bytes(msi_bytes(1024))
+        invalid = self.client.post(reverse('software-package-analyze', kwargs={'pk': package.pk}),
+            data=json.dumps({'revision': package.revision}), content_type='application/json')
+        self.assertEqual(invalid.status_code, 409)
+        self.assertEqual(invalid.json()['error'], 'artifact_missing_or_integrity_failed')
+        self.assertFalse(AuditEvent.objects.filter(event_type='software_package.analyzed').exists())
+
+    def test_reanalysis_requires_package_edit_permission(self):
+        package, _ = self.create_package()
+        user = get_user_model().objects.create_user('software-analyzer-no-edit')
+        user.user_permissions.add(Permission.objects.get(codename='use_homologated_operations'))
+        client = Client()
+        client.force_login(user)
+        response = client.post(reverse('software-package-analyze', kwargs={'pk': package.pk}),
+            data=json.dumps({'revision': package.revision}), content_type='application/json')
+        self.assertEqual(response.status_code, 403)
 
     def test_requires_file_and_rejects_fake_or_mismatched_binary_type(self):
         no_file = self.client.post(reverse('software-package-create'), {'friendly_name': 'No binary'})

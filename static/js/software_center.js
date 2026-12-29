@@ -6,6 +6,7 @@
 
     var inventory = [];
     var packages = [];
+    var packageDetailsCurrent = null;
     var summary = {};
     var activeTab = "inventory";
     var inventoryLoaded = false;
@@ -447,12 +448,60 @@
         return body;
     }
 
+    function packageAnalysisSection(pkg) {
+        var analysis = pkg.metadata && pkg.metadata.analysis;
+        var labels = {
+            product_name: 'Nome do produto', manufacturer: 'Fabricante',
+            product_version: 'ProductVersion do pacote', file_version: 'FileVersion do executável',
+            architecture: 'Arquitetura declarada', technology: 'Tecnologia do instalador',
+            product_code: 'ProductCode', upgrade_code: 'UpgradeCode',
+            original_filename: 'Nome original PE', file_description: 'Descrição PE', internal_name: 'Nome interno PE'
+        };
+        var fields = analysis && analysis.fields ? analysis.fields : {};
+        var fieldHtml = Object.keys(labels).map(function (key) {
+            var item = fields[key] || {};
+            var value = item.value == null ? 'Desconhecido' : item.value;
+            var state = item.state === 'detected' ? 'Detectado' : 'Desconhecido';
+            return '<div class="software-analysis-fact"><dt>' + esc(labels[key]) + '</dt><dd>' + esc(value) +
+                '<small>' + esc(state) + (item.source ? ' · Origem: ' + esc(item.source) : '') + '</small>' +
+                (item.interpretation ? '<small>' + esc(item.interpretation) + '</small>' : '') + '</dd></div>';
+        }).join('');
+        var suggestions = analysis && analysis.profile_suggestions && analysis.profile_suggestions.operations
+            ? analysis.profile_suggestions.operations : {};
+        var suggestionLabels = {install:'Instalação', update:'Atualização', uninstall:'Desinstalação', detection:'Detecção'};
+        var suggestionHtml = Object.keys(suggestionLabels).map(function (key) {
+            var suggestion = suggestions[key];
+            return '<li><strong>' + esc(suggestionLabels[key]) + ':</strong> ' +
+                (suggestion ? 'sugestão disponível · ' + esc(suggestion.source || 'metadado estático') : 'sem sugestão confiável; requer configuração do operador') + '</li>';
+        }).join('');
+        var signature = analysis && analysis.signature || {};
+        var status = analysis ? ({complete:'Concluída',partial:'Parcial',unknown:'Sem metadados reconhecidos'})[analysis.status] || 'Desconhecida' : 'Ainda não analisado';
+        var controls = '';
+        if (can('Edit') && pkg.has_file) {
+            controls += '<button type="button" class="refresh-button" data-package-analyze>Reanalisar arquivo atual</button>';
+        }
+        if (can('Edit') && fields.product_name && fields.product_name.value) {
+            controls += '<button type="button" class="refresh-button" data-use-detected-name>Usar nome do produto detectado</button>';
+        }
+        if (can('ConfigureProfile') && Object.keys(suggestions).length && pkg.has_file) {
+            controls += '<button type="button" class="refresh-button" data-use-profile-suggestions>Aplicar sugestões ao formulário</button>';
+        }
+        return '<section class="software-detail-section software-analysis"><h3>Análise estática do instalador</h3>' +
+            '<p class="software-analysis-status">' + esc(status) + (analysis ? ' · arquivo ' + esc(analysis.artifact_sha256 || pkg.sha256 || '') + ' · artefato r' + esc(analysis.artifact_revision || pkg.artifact_revision || '') + ' · ' + esc(date(analysis.analyzed_at)) : '') + '</p>' +
+            '<dl class="software-analysis-grid">' + fieldHtml + '</dl>' +
+            '<h4>Sugestões de perfil</h4><ul class="software-analysis-suggestions">' + suggestionHtml + '</ul>' +
+            '<p class="software-readonly-note">Itens detectados vêm da origem indicada. Sugestões não são configuração aprovada: revise, salve como rascunho e aprove explicitamente. Versões extraídas pertencem ao pacote/arquivo e não comprovam a versão instalada.</p>' +
+            '<p class="software-readonly-note">Assinatura: ' + (signature.metadata_present ? 'há metadados de certificado extraídos' : 'nenhum metadado de certificado reconhecido') + '; validação Authenticode: não executada por esta análise.</p>' +
+            (analysis && analysis.warnings && analysis.warnings.length ? '<p class="software-package-warning">Análise parcial: ' + esc(analysis.warnings.join(', ')) + '</p>' : '') +
+            '<div class="software-analysis-actions">' + controls + '<span data-analysis-action-message role="status"></span></div></section>';
+    }
+
     function openCreateDrawer() {
         var max = Number(root.dataset.packageMaxUploadBytes || 0);
         var body = '<form class="software-editor-form" data-package-form="create" enctype="multipart/form-data">' +
-            formField('Nome amigável', 'friendly_name', '', 'text', true, 'Identificação exibida na Central de Software.') +
+            formField('Nome amigável', 'friendly_name', '', 'text', true, 'Identificação exibida na Central. Ao escolher o arquivo, sugerimos o nome do arquivo; o nome de produto detectado poderá ser adotado após a análise.') +
             formField('Arquivo MSI ou EXE', 'file', '', 'file', true, 'Limite por arquivo: ' + size(max) + '. Tipo e hash são verificados no servidor.') +
-            formField('Versão', 'version', '', 'text', false, 'Opcional; não executamos o instalador para detectar metadados.') +
+            formField('Versão informada manualmente', 'version', '', 'text', false, 'Opcional. A análise mostra separadamente as versões declaradas no arquivo; elas não são copiadas para este campo nem comprovam a versão instalada.') +
             formField('Descrição', 'description', '', 'textarea', false, '') +
             '<div class="software-form-message" data-form-message role="status"></div><div class="software-form-actions"><button class="refresh-button" type="submit">Enviar e salvar como rascunho</button></div>' +
             '<p class="software-readonly-note">O upload não instala o software. A aprovação manual não equivale a análise antimalware nem autoriza distribuição.</p></form>';
@@ -468,7 +517,7 @@
         }).join('');
         var body = '<section class="software-detail-section"><h3>Arquivo e metadados</h3><dl class="software-detail-grid">' +
             field('Nome amigável', pkg.friendly_name) + field('Nome original', pkg.original_filename) + field('Tipo', String(pkg.package_type || '').toUpperCase()) +
-            field('Versão', pkg.version) + field('Descrição', pkg.description) + field('Tamanho', size(pkg.size_bytes)) + field('SHA-256 atual', pkg.sha256, 'software-mono') +
+            field('Versão cadastrada', pkg.version) + field('Descrição', pkg.description) + field('Tamanho', size(pkg.size_bytes)) + field('SHA-256 atual', pkg.sha256, 'software-mono') +
             field('Formato detectado', pkg.metadata && pkg.metadata.detected_format) + field('Assinatura digital', statusLabel(pkg.signature_status)) +
             field('Aprovação', statusLabel(pkg.approval_status)) + field('Enviado por', pkg.uploaded_by) + field('Enviado em', date(pkg.artifact_uploaded_at)) +
             field('Criado por', pkg.created_by) + field('Criado em', date(pkg.created_at)) + field('Última alteração', date(pkg.updated_at)) +
@@ -480,7 +529,7 @@
             body += '<section class="software-detail-section"><h3>Editar cadastro</h3><form class="software-editor-form" data-package-form="update">' +
                 '<input type="hidden" name="revision" value="' + esc(pkg.revision) + '">' +
                 formField('Nome amigável', 'friendly_name', pkg.friendly_name, 'text', true, '') +
-                formField('Versão', 'version', pkg.version, 'text', false, '') +
+                formField('Versão cadastrada manualmente', 'version', pkg.version, 'text', false, 'Não é preenchida automaticamente pela versão declarada no instalador.') +
                 formField('Descrição', 'description', pkg.description, 'textarea', false, '') +
                 '<div class="software-form-message" data-form-message role="status"></div><button class="refresh-button" type="submit">Salvar metadados</button></form></section>' +
                 '<section class="software-detail-section"><h3>' + (pkg.has_file ? 'Substituir instalador' : 'Anexar instalador') + '</h3><form class="software-editor-form" data-package-form="replace" enctype="multipart/form-data">' +
@@ -509,12 +558,19 @@
         setState(packagesState, '', '');
         return requestJson(packageUrl(id)).then(function (payload) {
             var pkg = payload.item;
+            packageDetailsCurrent = pkg;
             showDrawer('Cadastro de instalador', pkg.friendly_name, pkg.original_filename || String(pkg.package_type).toUpperCase(), packageEditor(pkg, payload.audit));
+            var detailSection = drawer.querySelector('.software-detail-section');
+            if (detailSection) detailSection.insertAdjacentHTML('afterend', packageAnalysisSection(pkg));
             drawer.dataset.packageId = pkg.id;
             drawer.dataset.packageRevision = String(pkg.revision);
         }).catch(function (error) {
             showDrawer('Cadastro de instalador', 'Não foi possível abrir', '', '<p class="software-data-state" data-state="error">' + esc(error.message) + '</p>');
         });
+    }
+
+    function packageAnalyzeUrl(id) {
+        return root.dataset.packageAnalyzeBase.replace('00000000-0000-0000-0000-000000000000', encodeURIComponent(id));
     }
 
     function operationOptionsUrl(endpointId) {
@@ -916,9 +972,66 @@
     }
 
     function handlePackageAction(event) {
+        var analyzeButton = event.target.closest('[data-package-analyze]');
+        if (analyzeButton) {
+            var analysisMessage = root.querySelector('[data-analysis-action-message]');
+            if (!packageDetailsCurrent || drawer.dataset.packageMutationPending === 'true') return;
+            var analyzePackageId = packageDetailsCurrent.id;
+            analyzeButton.disabled = true;
+            setPackageMutationPending(true);
+            if (analysisMessage) { analysisMessage.textContent = 'Analisando o arquivo privado, sem executá-lo…'; analysisMessage.dataset.state = 'info'; }
+            requestJson(packageAnalyzeUrl(analyzePackageId), {
+                method: 'POST', headers: {'Content-Type':'application/json'},
+                body: JSON.stringify({revision: Number(drawer.dataset.packageRevision)})
+            }).then(function () {
+                if (drawer.dataset.packageId === analyzePackageId) return reloadPackageDrawer(analyzePackageId);
+            }).catch(function (error) {
+                if (analysisMessage && drawer.dataset.packageId === analyzePackageId) { analysisMessage.textContent = error.message; analysisMessage.dataset.state = 'error'; }
+            }).finally(function () {
+                setPackageMutationPending(false);
+                if (analyzeButton.isConnected) analyzeButton.disabled = false;
+            });
+            return;
+        }
+        var nameButton = event.target.closest('[data-use-detected-name]');
+        if (nameButton) {
+            var detectedName = packageDetailsCurrent && packageDetailsCurrent.metadata && packageDetailsCurrent.metadata.analysis &&
+                packageDetailsCurrent.metadata.analysis.fields && packageDetailsCurrent.metadata.analysis.fields.product_name &&
+                packageDetailsCurrent.metadata.analysis.fields.product_name.value;
+            var nameInput = root.querySelector('[data-package-form="update"] input[name="friendly_name"]');
+            if (detectedName && nameInput) { nameInput.value = detectedName; nameInput.focus(); }
+            return;
+        }
+        var suggestionButton = event.target.closest('[data-use-profile-suggestions]');
+        if (suggestionButton) {
+            if (drawer.dataset.packageMutationPending === 'true') return;
+            var detail = packageDetailsCurrent;
+            var analysis = detail && detail.metadata && detail.metadata.analysis;
+            var suggestions = analysis && analysis.profile_suggestions && analysis.profile_suggestions.operations;
+            var profileForm = root.querySelector('[data-package-form="profile"]');
+            if (!detail || !profileForm || !suggestions) return;
+            function setValue(name, value) { var input = profileForm.elements.namedItem(name); if (input && value != null) input.value = value; }
+            function setChecked(name, value) { var input = profileForm.elements.namedItem(name); if (input && value) input.checked = true; }
+            if (detail.package_type === 'msi' && suggestions.install) {
+                setValue('product_code', suggestions.install.product_code);
+                setValue('detection_product_code', suggestions.detection && suggestions.detection.product_code);
+                setValue('expected_version', analysis.profile_suggestions.expected_installed_version.value || '');
+                setChecked('update_enabled', !!suggestions.update);
+                setValue('update_method', suggestions.update && suggestions.update.method);
+                setChecked('uninstall_enabled', !!suggestions.uninstall);
+                setValue('uninstall_product_code', suggestions.uninstall && suggestions.uninstall.product_code);
+            } else if (detail.package_type === 'exe' && suggestions.install) {
+                setChecked('install_enabled', true);
+                setValue('install_arguments', JSON.stringify(suggestions.install.arguments || [], null, 2));
+            }
+            var message = root.querySelector('[data-analysis-action-message]');
+            if (message) { message.textContent = 'Sugestões copiadas para o formulário. Revise os campos, complete as informações desconhecidas e salve como rascunho.'; message.dataset.state = 'info'; }
+            profileForm.scrollIntoView({behavior:'smooth', block:'start'});
+            return;
+        }
         var candidateButton = event.target.closest('[data-publisher-candidate]');
         if (candidateButton) {
-            var pkg = packages.find(function (item) { return item.id === drawer.dataset.packageId; });
+            var pkg = packageDetailsCurrent && packageDetailsCurrent.id === drawer.dataset.packageId ? packageDetailsCurrent : null;
             var candidate = pkg && pkg.metadata && pkg.metadata.signer_candidates
                 ? pkg.metadata.signer_candidates[Number(candidateButton.dataset.publisherCandidate)] : null;
             if (!candidate) return;
@@ -1056,6 +1169,17 @@
     });
     root.querySelector('[data-software-drawer-body]').addEventListener('submit', handlePackageForm);
     root.querySelector('[data-software-drawer-body]').addEventListener('click', handlePackageAction);
+    root.querySelector('[data-software-drawer-body]').addEventListener('change', function (event) {
+        var input = event.target.closest('[data-package-form="create"] input[type="file"]');
+        if (!input || !input.files || !input.files[0]) return;
+        var form = input.closest('[data-package-form="create"]');
+        var name = form && form.elements.namedItem('friendly_name');
+        if (name && !name.value.trim()) {
+            name.value = input.files[0].name.replace(/\.(?:msi|exe)$/i, '').replace(/[._-]+/g, ' ').trim();
+            var message = form.querySelector('[data-form-message]');
+            if (message) { message.textContent = 'Nome sugerido pelo arquivo. A análise do conteúdo poderá identificar outro nome de produto; revise antes de salvar.'; message.dataset.state = 'info'; }
+        }
+    });
     root.querySelector("[data-software-drawer-close]").addEventListener("click", closeDrawer);
     drawerBackdrop.addEventListener("click", closeDrawer);
     document.addEventListener("keydown", function (event) { if (event.key === "Escape" && !drawer.hidden) closeDrawer(); });

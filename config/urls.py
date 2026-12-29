@@ -157,6 +157,7 @@ urlpatterns = [
     path('software/data/packages/', software_center_views.software_packages_data, name='software-packages-data'),
     path('software/packages/create/', software_package_views.software_package_create, name='software-package-create'),
     path('software/packages/<uuid:pk>/', software_package_views.software_package_detail, name='software-package-detail'),
+    path('software/packages/<uuid:pk>/analyze/', software_package_views.software_package_analyze, name='software-package-analyze'),
     path('software/packages/<uuid:pk>/update/', software_package_views.software_package_update, name='software-package-update'),
     path('software/packages/<uuid:pk>/replace/', software_package_views.software_package_replace, name='software-package-replace'),
     path('software/packages/<uuid:pk>/profile/', software_package_views.software_package_profile, name='software-package-profile'),
