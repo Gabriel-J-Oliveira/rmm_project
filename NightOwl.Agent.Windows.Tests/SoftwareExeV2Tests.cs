@@ -40,6 +40,10 @@ internal static class SoftwareExeV2Tests
         await RejectsUntrustedPublisherAndArtifactHashMismatch();
         await PublisherRevocationAfterDetectionBlocksExeLaunch();
         await ExistingExpectedVersionIsNotReexecuted();
+        await AuditedReconciliationReleasesExeJournalWithoutChangingIt();
+        await AuditedReconciliationNeverReplaysTheOriginalJob();
+        await UnreconciledExeJournalStillBlocksAndFailsClosed();
+        ReconciliationReceiptMustMatchEveryJournalBinding();
         await NumericVersionsCompareWithoutChangingReportedValues();
         await VersionlessInstallUsesPresenceEvidenceAndVersionlessUpdateFailsClosed();
         await Schema3AllChecksMapToOrderedEvidenceRecords();
@@ -182,6 +186,201 @@ internal static class SoftwareExeV2Tests
                 "An update already at the expected version was executed again.");
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task AuditedReconciliationReleasesExeJournalWithoutChangingIt()
+    {
+        string root = NewRoot();
+        try
+        {
+            byte[] artifact = "synthetic EXE bytes"u8.ToArray();
+            AgentConfig config = ReadyConfig(root);
+            Guid package = Guid.NewGuid();
+            AgentJobRequest job = Job("install", package, artifact, "4.2.0", out JsonElement profile);
+            string oldOperationId = Guid.NewGuid().ToString("D");
+            string oldJobId = Guid.NewGuid().ToString("D");
+            string staging = Path.Combine(root, "software-operation-staging");
+            string oldDirectory = Path.Combine(staging, oldJobId);
+            Directory.CreateDirectory(oldDirectory);
+            string journalPath = Path.Combine(oldDirectory, "operation.json");
+            string originalJournal = JsonSerializer.Serialize(new
+            {
+                schema_version = 2, job_id = oldJobId, operation_id = oldOperationId,
+                request_id = Guid.NewGuid().ToString("D"), package_uuid = package.ToString("D"),
+                    operation = "install", artifact_sha256 = new string('a', 64), artifact_revision = 1,
+                profile_revision = 1, profile_sha256 = new string('b', 64), state = "process_started",
+                updated_at = DateTimeOffset.UtcNow,
+            });
+            await File.WriteAllTextAsync(journalPath, originalJournal);
+            ExeTransport transport = new(job, config, artifact, profile)
+            {
+                Reconciliation = JsonSerializer.SerializeToElement(new
+                {
+                    operation_id = oldOperationId, job_id = oldJobId, package_id = package.ToString("D"), operation = "install",
+                    machine_id = config.MachineId,
+                    reconciliation = new
+                    {
+                        id = Guid.NewGuid().ToString("D"), outcome = "target_state_reached",
+                        evidence_sha256 = new string('c', 64),
+                    },
+                }),
+            };
+            int processRuns = 0;
+            string installedVersion = "";
+            SoftwareInstallation executor = new(authentic: (_, _) => true,
+                detectExe: _ => string.IsNullOrEmpty(installedVersion)
+                    ? new(false, "", "absent", RegistryIdentity)
+                    : new(true, installedVersion, "present", RegistryIdentity),
+                runExe: (_, _, _) => { processRuns++; installedVersion = "4.2.0"; return Task.FromResult(0); });
+
+            JobExecutionResult result = await executor.ExecuteV2Async(config, job, transport,
+                DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
+
+            Check(result.Status == "completed" && processRuns == 1 && transport.ReconciliationRequests == 1,
+                "An audited target-state decision did not release exactly the matching EXE journal.");
+            Check(await File.ReadAllTextAsync(journalPath) == originalJournal,
+                "Reconciliation changed or removed the original EXE operation journal.");
+
+            AgentJobRequest subsequentJob = Job("install", package, artifact, "4.2.0", out JsonElement subsequentProfile);
+            transport = new ExeTransport(subsequentJob, config, artifact, subsequentProfile)
+            {
+                Reconciliation = JsonSerializer.SerializeToElement(new
+                {
+                    operation_id = oldOperationId, job_id = oldJobId, package_id = package.ToString("D"), operation = "install",
+                    machine_id = config.MachineId,
+                    reconciliation = new
+                    {
+                        id = Guid.NewGuid().ToString("D"), outcome = "target_state_not_reached",
+                        evidence_sha256 = new string('e', 64),
+                    },
+                }),
+            };
+            JobExecutionResult afterNegativeDecision = await executor.ExecuteV2Async(config, subsequentJob, transport,
+                DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
+            Check(ErrorCode(afterNegativeDecision) == "SOFTWARE_ALREADY_INSTALLED" && processRuns == 1
+                && transport.ReconciliationRequests == 1,
+                "A conclusive negative decision must release the stale uncertainty gate while the ordinary installed-state guard prevents duplicate installation.");
+            Check(await File.ReadAllTextAsync(journalPath) == originalJournal,
+                "A later authorized operation changed or removed the original EXE journal.");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task UnreconciledExeJournalStillBlocksAndFailsClosed()
+    {
+        string root = NewRoot();
+        try
+        {
+            byte[] artifact = "synthetic EXE bytes"u8.ToArray();
+            AgentConfig config = ReadyConfig(root);
+            Guid package = Guid.NewGuid();
+            AgentJobRequest job = Job("install", package, artifact, "4.2.0", out JsonElement profile);
+            string oldOperationId = Guid.NewGuid().ToString("D"), oldJobId = Guid.NewGuid().ToString("D");
+            string oldDirectory = Path.Combine(root, "software-operation-staging", oldJobId);
+            Directory.CreateDirectory(oldDirectory);
+            string journalPath = Path.Combine(oldDirectory, "operation.json");
+            string original = JsonSerializer.Serialize(new
+            {
+                schema_version = 2, job_id = oldJobId, operation_id = oldOperationId,
+                request_id = Guid.NewGuid().ToString("D"), package_uuid = package.ToString("D"),
+                operation = "install", artifact_sha256 = new string('a', 64), artifact_revision = 1,
+                profile_revision = 1, profile_sha256 = new string('b', 64), state = "process_started",
+                updated_at = DateTimeOffset.UtcNow,
+            });
+            await File.WriteAllTextAsync(journalPath, original);
+            ExeTransport transport = new(job, config, artifact, profile);
+            int processRuns = 0;
+            SoftwareInstallation executor = new(authentic: (_, _) => true,
+                detectExe: _ => new(false, "", "absent", RegistryIdentity),
+                runExe: (_, _, _) => { processRuns++; return Task.FromResult(0); });
+            JobExecutionResult result = await executor.ExecuteV2Async(config, job, transport,
+                DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
+            Check(result.Status == "failed" && ErrorCode(result) == "SOFTWARE_OPERATION_RECOVERY_REQUIRES_REVIEW"
+                && processRuns == 0 && transport.ReconciliationRequests == 1,
+                "An unresolved EXE process_started journal did not retain its fail-closed block.");
+            Check(await File.ReadAllTextAsync(journalPath) == original,
+                "A blocked EXE operation changed or removed the original journal.");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task AuditedReconciliationNeverReplaysTheOriginalJob()
+    {
+        string root = NewRoot();
+        try
+        {
+            byte[] artifact = "synthetic EXE bytes"u8.ToArray();
+            AgentConfig config = ReadyConfig(root);
+            Guid package = Guid.NewGuid();
+            AgentJobRequest job = Job("install", package, artifact, "4.2.0", out JsonElement profile);
+            string staging = Path.Combine(root, "software-operation-staging");
+            string directory = Path.Combine(staging, job.Id);
+            Directory.CreateDirectory(directory);
+            string journalPath = Path.Combine(directory, "operation.json");
+            string operationId = (string)job.Payload["operation_id"]!;
+            string original = JsonSerializer.Serialize(new
+            {
+                schema_version = 2, job_id = job.Id, operation_id = operationId,
+                request_id = job.Payload["request_id"], package_uuid = package.ToString("D"), operation = "install",
+                artifact_sha256 = job.Payload["artifact_sha256"], artifact_revision = job.Payload["artifact_revision"],
+                profile_revision = job.Payload["profile_revision"], profile_sha256 = job.Payload["profile_sha256"],
+                state = "process_started", updated_at = DateTimeOffset.UtcNow,
+            });
+            await File.WriteAllTextAsync(journalPath, original);
+            ExeTransport transport = new(job, config, artifact, profile)
+            {
+                Reconciliation = JsonSerializer.SerializeToElement(new
+                {
+                    operation_id = operationId, job_id = job.Id, package_id = package.ToString("D"),
+                    operation = "install", machine_id = config.MachineId,
+                    reconciliation = new { id = Guid.NewGuid().ToString("D"), outcome = "target_state_reached", evidence_sha256 = new string('f', 64) },
+                }),
+            };
+            int runs = 0;
+            SoftwareInstallation executor = new(authentic: (_, _) => true,
+                detectExe: _ => new(false, "", "absent", RegistryIdentity),
+                runExe: (_, _, _) => { runs++; return Task.FromResult(0); });
+            JobExecutionResult result = await executor.ExecuteV2Async(config, job, transport,
+                DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
+            Check(result.Status == "failed" && ErrorCode(result) == "SOFTWARE_OPERATION_RECOVERY_REQUIRES_REVIEW"
+                && transport.ReconciliationRequests == 1 && runs == 0,
+                "A reconciled original job was replayed instead of remaining protected by its existing directory.");
+            Check(await File.ReadAllTextAsync(journalPath) == original,
+                "Reconciliation changed or removed the original job journal.");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static void ReconciliationReceiptMustMatchEveryJournalBinding()
+    {
+        string operation = Guid.NewGuid().ToString("D"), job = Guid.NewGuid().ToString("D"),
+            package = Guid.NewGuid().ToString("D"), machine = Guid.NewGuid().ToString("D");
+        JsonElement valid = JsonSerializer.SerializeToElement(new
+        {
+            operation_id = operation, job_id = job, package_id = package, operation = "install", machine_id = machine,
+            reconciliation = new { id = Guid.NewGuid().ToString("D"), outcome = "target_state_reached", evidence_sha256 = new string('d', 64) },
+        });
+        Check(SoftwareInstallation.HasAuditedReconciliation(valid, operation, job, package, "install", machine),
+            "A valid exact-binding audited reconciliation was rejected.");
+        Check(!SoftwareInstallation.HasAuditedReconciliation(valid, Guid.NewGuid().ToString("D"), job, package, "install", machine)
+            && !SoftwareInstallation.HasAuditedReconciliation(valid, operation, Guid.NewGuid().ToString("D"), package, "install", machine)
+            && !SoftwareInstallation.HasAuditedReconciliation(valid, operation, job, package, "install", Guid.NewGuid().ToString("D"))
+            && !SoftwareInstallation.HasAuditedReconciliation(valid, operation, job, package, "uninstall", machine),
+            "A receipt with a mismatching operation, job, or endpoint identity released the journal.");
+        JsonElement failed = JsonSerializer.SerializeToElement(new
+        {
+            operation_id = operation, job_id = job, package_id = package, operation = "install", machine_id = machine,
+            reconciliation = new { id = Guid.NewGuid().ToString("D"), outcome = "target_state_not_reached", evidence_sha256 = new string('d', 64) },
+        });
+        Check(SoftwareInstallation.HasAuditedReconciliation(failed, operation, job, package, "install", machine),
+            "A conclusive audited negative decision did not release the journal for an explicitly requested new operation.");
+        JsonElement unknown = JsonSerializer.SerializeToElement(new
+        {
+            operation_id = operation, job_id = job, package_id = package, operation = "install", machine_id = machine,
+            reconciliation = new { id = Guid.NewGuid().ToString("D"), outcome = "unknown", evidence_sha256 = new string('d', 64) },
+        });
+        Check(!SoftwareInstallation.HasAuditedReconciliation(unknown, operation, job, package, "install", machine),
+            "An unknown reconciliation outcome released the journal.");
     }
 
     private static async Task NumericVersionsCompareWithoutChangingReportedValues()
@@ -641,6 +840,8 @@ internal static class SoftwareExeV2Tests
         JsonElement approvedProfile, bool corruptHash = false) : ISoftwareOperationTransport
     {
         internal int Downloads { get; private set; }
+        internal int ReconciliationRequests { get; private set; }
+        internal JsonElement? Reconciliation { get; set; }
         public Task<JsonElement> GetProfileAsync(AgentConfig _, string jobId, CancellationToken ct)
         {
             Check(jobId == job.Id, "EXE profile used another job id.");
@@ -664,6 +865,16 @@ internal static class SoftwareExeV2Tests
             await File.WriteAllBytesAsync(destination, artifact, ct);
             string digest = Convert.ToHexString(SHA256.HashData(artifact)).ToLowerInvariant();
             return (artifact.LongLength, corruptHash ? new string('0', 64) : digest);
+        }
+        public Task<JsonElement> GetReconciliationAsync(AgentConfig _, string operationId, CancellationToken ct)
+        {
+            ReconciliationRequests++;
+            return Task.FromResult(Reconciliation ?? JsonSerializer.SerializeToElement(new
+            {
+                operation_id = operationId, job_id = Guid.NewGuid().ToString("D"),
+                package_id = Guid.NewGuid().ToString("D"), machine_id = config.MachineId,
+                reconciliation = (object?)null,
+            }));
         }
     }
 }

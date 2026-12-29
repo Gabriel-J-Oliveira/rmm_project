@@ -145,8 +145,43 @@ public sealed class AgentApiClient : ISoftwareOperationTransport
         return document.RootElement.Clone();
     }
 
+    internal async Task<JsonElement> GetSoftwareOperationReconciliationAsync(
+        AgentConfig config, string operationId, CancellationToken ct)
+    {
+        if (!Guid.TryParse(operationId, out Guid id) || id.ToString("D") != operationId)
+            throw new InvalidDataException("SOFTWARE_RECONCILIATION_OPERATION_ID_INVALID");
+        string url = config.ServerBaseUrl.TrimEnd('/') + "/api/agent/software-operations/operations/"
+            + id.ToString("D") + "/reconciliation/";
+        ValidateJobUrl(config, url);
+        using HttpRequestMessage request = new(HttpMethod.Get, url);
+        AddAuth(config, request);
+        using HttpClient client = _httpClientFactory.CreateClient("jobs-v2");
+        client.Timeout = Timeout.InfiniteTimeSpan;
+        using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!response.IsSuccessStatusCode)
+            EnsureSuccess(response, "", url, HttpMethod.Get, "software.reconciliation");
+        if (response.Content.Headers.ContentLength is long length && (length < 1 || length > 16 * 1024))
+            throw new InvalidDataException("SOFTWARE_RECONCILIATION_RESPONSE_SIZE_INVALID");
+        await using Stream source = await response.Content.ReadAsStreamAsync(ct);
+        using MemoryStream buffer = new();
+        byte[] chunk = new byte[4096];
+        int count;
+        while ((count = await source.ReadAsync(chunk, ct)) > 0)
+        {
+            if (buffer.Length + count > 16 * 1024)
+                throw new InvalidDataException("SOFTWARE_RECONCILIATION_RESPONSE_SIZE_INVALID");
+            await buffer.WriteAsync(chunk.AsMemory(0, count), ct);
+        }
+        using JsonDocument document = JsonDocument.Parse(buffer.ToArray());
+        return document.RootElement.Clone();
+    }
+
     Task<JsonElement> ISoftwareOperationTransport.GetProfileAsync(AgentConfig config, string jobId, CancellationToken ct) =>
         GetSoftwareOperationProfileAsync(config, jobId, ct);
+
+    Task<JsonElement> ISoftwareOperationTransport.GetReconciliationAsync(
+        AgentConfig config, string operationId, CancellationToken ct) =>
+        GetSoftwareOperationReconciliationAsync(config, operationId, ct);
 
     internal async Task<(long Size, string Sha256)> DownloadSoftwareArtifactAsync(
         AgentConfig config, string jobId, string expectedSha256, int expectedRevision, long expectedSize, long maximumBytes,

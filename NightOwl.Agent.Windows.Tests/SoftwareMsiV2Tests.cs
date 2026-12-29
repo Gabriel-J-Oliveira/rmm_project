@@ -273,6 +273,7 @@ internal static class SoftwareMsiV2Tests
             byte[] artifact = Enumerable.Range(0, 256 * 1024).Select(i => (byte)(i % 251)).ToArray();
             string hash = Convert.ToHexString(SHA256.HashData(artifact)).ToLowerInvariant();
             Guid jobId = Guid.NewGuid();
+            Guid operationId = Guid.NewGuid();
             AgentConfig config = new() { AgentToken = "synthetic-bearer", ServerBaseUrl = "https://nightowl.invalid" };
             string profileJson = "{\"schema_version\":2}";
             FakeHttpFactory factory = new(request =>
@@ -286,6 +287,16 @@ internal static class SoftwareMsiV2Tests
                         "Profile request was not scoped to the exact job.");
                     return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(profileJson) };
                 }
+                if (request.RequestUri.AbsolutePath.EndsWith("/reconciliation/", StringComparison.Ordinal))
+                {
+                    Check(request.Method == HttpMethod.Get
+                        && request.RequestUri.AbsolutePath.EndsWith($"/operations/{operationId:D}/reconciliation/", StringComparison.Ordinal),
+                        "Reconciliation lookup was not scoped to the exact operation id.");
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("{\"operation_id\":\"" + operationId.ToString("D") + "\",\"reconciliation\":null}"),
+                    };
+                }
                 Check(request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath.EndsWith("/artifact/", StringComparison.Ordinal),
                     "Artifact request used an unexpected endpoint.");
                 HttpResponseMessage response = new(HttpStatusCode.OK) { Content = new ByteArrayContent(artifact) };
@@ -296,6 +307,10 @@ internal static class SoftwareMsiV2Tests
             ISoftwareOperationTransport transport = new AgentApiClient(factory);
             JsonElement profile = await transport.GetProfileAsync(config, jobId.ToString("D"), CancellationToken.None);
             Check(profile.GetProperty("schema_version").GetInt32() == 2, "Authenticated profile could not be parsed.");
+            JsonElement reconciliation = await transport.GetReconciliationAsync(config, operationId.ToString("D"), CancellationToken.None);
+            Check(reconciliation.GetProperty("operation_id").GetString() == operationId.ToString("D")
+                && reconciliation.GetProperty("reconciliation").ValueKind == JsonValueKind.Null,
+                "Authenticated reconciliation status could not be parsed.");
             string target = Path.Combine(root, "download.msi");
             (long size, string digest) = await transport.DownloadArtifactAsync(config, jobId.ToString("D"), hash,
                 4, artifact.LongLength, artifact.LongLength, target, CancellationToken.None);
@@ -476,6 +491,13 @@ internal static class SoftwareMsiV2Tests
             };
             return Task.FromResult(JsonSerializer.SerializeToElement(body));
         }
+        public Task<JsonElement> GetReconciliationAsync(AgentConfig _, string operationId, CancellationToken ct) =>
+            Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                operation_id = operationId, job_id = Guid.NewGuid().ToString("D"),
+                package_id = Guid.NewGuid().ToString("D"), machine_id = config.MachineId,
+                reconciliation = (object?)null,
+            }));
         public async Task<(long Size, string Sha256)> DownloadArtifactAsync(AgentConfig _, string jobId, string sha256,
             int revision, long expectedSize, long maximumBytes, string destination, CancellationToken ct)
         {
