@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
@@ -79,11 +80,16 @@ def _inventory_rows(items):
         name = item.get('name') or item.get('display_name') or item.get('product_name')
         version = item.get('version', '')
         publisher = item.get('publisher', '')
+        install_location = item.get('install_location', '')
         if (not isinstance(name, str) or not name.strip()
                 or not isinstance(version, str) or len(version) > 120
-                or not isinstance(publisher, str) or len(publisher) > 255):
+                or not isinstance(publisher, str) or len(publisher) > 255
+                or not isinstance(install_location, str) or len(install_location) > 1024):
             return None
-        rows.append({'name': name.strip(), 'version': version, 'publisher': publisher.strip()})
+        rows.append({
+            'name': name.strip(), 'version': version, 'publisher': publisher.strip(),
+            'install_location': install_location.strip(),
+        })
     return rows
 
 
@@ -95,6 +101,39 @@ def _expected_publisher(package):
     return publisher.strip()
 
 
+def _profile_detection_directory(profile):
+    detection = profile.get('detection') if isinstance(profile, dict) else None
+    if not isinstance(detection, dict) or detection.get('method') != 'file_version':
+        return ''
+    path = detection.get('path')
+    if not isinstance(path, str) or not path.strip():
+        return ''
+    path = path.strip().replace('/', '\\')
+    roots = {
+        '%programfiles(x86)%': r'C:\Program Files (x86)',
+        '%programfiles%': r'C:\Program Files',
+        '%programw6432%': r'C:\Program Files',
+    }
+    for token, root in roots.items():
+        if path.casefold().startswith(token):
+            path = root + path[len(token):]
+            break
+    if '%' in path:
+        return ''
+    directory = ntpath.dirname(path)
+    if not ntpath.isabs(directory):
+        return ''
+    return ntpath.normcase(ntpath.normpath(directory)).rstrip('\\')
+
+
+def _legacy_profile_path_matches(rows, profile):
+    directory = _profile_detection_directory(profile)
+    if not directory:
+        return []
+    return [row for row in rows if row['install_location'] and
+            ntpath.normcase(ntpath.normpath(row['install_location'].replace('/', '\\'))).rstrip('\\') == directory]
+
+
 def _reconciliation_evidence(operation, snapshot, rows, source):
     package = operation.package
     package_snapshot = operation.snapshot.get('package', {})
@@ -103,20 +142,28 @@ def _reconciliation_evidence(operation, snapshot, rows, source):
     if not isinstance(expected_publisher, str):
         expected_publisher = _expected_publisher(package)
     expected_publisher = expected_publisher.strip()
-    if not package_name or not expected_publisher:
-        raise SoftwareReconciliationBlocked('software_reconciliation_identity_insufficient')
-    named = [row for row in rows if row['name'].casefold() == package_name.casefold()]
-    if expected_publisher:
-        mismatched_publishers = [row for row in named if row['publisher'].casefold() != expected_publisher.casefold()]
-        if mismatched_publishers:
-            raise SoftwareReconciliationBlocked('software_reconciliation_publisher_conflict')
-    matches = [row for row in named if not expected_publisher or row['publisher'].casefold() == expected_publisher.casefold()]
-    if len(matches) > 1:
-        raise SoftwareReconciliationBlocked('software_reconciliation_identity_ambiguous')
-    profile = operation.snapshot.get('package', {}).get('profile', {})
+    profile = package_snapshot.get('profile', {})
     expected_version = profile.get('expected_version', '') if isinstance(profile, dict) else ''
     if operation.operation == 'update' and not expected_version:
         raise SoftwareReconciliationBlocked('software_reconciliation_target_version_unknown')
+    if expected_publisher and package_name:
+        named = [row for row in rows if row['name'].casefold() == package_name.casefold()]
+        mismatched_publishers = [row for row in named if row['publisher'].casefold() != expected_publisher.casefold()]
+        if mismatched_publishers:
+            raise SoftwareReconciliationBlocked('software_reconciliation_publisher_conflict')
+        matches = [row for row in named if row['publisher'].casefold() == expected_publisher.casefold()]
+        identity_method = 'package_name_and_publisher'
+    else:
+        # Legacy approved packages may not have frozen a publisher or friendly
+        # name. A frozen file-version detector plus its exact installed directory
+        # is a narrower identity proof than matching an unpinned display name.
+        if (not _profile_detection_directory(profile)
+                or (operation.operation in {'install', 'update'} and not expected_version)):
+            raise SoftwareReconciliationBlocked('software_reconciliation_identity_insufficient')
+        matches = _legacy_profile_path_matches(rows, profile)
+        identity_method = 'frozen_file_version_install_location'
+    if len(matches) > 1:
+        raise SoftwareReconciliationBlocked('software_reconciliation_identity_ambiguous')
     row = matches[0] if matches else None
     if row is None:
         reached = operation.operation == 'uninstall'
@@ -138,6 +185,7 @@ def _reconciliation_evidence(operation, snapshot, rows, source):
         'package_name': package_name,
         'package_version': expected_version,
         'operation': operation.operation,
+        'identity_method': identity_method,
         'observed': observed,
     }, reached
 
