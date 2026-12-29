@@ -364,9 +364,105 @@
                 'Devem ser subconjunto dos códigos aceitos. O agente nunca reinicia automaticamente.') + '</fieldset>';
     }
 
+    function legacyDetectionChecks(profile, packageType) {
+        var detection = profile && profile.detection || {};
+        if (profile && profile.schema_version === 3 && detection.mode === 'all' && Array.isArray(detection.checks))
+            return detection.checks.slice(0, 4);
+        if (profile && profile.schema_version === 2) {
+            if (detection.method === 'registry_value') return [{method:'registry_value', hive:detection.hive || 'HKLM', view:detection.view || 'registry64', key:detection.key || '', value_name:detection.value_name || ''}];
+            if (detection.method === 'file_version') return [{method:'file_version', path:detection.path || '', version_field:detection.version_field || 'product_version'}];
+            if (detection.method === 'windows_service') return [{method:'windows_service', service_name:detection.service_name || '', expected_status:detection.expected_status || 'any'}];
+        }
+        if (detection.method === 'msi_product_code') return [{method:'msi_product_code', product_code:detection.product_code || (profile.install || {}).product_code || ''}];
+        if (detection.method === 'registry_uninstall') return [{method:'registry_uninstall', registry_key:detection.registry_key || '', display_name:detection.display_name || ''}];
+        if (detection.method === 'file_version') return [{method:'file_version', path:detection.path || '', version_field:'product_version'}];
+        if (packageType === 'msi' && (profile.install || {}).product_code)
+            return [{method:'msi_product_code', product_code:profile.install.product_code}];
+        return [];
+    }
+
+    function profileForForm(pkg) {
+        var current = pkg.execution_profile && typeof pkg.execution_profile === 'object' ? pkg.execution_profile : {};
+        var profile = Object.assign({}, current);
+        var checks = legacyDetectionChecks(current, pkg.package_type);
+        var supportedDetectionMethods = pkg.package_type === 'msi'
+            ? ['msi_product_code', 'registry_uninstall', 'registry_value', 'file_version']
+            : ['registry_uninstall', 'registry_value', 'file_version', 'windows_service'];
+        profile.detection = {mode:'all', checks:checks.filter(function (check) {
+            return supportedDetectionMethods.includes(check.method);
+        })};
+        var expectedMethods = pkg.package_type === 'msi'
+            ? {install:'msi', update:'msi_upgrade', uninstall:'msi_product_code'}
+            : {install:'exe', update:'vendor_exe', uninstall:'vendor_exe'};
+        var savedOperations = ['install', 'update', 'uninstall'];
+        profile.incompatible_saved_methods = false;
+        savedOperations.forEach(function (operation) {
+            var saved = current[operation];
+            if (!saved) return;
+            if (saved.method !== expectedMethods[operation]) {
+                profile[operation] = null;
+                profile.incompatible_saved_methods = true;
+            }
+        });
+        if (current.schema_version !== 3) profile.schema_version = 3;
+        if (!Object.prototype.hasOwnProperty.call(current, 'install')) profile.install = pkg.package_type === 'msi' ? {method:'msi', arguments:[], product_code:''} : null;
+        return profile;
+    }
+
+    function detectionCheckRow(check, packageType, index) {
+        check = check || {};
+        var methods = packageType === 'msi' ? [
+            ['msi_product_code', 'ProductCode MSI'], ['registry_uninstall', 'Registro de desinstalação'],
+            ['registry_value', 'Valor exato no Registro'], ['file_version', 'Versão de arquivo']
+        ] : [
+            ['registry_uninstall', 'Registro de desinstalação'], ['registry_value', 'Valor exato no Registro'],
+            ['file_version', 'Versão de arquivo'], ['windows_service', 'Serviço Windows']
+        ];
+        var method = methods.some(function (option) { return option[0] === check.method; }) ? check.method : methods[0][0];
+        var controls = '';
+        if (method === 'msi_product_code') {
+            controls = formField('ProductCode exato', 'check_product_code', check.product_code || '', 'text', true, 'GUID do produto MSI; não é inferido de hostname ou versão.');
+        } else if (method === 'registry_uninstall') {
+            controls = formField('Subchave exata em Uninstall', 'check_registry_key', check.registry_key || '', 'text', true, 'Subchave sob SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall; sem curingas.') +
+                formField('Nome de exibição exato', 'check_display_name', check.display_name || '', 'text', true, '') +
+                formField('Publisher (opcional)', 'check_publisher', check.publisher || '', 'text', false, 'Quando preenchido, também precisa corresponder.');
+        } else if (method === 'registry_value') {
+            controls = selectField('Visão do Registro', 'check_view', check.view || 'registry64', [['registry64','64 bits'],['registry32','32 bits']], '') +
+                formField('Chave HKLM exata', 'check_key', check.key || '', 'text', true, 'Sem curingas.') +
+                formField('Nome do valor', 'check_value_name', check.value_name || '', 'text', true, 'O valor precisa ser string.');
+        } else if (method === 'file_version') {
+            controls = formField('Caminho do executável', 'check_path', check.path || '', 'text', true, 'Use uma raiz de máquina permitida; sem traversal.') +
+                selectField('Campo de versão', 'check_version_field', check.version_field || 'product_version', [['product_version','ProductVersion'],['file_version','FileVersion']], 'Escolha o campo efetivamente publicado pelo fornecedor.');
+        } else {
+            controls = formField('Nome interno do serviço', 'check_service_name', check.service_name || '', 'text', true, 'Nome SCM exato; não use nome de exibição.') +
+                selectField('Estado esperado', 'check_expected_status', check.expected_status || 'any', [['any','Presente em estado estável'],['running','Em execução'],['stopped','Parado']], 'Não comprova versão.');
+        }
+        return '<fieldset class="software-profile-evidence-row" data-detection-check-row><legend>Evidência ' + (index + 1) + '</legend>' +
+            selectField('Tipo de evidência', 'check_method', method, methods, '') + controls +
+            (index > 0 ? '<button class="software-danger-button" type="button" data-remove-detection-check>Remover evidência</button>' : '') + '</fieldset>';
+    }
+
+    function detectionChecksEditor(profile, packageType) {
+        var checks = profile.detection && Array.isArray(profile.detection.checks) ? profile.detection.checks : [];
+        var html = '<section class="software-profile-detection"><h4>Identidade e detecção do instalado</h4>' +
+            '<p class="software-readonly-note">Todas as evidências cadastradas precisam corresponder. Use de uma a quatro regras exatas; não são executados scripts nem UninstallString do inventário.</p>' +
+            '<div data-detection-check-list>' + (checks.length ? checks.map(function (check, index) { return detectionCheckRow(check, packageType, index); }).join('') :
+                detectionCheckRow({method:packageType === 'msi' ? 'msi_product_code' : 'registry_uninstall'}, packageType, 0)) + '</div>' +
+            '<button class="refresh-button" type="button" data-add-detection-check>Adicionar evidência</button></section>';
+        return html;
+    }
+
+    function commonProfileTail(pkg, profile) {
+        return detectionChecksEditor(profile, pkg.package_type) +
+            formField('Versão esperada do produto instalado (opcional)', 'expected_version', profile.expected_version || '', 'text', false,
+                'Deixe vazia para software sem versão ou para instalação/remoção verificada por identidade e presença. Atualização exige alvo. Versões numéricas como 6.7.2 e 6.7.2.0 são equivalentes; sufixos permanecem exatos.') +
+            selectField('Comportamento se exigir reinicialização', 'reboot_behavior', profile.reboot_behavior || 'defer_to_policy', [['report_only', 'Registrar como pendente; não reiniciar'], ['defer_to_policy', 'Delegar à política de reboot'], ['require_operator', 'Aguardar decisão do operador']], '') +
+            formField('Motivo da alteração', 'reason', '', 'text', true, 'Obrigatório para auditoria e nova aprovação.') +
+            '<p class="software-package-warning">Salvar cria um rascunho v3 e invalida a aprovação anterior. Revise cada evidência e aprove o perfil novamente antes de uma operação futura.</p>' +
+            '<div class="software-form-message" data-form-message role="status"></div><button class="refresh-button" type="submit">Salvar perfil v3 como rascunho</button>';
+    }
+
     function exeProfileForm(pkg, profile) {
-        profile = profile && profile.schema_version === 2 ? profile : {};
-        var detection = profile.detection || {};
         var install = profile.install || {};
         var update = profile.update || {};
         var uninstall = profile.uninstall || {};
@@ -375,26 +471,12 @@
             exeOperationFields('instalação', 'install', install, false) +
             exeOperationFields('atualização', 'update', update, false) +
             exeOperationFields('desinstalação', 'uninstall', uninstall, true) +
-            selectField('Método de detecção', 'detection_method', detection.method || 'registry_value', [
-                ['registry_value', 'Valor exato no Registro HKLM'], ['file_version', 'Versão de arquivo'], ['windows_service', 'Serviço Windows']
-            ], 'A regra é declarativa. Scripts e UninstallString não são executados.') +
-            selectField('Visão do Registro', 'detection_view', detection.view || 'registry64', [['registry64', '64 bits'], ['registry32', '32 bits']], '') +
-            formField('Chave exata HKLM', 'detection_registry_key', detection.key || '', 'text', false, 'Exemplo: SOFTWARE\\Vendor\\Product. Sem curingas.') +
-            formField('Nome exato do valor de versão', 'detection_registry_value_name', detection.value_name || '', 'text', false, 'O valor precisa ser string e corresponder à versão esperada.') +
-            formField('Caminho do arquivo de detecção', 'detection_path', detection.path || '', 'text', false, 'Use %ProgramFiles%, %ProgramFiles(x86)% ou %ProgramData%; sem traversal.') +
-            selectField('Versão do arquivo', 'detection_version_field', detection.version_field || 'product_version', [['product_version', 'ProductVersion'], ['file_version', 'FileVersion']], '') +
-            formField('Nome interno do serviço', 'detection_service_name', detection.service_name || '', 'text', false, 'Nome SCM exato; não use nome de exibição.') +
-            selectField('Estado esperado do serviço', 'detection_service_status', detection.expected_status || 'any', [['any', 'Presente em estado estável'], ['running', 'Em execução'], ['stopped', 'Parado']], '') +
-            formField('Versão esperada', 'expected_version', profile.expected_version || pkg.version || '', 'text', false,
-                'Obrigatória para Registro/arquivo em instalação ou atualização; opcional para presença de serviço.') +
-            selectField('Comportamento se exigir reinicialização', 'reboot_behavior', profile.reboot_behavior || 'defer_to_policy', [['report_only', 'Registrar como pendente; não reiniciar'], ['defer_to_policy', 'Delegar à futura política de reboot'], ['require_operator', 'Aguardar decisão do operador']], '') +
-            formField('Motivo da alteração', 'reason', '', 'text', true, 'Obrigatório para auditoria e nova aprovação.') +
-            '<p class="software-package-warning">Salvar cria um novo rascunho e invalida a aprovação atual. Aprove o perfil revisado antes de qualquer operação futura.</p>' +
-            '<div class="software-form-message" data-form-message role="status"></div><button class="refresh-button" type="submit">Salvar perfil como rascunho</button></form>';
+            commonProfileTail(pkg, profile) + '</form>';
     }
 
     function executionProfileSection(pkg) {
-        var profile = pkg.execution_profile || {};
+        var savedProfile = pkg.execution_profile || {};
+        var profile = profileForForm(pkg);
         var msi = pkg.package_type === 'msi';
         var state = pkg.execution_profile_status || 'unconfigured';
         var stateText = { unconfigured: 'Não configurado', draft: 'Rascunho — requer aprovação do perfil', approved: 'Aprovado' }[state] || 'Desconhecido';
@@ -406,37 +488,26 @@
         var body = '<section class="software-detail-section software-execution-profile"><h3>Configuração de execução</h3>' +
             '<p class="software-profile-state" data-profile-state="' + esc(state) + '">' + esc(stateText) +
             (pkg.profile_binding_current === false && pkg.execution_profile_sha256 ? ' · Perfil vinculado a outro arquivo/revisão' : '') + '</p>' +
+            (profile.incompatible_saved_methods ? '<p class="software-package-warning">O perfil histórico contém operações de outro tipo de instalador. O histórico foi preservado; configure e salve um novo rascunho compatível antes de aprovar.</p>' : '') +
+            (savedProfile.schema_version ? '<p class="software-readonly-note">Contrato salvo: perfil v' + esc(savedProfile.schema_version) + (savedProfile.schema_version < 3 ? ' · compatível; ao editar e salvar, será criado rascunho v3' : '') + '</p>' : '') +
             '<dl class="software-profile-operations"><div><dt>Operações preparadas</dt><dd><ul>' + operations + '</ul></dd></div></dl>' +
             '<p class="software-package-warning">Operações manuais autorizadas ficam na aba Operação manual e nas ações do endpoint. A disponibilidade depende da capability atual, publisher vigente, identidade e validação final do servidor.</p>';
         if (!pkg.has_file) {
             body += '<p class="software-readonly-note">Anexe primeiro um instalador válido. O perfil deve ser vinculado ao hash e à revisão do binário atual.</p>';
         } else if (can('ConfigureProfile')) {
-            if (!msi) {
-                body += exeProfileForm(pkg, profile);
-            } else {
+            if (!msi) body += exeProfileForm(pkg, profile);
+            else {
+            var install = profile.install || {};
+            var update = profile.update || {};
+            var uninstall = profile.uninstall || {};
             body += '<form class="software-editor-form" data-package-form="profile">' +
                 '<input type="hidden" name="revision" value="' + esc(pkg.revision) + '">' +
-                selectField('Método de instalação', 'install_method', msi ? 'msi' : 'exe', [[msi ? 'msi' : 'exe', msi ? 'Windows Installer (MSI)' : 'Executável EXE do fornecedor']], 'O método é fixo pelo tipo do arquivo.') +
-                (msi ? formField('ProductCode MSI', 'product_code', (profile.install || {}).product_code || '', 'text', true, 'GUID do produto; os parâmetros do msiexec serão controlados pelo agente.') :
-                    formField('Argumentos silenciosos EXE (JSON array)', 'install_arguments', profileArray(profile, 'install', 'arguments'), 'textarea', true, 'Use somente argumentos documentados pelo fornecedor. Exemplo: ["/quiet"]. Cada item é um argumento, não uma linha de shell.')) +
-                (msi ? '<input type="hidden" name="install_arguments" value="[]">' : '') +
-                '<label class="software-profile-toggle"><input type="checkbox" name="update_enabled"' + (profile.update ? ' checked' : '') + '> Configurar método de atualização</label>' +
-                (msi ? selectField('Método de atualização', 'update_method', (profile.update || {}).method || 'msi_upgrade', [['msi_upgrade', 'MSI upgrade controlado']], '') :
-                    selectField('Método de atualização', 'update_method', (profile.update || {}).method || 'vendor_exe', [['vendor_exe', 'Executável e argumentos do fornecedor']], 'Não há parâmetros universais para EXE.')) +
-                (msi ? '<input type="hidden" name="update_arguments" value="[]">' : formField('Argumentos de atualização EXE (JSON array)', 'update_arguments', profileArray(profile, 'update', 'arguments'), 'textarea', false, 'Cada item será passado como argumento separado; sem shell.')) +
-                '<label class="software-profile-toggle"><input type="checkbox" name="uninstall_enabled"' + (profile.uninstall ? ' checked' : '') + '> Configurar método de desinstalação</label>' +
-                (msi ? formField('ProductCode MSI para remover', 'uninstall_product_code', (profile.uninstall || {}).product_code || (profile.install || {}).product_code || '', 'text', false, 'Não serão executadas strings UninstallString do inventário.') :
-                    formField('Executável do fornecedor (raiz permitida)', 'uninstall_executable_path', (profile.uninstall || {}).executable_path || '', 'text', false, 'Exemplo: %ProgramFiles%\\Vendor\\App\\uninstall.exe. A execução futura exigirá resolver e validar o caminho localmente.')) +
-                (!msi ? formField('Argumentos de desinstalação EXE (JSON array)', 'uninstall_arguments', profileArray(profile, 'uninstall', 'arguments'), 'textarea', false, 'Documentados pelo fornecedor; não execute strings coletadas do inventário.') : '<input type="hidden" name="uninstall_arguments" value="[]">') +
-                selectField('Regra de detecção', 'detection_method', (profile.detection || {}).method || (msi ? 'msi_product_code' : 'registry_uninstall'), msi ? [['msi_product_code', 'ProductCode MSI e versão']] : [['registry_uninstall', 'Chave exata de desinstalação e nome'], ['file_version', 'Versão de arquivo sob pasta Windows']], '') +
-                (msi ? '<input type="hidden" name="detection_product_code" value="' + esc((profile.detection || {}).product_code || (profile.install || {}).product_code || '') + '">' :
-                    formField('Chave do registro de desinstalação', 'detection_registry_key', (profile.detection || {}).registry_key || '', 'text', false, 'Subchave específica em SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall.') +
-                    formField('Nome exato no registro', 'detection_display_name', (profile.detection || {}).display_name || '', 'text', false, '') +
-                    formField('Caminho para detecção de versão de arquivo', 'detection_path', (profile.detection || {}).path || '', 'text', false, 'Use %ProgramFiles%, %ProgramFiles(x86)%, %ProgramData% ou %LOCALAPPDATA%.')) +
-                formField('Versão esperada', 'expected_version', profile.expected_version || pkg.version || '', 'text', true, 'A conclusão futura dependerá da detecção real, não apenas do exit code.') +
-                selectField('Comportamento se exigir reinicialização', 'reboot_behavior', profile.reboot_behavior || 'defer_to_policy', [['report_only', 'Registrar como pendente; não reiniciar'], ['defer_to_policy', 'Delegar a futura política de reboot'], ['require_operator', 'Aguardar decisão do operador']], 'Esta configuração não executa reboot nesta etapa.') +
-                formField('Motivo da alteração', 'reason', '', 'text', true, 'Obrigatório para auditoria.') +
-                '<div class="software-form-message" data-form-message role="status"></div><button class="refresh-button" type="submit">Salvar perfil como rascunho</button></form>';
+                '<fieldset class="software-exe-operation"><legend><label class="software-profile-toggle"><input type="checkbox" name="install_enabled"' + (install.method || !savedProfile.schema_version ? ' checked' : '') + '> Configurar instalação</label></legend>' +
+                formField('ProductCode MSI', 'product_code', install.product_code || '', 'text', false, 'GUID detectado no pacote pode ser copiado como sugestão. Revise antes de salvar.') + '</fieldset>' +
+                '<label class="software-profile-toggle"><input type="checkbox" name="update_enabled"' + (update ? ' checked' : '') + '> Configurar atualização MSI</label><p class="software-readonly-note">A atualização exige uma versão alvo e permanece limitada ao MSI aprovado.</p>' +
+                '<label class="software-profile-toggle"><input type="checkbox" name="uninstall_enabled"' + (uninstall ? ' checked' : '') + '> Configurar remoção MSI</label>' +
+                formField('ProductCode MSI para remover', 'uninstall_product_code', uninstall.product_code || install.product_code || '', 'text', false, 'Não executa strings UninstallString do inventário.') +
+                commonProfileTail(pkg, profile) + '</form>';
             }
         } else {
             body += '<p class="software-readonly-note">Seu usuário pode consultar o perfil, mas não configurá-lo.</p>';
@@ -470,10 +541,17 @@
             ? analysis.profile_suggestions.operations : {};
         var suggestionLabels = {install:'Instalação', update:'Atualização', uninstall:'Desinstalação', detection:'Detecção'};
         var suggestionHtml = Object.keys(suggestionLabels).map(function (key) {
-            var suggestion = suggestions[key];
+            var suggestion = key === 'detection' && analysis && analysis.profile_suggestions
+                ? analysis.profile_suggestions.detection : suggestions[key];
             return '<li><strong>' + esc(suggestionLabels[key]) + ':</strong> ' +
                 (suggestion ? 'sugestão disponível · ' + esc(suggestion.source || 'metadado estático') : 'sem sugestão confiável; requer configuração do operador') + '</li>';
         }).join('');
+        var detectedVersionSuggestion = analysis && analysis.profile_suggestions && analysis.profile_suggestions.expected_installed_version;
+        var versionSuggestionHtml = detectedVersionSuggestion && detectedVersionSuggestion.status === 'candidate'
+            ? '<p class="software-readonly-note">Versão candidata para o alvo do perfil: ' + esc(detectedVersionSuggestion.raw_value || detectedVersionSuggestion.value) +
+                (detectedVersionSuggestion.normalized_value ? ' · normalizada como ' + esc(detectedVersionSuggestion.normalized_value) : '') +
+                ' · origem: ' + esc(detectedVersionSuggestion.source || 'metadado do pacote') + '. Revise: isso não comprova a versão instalada e requer evidência de versão no perfil.</p>'
+            : '<p class="software-readonly-note">A análise não determinou uma versão instalada. O instalador EXE e softwares sem versão podem usar detecção exata sem versão; atualização exige um alvo conhecido.</p>';
         var signature = analysis && analysis.signature || {};
         var status = analysis ? ({complete:'Concluída',partial:'Parcial',unknown:'Sem metadados reconhecidos'})[analysis.status] || 'Desconhecida' : 'Ainda não analisado';
         var controls = '';
@@ -490,6 +568,7 @@
             '<p class="software-analysis-status">' + esc(status) + (analysis ? ' · arquivo ' + esc(analysis.artifact_sha256 || pkg.sha256 || '') + ' · artefato r' + esc(analysis.artifact_revision || pkg.artifact_revision || '') + ' · ' + esc(date(analysis.analyzed_at)) : '') + '</p>' +
             '<dl class="software-analysis-grid">' + fieldHtml + '</dl>' +
             '<h4>Sugestões de perfil</h4><ul class="software-analysis-suggestions">' + suggestionHtml + '</ul>' +
+            versionSuggestionHtml +
             '<p class="software-readonly-note">Itens detectados vêm da origem indicada. Sugestões não são configuração aprovada: revise, salve como rascunho e aprove explicitamente. Versões extraídas pertencem ao pacote/arquivo e não comprovam a versão instalada.</p>' +
             '<p class="software-readonly-note">Assinatura: ' + (signature.metadata_present ? 'há metadados de certificado extraídos' : 'nenhum metadado de certificado reconhecido') + '; validação Authenticode: não executada por esta análise.</p>' +
             (analysis && analysis.warnings && analysis.warnings.length ? '<p class="software-package-warning">Análise parcial: ' + esc(analysis.warnings.join(', ')) + '</p>' : '') +
@@ -508,7 +587,38 @@
         showDrawer('Novo instalador', 'Adicionar arquivo de instalação', 'Cadastro privado · aprovação pendente', body);
     }
 
-    function packageEditor(pkg, audit) {
+    function operationHistorySection(operations) {
+        var labels = {install:'Instalação', update:'Atualização', uninstall:'Desinstalação'};
+        var statuses = {queued:'Na fila', sent:'Enviado', running:'Em execução', completed:'Concluído', failed:'Falhou',
+            expired:'Expirado', timed_out:'Tempo esgotado', cancelled:'Cancelado', interrupted:'Interrompido',
+            unsupported:'Não suportado', invalid_parameters:'Parâmetros inválidos', rolled_back:'Revertido', rollback_failed:'Falha na reversão'};
+        function reconciliation(record) {
+            var evidence = record.evidence || {};
+            var observed = evidence.observed || {};
+            var outcome = record.outcome === 'target_state_reached' ? 'Estado desejado confirmado' : 'Estado desejado não confirmado';
+            return '<li class="software-reconciliation-record"><strong>' + esc(outcome) + '</strong><span>' + esc(record.actor || 'Operador removido') + ' · ' + esc(date(record.created_at)) + '</span>' +
+                '<small>Fonte ' + esc(evidence.source || 'inventário autenticado') + ' · snapshot ' + esc(evidence.inventory_snapshot_id || '—') + ' · identidade ' + esc(evidence.identity_method || '—') + '</small>' +
+                '<small>' + (observed.present === true ? 'Encontrado: ' + esc(observed.identity || 'software') + (observed.version ? ' · versão ' + esc(observed.version) : '') :
+                    observed.present === false ? 'Ausência confirmada para a identidade congelada: ' + esc(observed.identity || 'software') : 'Evidência registrada') + '</small>' +
+                '<small>SHA-256 da evidência: <span class="software-mono">' + esc(record.evidence_sha256 || '') + '</span></small></li>';
+        }
+        return '<section class="software-detail-section software-operation-history"><h3>Histórico de operações</h3>' + ((operations || []).length ? '<ol class="software-audit-list">' + operations.map(function (operation) {
+            var outcome = operation.reconciliations || [];
+            return '<li class="software-operation-history-item"><strong>' + esc(labels[operation.operation] || operation.operation) + ' · ' + esc(statuses[operation.job_status] || operation.job_status) + '</strong>' +
+                '<span>Endpoint UUID ' + esc(operation.endpoint_uuid) + ' · Machine ID ' + esc(operation.machine_id) + '</span>' +
+                '<small>Job ' + esc(operation.job_id) + ' · solicitação ' + esc(operation.request_id) + ' · ' + esc(date(operation.created_at)) +
+                (operation.job_finished_at ? ' · encerrado ' + esc(date(operation.job_finished_at)) : '') + '</small>' +
+                (operation.job_error_code ? '<small>Erro original: ' + esc(operation.job_error_code) + '</small>' : '') +
+                (operation.job_exit_code !== null ? '<small>Código original do instalador/processo: ' + esc(operation.job_exit_code) + '</small>' : '') +
+                (operation.reconciliation_available ? '<button class="refresh-button" type="button" data-reconcile-operation="' + esc(operation.id) + '">' + (outcome.length ? 'Reconciliar novamente com inventário atual' : 'Reconciliar com inventário atual') + '</button>' : '') +
+                (outcome.length ? '<div><strong>Reconciliações registradas (histórico original preservado)</strong><ol class="software-reconciliation-list">' + outcome.map(reconciliation).join('') + '</ol></div>' :
+                    operation.reconciliation_available ? '<p class="software-readonly-note">A reconciliação consulta inventário autenticado posterior à tentativa e registra uma evidência separada; não altera o job original nem inicia outra instalação.</p>' : '') +
+                '</li>';
+        }).join('') + '</ol>' : '<p class="software-readonly-note">Ainda não há operações registradas para este pacote.</p>') +
+            '<div class="software-form-message" data-reconcile-message role="status"></div></section>';
+    }
+
+    function packageEditor(pkg, audit, operations) {
         var editable = can('Edit');
         var signerCandidates = pkg.metadata && Array.isArray(pkg.metadata.signer_candidates) ? pkg.metadata.signer_candidates : [];
         var candidateHtml = signerCandidates.map(function (candidate, index) {
@@ -539,6 +649,7 @@
                 '<div class="software-form-message" data-form-message role="status"></div><button class="refresh-button" type="submit"' + (pkg.active_operations ? ' disabled title="Há operação ativa usando este pacote"' : '') + '>Substituir arquivo</button></form></section>';
         }
         body += executionProfileSection(pkg);
+        body += operationHistorySection(operations || []);
         body += '<section class="software-detail-section"><h3>Governança</h3><div class="software-governance-actions">';
         if (can('Approve') && pkg.approval_status !== 'approved') body += '<button type="button" class="refresh-button" data-package-action="approve">Aprovar</button>';
         if (can('Revoke') && pkg.approval_status !== 'revoked') body += '<button type="button" class="refresh-button" data-package-action="revoke">Revogar</button>';
@@ -559,11 +670,12 @@
         return requestJson(packageUrl(id)).then(function (payload) {
             var pkg = payload.item;
             packageDetailsCurrent = pkg;
-            showDrawer('Cadastro de instalador', pkg.friendly_name, pkg.original_filename || String(pkg.package_type).toUpperCase(), packageEditor(pkg, payload.audit));
+            showDrawer('Cadastro de instalador', pkg.friendly_name, pkg.original_filename || String(pkg.package_type).toUpperCase(), packageEditor(pkg, payload.audit, payload.operations));
             var detailSection = drawer.querySelector('.software-detail-section');
             if (detailSection) detailSection.insertAdjacentHTML('afterend', packageAnalysisSection(pkg));
             drawer.dataset.packageId = pkg.id;
             drawer.dataset.packageRevision = String(pkg.revision);
+            syncPackageMutationControls();
         }).catch(function (error) {
             showDrawer('Cadastro de instalador', 'Não foi possível abrir', '', '<p class="software-data-state" data-state="error">' + esc(error.message) + '</p>');
         });
@@ -571,6 +683,10 @@
 
     function packageAnalyzeUrl(id) {
         return root.dataset.packageAnalyzeBase.replace('00000000-0000-0000-0000-000000000000', encodeURIComponent(id));
+    }
+
+    function operationReconcileUrl(id) {
+        return root.dataset.packageOperationReconcileBase.replace('00000000-0000-0000-0000-000000000000', encodeURIComponent(id));
     }
 
     function operationOptionsUrl(endpointId) {
@@ -837,6 +953,26 @@
     function executionProfilePayload(form, pkg) {
         var data = new FormData(form);
         var msi = pkg.package_type === 'msi';
+        var evidenceRows = Array.from(form.querySelectorAll('[data-detection-check-row]'));
+        var checks = evidenceRows.map(function (row) {
+            function value(name) { return String(row.querySelector('[name="' + name + '"]')?.value || '').trim(); }
+            var method = value('check_method');
+            if (method === 'msi_product_code') return {method:method, product_code:value('check_product_code')};
+            if (method === 'registry_uninstall') {
+                var publisher = value('check_publisher');
+                var check = {method:method, registry_key:value('check_registry_key'), display_name:value('check_display_name')};
+                if (publisher) check.publisher = publisher;
+                return check;
+            }
+            if (method === 'registry_value') return {method:method, hive:'HKLM', view:value('check_view'), key:value('check_key'), value_name:value('check_value_name')};
+            if (method === 'file_version') return {method:method, path:value('check_path'), version_field:value('check_version_field')};
+            if (method === 'windows_service') return {method:method, service_name:value('check_service_name'), expected_status:value('check_expected_status')};
+            throw new Error('Selecione um método de evidência reconhecido.');
+        });
+        if (!checks.length || checks.length > 4) throw new Error('Configure de uma a quatro evidências de detecção.');
+        var expectedVersion = String(data.get('expected_version') || '').trim();
+        if (data.get('update_enabled') && !expectedVersion)
+            throw new Error('Informe a versão alvo para atualização. Instalação e remoção podem ser configuradas sem versão.');
         if (!msi) {
             function exeOperation(name, method, uninstall) {
                 if (!data.get(name + '_enabled')) return null;
@@ -852,60 +988,30 @@
                 if (uninstall) result.executable_path = String(data.get('uninstall_executable_path') || '').trim();
                 return result;
             }
-            var detectionMethod = String(data.get('detection_method') || '');
-            if (data.get('update_enabled') && detectionMethod === 'windows_service') {
-                throw new Error('A detecção por serviço confirma presença/estado, mas não comprova a versão de uma atualização.');
-            }
-            var detection = detectionMethod === 'registry_value' ? {
-                method: detectionMethod, hive: 'HKLM', view: String(data.get('detection_view') || ''),
-                key: String(data.get('detection_registry_key') || '').trim(),
-                value_name: String(data.get('detection_registry_value_name') || '').trim()
-            } : detectionMethod === 'file_version' ? {
-                method: detectionMethod, path: String(data.get('detection_path') || '').trim(),
-                version_field: String(data.get('detection_version_field') || '')
-            } : {
-                method: 'windows_service', service_name: String(data.get('detection_service_name') || '').trim(),
-                expected_status: String(data.get('detection_service_status') || 'any')
-            };
             return {
                 revision: Number(data.get('revision')), reason: String(data.get('reason') || '').trim(),
                 execution_profile: {
-                    schema_version: 2,
+                    schema_version: 3,
                     install: exeOperation('install', 'exe', false),
                     update: exeOperation('update', 'vendor_exe', false),
                     uninstall: exeOperation('uninstall', 'vendor_exe', true),
-                    detection: detection,
-                    expected_version: String(data.get('expected_version') || '').trim(),
+                    detection: {mode:'all', checks:checks},
+                    expected_version: expectedVersion,
                     reboot_behavior: String(data.get('reboot_behavior') || 'defer_to_policy')
                 }
             };
         }
         var product = String(data.get('product_code') || '').trim();
-        var install = msi ? { method: 'msi', arguments: [], product_code: product } :
-            { method: 'exe', arguments: parseArguments(form, 'install_arguments', false) };
-        var update = data.get('update_enabled') ? {
-            method: msi ? 'msi_upgrade' : 'vendor_exe',
-            arguments: msi ? [] : parseArguments(form, 'update_arguments', true)
-        } : null;
-        var uninstall = null;
-        if (data.get('uninstall_enabled')) {
-            uninstall = msi ? { method: 'msi_product_code', product_code: String(data.get('uninstall_product_code') || '').trim() } : {
-                method: 'vendor_exe', executable_path: String(data.get('uninstall_executable_path') || '').trim(),
-                arguments: parseArguments(form, 'uninstall_arguments', true)
-            };
-        }
-        var detectionMethod = String(data.get('detection_method') || '');
-        var detection = msi ? { method: 'msi_product_code', product_code: String(data.get('detection_product_code') || product).trim() } :
-            detectionMethod === 'registry_uninstall' ? {
-                method: detectionMethod, registry_key: String(data.get('detection_registry_key') || '').trim(),
-                display_name: String(data.get('detection_display_name') || '').trim()
-            } : { method: 'file_version', path: String(data.get('detection_path') || '').trim() };
+        var install = data.get('install_enabled') ? {method:'msi', arguments:[], product_code:product} : null;
+        var update = data.get('update_enabled') ? {method:'msi_upgrade', arguments:[]} : null;
+        var uninstallCode = String(data.get('uninstall_product_code') || '').trim();
+        var uninstall = data.get('uninstall_enabled') ? {method:'msi_product_code', product_code:uninstallCode} : null;
         return {
             revision: Number(data.get('revision')),
             reason: String(data.get('reason') || '').trim(),
             execution_profile: {
-                schema_version: 1, install: install, update: update, uninstall: uninstall,
-                detection: detection, expected_version: String(data.get('expected_version') || '').trim(),
+                schema_version: 3, install: install, update: update, uninstall: uninstall,
+                detection: {mode:'all', checks:checks}, expected_version: expectedVersion,
                 reboot_behavior: String(data.get('reboot_behavior') || 'defer_to_policy')
             }
         };
@@ -918,6 +1024,15 @@
     function setPackageMutationPending(pending) {
         if (pending) drawer.dataset.packageMutationPending = 'true';
         else delete drawer.dataset.packageMutationPending;
+        syncPackageMutationControls();
+    }
+
+    function syncPackageMutationControls() {
+        var pending = drawer.dataset.packageMutationPending === 'true';
+        drawer.querySelectorAll('[data-use-profile-suggestions], [data-software-drawer-close]').forEach(function (button) {
+            button.disabled = pending;
+            button.setAttribute('aria-disabled', pending ? 'true' : 'false');
+        });
     }
 
     function handlePackageForm(event) {
@@ -972,6 +1087,30 @@
     }
 
     function handlePackageAction(event) {
+        var addEvidenceButton = event.target.closest('[data-add-detection-check]');
+        if (addEvidenceButton) {
+            var checkList = addEvidenceButton.parentElement.querySelector('[data-detection-check-list]');
+            var evidenceCount = checkList ? checkList.querySelectorAll('[data-detection-check-row]').length : 0;
+            if (evidenceCount >= 4) {
+                var addMessage = root.querySelector('[data-analysis-action-message]') || drawer.querySelector('[data-form-message]');
+                if (addMessage) { addMessage.textContent = 'O contrato aceita no máximo quatro evidências.'; addMessage.dataset.state = 'error'; }
+                return;
+            }
+            var packageType = packageDetailsCurrent && packageDetailsCurrent.package_type;
+            checkList.insertAdjacentHTML('beforeend', detectionCheckRow({method: packageType === 'msi' ? 'msi_product_code' : 'registry_uninstall'}, packageType || 'exe', evidenceCount));
+            return;
+        }
+        var removeEvidenceButton = event.target.closest('[data-remove-detection-check]');
+        if (removeEvidenceButton) {
+            removeEvidenceButton.closest('[data-detection-check-row]').remove();
+            Array.from(drawer.querySelectorAll('[data-detection-check-row]')).forEach(function (row, index) {
+                var legend = row.querySelector('legend');
+                if (legend) legend.textContent = 'Evidência ' + (index + 1);
+                var remove = row.querySelector('[data-remove-detection-check]');
+                if (index === 0 && remove) remove.remove();
+            });
+            return;
+        }
         var analyzeButton = event.target.closest('[data-package-analyze]');
         if (analyzeButton) {
             var analysisMessage = root.querySelector('[data-analysis-action-message]');
@@ -1012,14 +1151,26 @@
             if (!detail || !profileForm || !suggestions) return;
             function setValue(name, value) { var input = profileForm.elements.namedItem(name); if (input && value != null) input.value = value; }
             function setChecked(name, value) { var input = profileForm.elements.namedItem(name); if (input && value) input.checked = true; }
+            var profileSuggestions = analysis.profile_suggestions || {};
+            var versionCandidate = profileSuggestions.expected_installed_version;
+            var detection = profileSuggestions.detection;
+            if (detection && detection.status === 'suggested' && Array.isArray(detection.checks) && detection.checks.length) {
+                var checkList = profileForm.querySelector('[data-detection-check-list]');
+                if (checkList) checkList.innerHTML = detection.checks.slice(0, 4).map(function (check, index) {
+                    return detectionCheckRow(check, detail.package_type, index);
+                }).join('');
+                var hasVersionEvidence = detection.checks.some(function (check) {
+                    return ['registry_uninstall', 'registry_value', 'file_version'].includes(check.method);
+                });
+                if (versionCandidate && versionCandidate.status === 'candidate' && hasVersionEvidence)
+                    setValue('expected_version', versionCandidate.value || '');
+            }
             if (detail.package_type === 'msi' && suggestions.install) {
                 setValue('product_code', suggestions.install.product_code);
-                setValue('detection_product_code', suggestions.detection && suggestions.detection.product_code);
-                setValue('expected_version', analysis.profile_suggestions.expected_installed_version.value || '');
-                setChecked('update_enabled', !!suggestions.update);
-                setValue('update_method', suggestions.update && suggestions.update.method);
-                setChecked('uninstall_enabled', !!suggestions.uninstall);
                 setValue('uninstall_product_code', suggestions.uninstall && suggestions.uninstall.product_code);
+                setChecked('install_enabled', true);
+                setChecked('update_enabled', !!suggestions.update);
+                setChecked('uninstall_enabled', !!suggestions.uninstall);
             } else if (detail.package_type === 'exe' && suggestions.install) {
                 setChecked('install_enabled', true);
                 setValue('install_arguments', JSON.stringify(suggestions.install.arguments || [], null, 2));
@@ -1027,6 +1178,49 @@
             var message = root.querySelector('[data-analysis-action-message]');
             if (message) { message.textContent = 'Sugestões copiadas para o formulário. Revise os campos, complete as informações desconhecidas e salve como rascunho.'; message.dataset.state = 'info'; }
             profileForm.scrollIntoView({behavior:'smooth', block:'start'});
+            return;
+        }
+        var reconcileButton = event.target.closest('[data-reconcile-operation]');
+        if (reconcileButton) {
+            if (drawer.dataset.packageMutationPending === 'true') return;
+            var operationId = reconcileButton.dataset.reconcileOperation;
+            var reconcileMessage = drawer.querySelector('[data-reconcile-message]');
+            reconcileButton.disabled = true;
+            setPackageMutationPending(true);
+            if (reconcileMessage) { reconcileMessage.textContent = 'Solicitando reconciliação com inventário autenticado posterior à operação…'; reconcileMessage.dataset.state = 'info'; }
+            requestJson(operationReconcileUrl(operationId), {
+                method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}'
+            }).then(function (result) {
+                if (reconcileMessage && drawer.dataset.packageId === (packageDetailsCurrent && packageDetailsCurrent.id)) {
+                    reconcileMessage.textContent = result.outcome === 'target_state_reached'
+                        ? 'O inventário confirmou o estado desejado. A evidência foi anexada ao histórico; o resultado original do job permanece intacto.'
+                        : 'O inventário não confirmou o estado desejado. A evidência foi registrada; o resultado original do job permanece intacto.';
+                    reconcileMessage.dataset.state = result.outcome === 'target_state_reached' ? 'success' : 'warning';
+                }
+                var id = packageDetailsCurrent && packageDetailsCurrent.id;
+                return id ? reloadPackageDrawer(id) : null;
+            }).catch(function (error) {
+                if (reconcileMessage) {
+                    var messages = {
+                        software_operation_not_inconclusive: 'Este job não está elegível para reconciliação.',
+                        software_reconciliation_inventory_missing: 'Não há inventário autenticado posterior à tentativa.',
+                        software_reconciliation_inventory_incomplete: 'O inventário mais recente não contém uma coleção completa posterior à tentativa.',
+                        software_reconciliation_inventory_invalid: 'A evidência de inventário não corresponde à identidade congelada do job.',
+                        software_operation_identity_mismatch: 'A identidade atual do endpoint não corresponde ao snapshot do job.',
+                        software_reconciliation_identity_insufficient: 'O perfil congelado não contém identidade suficiente para reconciliar com segurança.',
+                        software_reconciliation_identity_ambiguous: 'A evidência encontrou mais de um produto compatível; nenhuma conclusão foi registrada.',
+                        software_reconciliation_publisher_conflict: 'O publisher observado diverge do publisher aprovado.',
+                        software_reconciliation_version_unknown: 'O inventário não informou a versão necessária para confirmar a operação.',
+                        software_reconciliation_target_version_unknown: 'O job não contém uma versão alvo imutável para essa atualização.',
+                        software_reconciliation_evidence_conflict: 'A evidência conflita com um recibo anterior e não foi aplicada.'
+                    };
+                    reconcileMessage.textContent = messages[error.code] || error.message;
+                    reconcileMessage.dataset.state = 'error';
+                }
+            }).finally(function () {
+                setPackageMutationPending(false);
+                if (reconcileButton.isConnected) reconcileButton.disabled = false;
+            });
             return;
         }
         var candidateButton = event.target.closest('[data-publisher-candidate]');
@@ -1170,6 +1364,13 @@
     root.querySelector('[data-software-drawer-body]').addEventListener('submit', handlePackageForm);
     root.querySelector('[data-software-drawer-body]').addEventListener('click', handlePackageAction);
     root.querySelector('[data-software-drawer-body]').addEventListener('change', function (event) {
+        var methodSelect = event.target.closest('[data-detection-check-row] select[name="check_method"]');
+        if (methodSelect && packageDetailsCurrent) {
+            var checkRow = methodSelect.closest('[data-detection-check-row]');
+            var checkIndex = Array.from(checkRow.parentElement.querySelectorAll('[data-detection-check-row]')).indexOf(checkRow);
+            checkRow.outerHTML = detectionCheckRow({method: methodSelect.value}, packageDetailsCurrent.package_type, checkIndex);
+            return;
+        }
         var input = event.target.closest('[data-package-form="create"] input[type="file"]');
         if (!input || !input.files || !input.files[0]) return;
         var form = input.closest('[data-package-form="create"]');

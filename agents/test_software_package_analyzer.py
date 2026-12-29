@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 from django.test import SimpleTestCase
 
 from .software_package_analyzer import (
-    _profile_suggestions, analyze_installer_file,
+    _normalized_numeric_version, _profile_suggestions, analyze_installer_file,
 )
 
 
@@ -37,7 +37,29 @@ class StaticInstallerAnalysisTests(SimpleTestCase):
         self.assertEqual(fields['architecture']['value'], 'x64')
         self.assertIn('x64;1033', fields['architecture']['interpretation'])
         self.assertEqual(result['signature']['validation_status'], 'not_performed')
+        self.assertEqual(result['profile_suggestions']['schema_version'], 3)
+        self.assertEqual(result['profile_suggestions']['detection']['checks'], [
+            {'method': 'msi_product_code', 'product_code': product.upper()},
+        ])
         self.assertTrue(result['profile_suggestions']['operations']['install']['review_required'])
+
+    def test_numeric_version_normalization_matches_profile_equivalence_without_erasing_vendor_suffixes(self):
+        self.assertEqual(_normalized_numeric_version('06.007.2.0'), '6.7.2')
+        self.assertEqual(_normalized_numeric_version('06.7.2.0-beta'), '6.7.2-beta')
+        suggestions = _profile_suggestions('msi', {
+            'product_code': {'value': '11111111-1111-4111-8111-111111111111'},
+            'product_version': {'value': '6.7.2.0'},
+        })
+        candidate = suggestions['expected_installed_version']
+        self.assertEqual(candidate['raw_value'], '6.7.2.0')
+        self.assertEqual(candidate['normalized_value'], '6.7.2')
+        self.assertEqual(candidate['value'], '6.7.2')
+        versionless = _profile_suggestions('msi', {
+            'product_code': {'value': '11111111-1111-4111-8111-111111111111'},
+            'product_version': {'value': None},
+        })
+        self.assertEqual(versionless['expected_installed_version']['status'], 'unknown')
+        self.assertIsNone(versionless['expected_installed_version']['value'])
 
     def test_exe_file_version_is_never_used_as_installed_product_version(self):
         fields = {

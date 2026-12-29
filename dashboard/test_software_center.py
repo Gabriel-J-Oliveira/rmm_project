@@ -17,7 +17,8 @@ from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from agents.models import AgentMachine, InventorySnapshot, SoftwarePackageRecord, AgentJob
+from agents.models import (AgentMachine, InventorySnapshot, SoftwareOperationReconciliation,
+                           SoftwarePackageOperation, SoftwarePackageRecord, AgentJob)
 from agents.printer_profiles import approve_printer_profile_revision, create_printer_profile_revision
 
 
@@ -244,6 +245,26 @@ class SoftwareCenterVisualTests(StaticLiveServerTestCase):
             signer='Visual Vendor', approval_status=SoftwarePackageRecord.STATUS_DRAFT,
             created_by=operator,
         )
+        visual_package = SoftwarePackageRecord.objects.get(friendly_name='Visual Installer')
+        inconclusive_job = AgentJob.objects.create(endpoint=campaign_endpoint,
+            job_type=AgentJob.TYPE_INSTALL_SOFTWARE, status=AgentJob.STATUS_FAILED,
+            error_code='SOFTWARE_INSTALLED_STATE_UNCONFIRMED', exit_code=0, finished_at=timezone.now())
+        historical_operation = SoftwarePackageOperation.objects.create(
+            request_id=uuid.uuid4(), job=inconclusive_job, endpoint=campaign_endpoint,
+            endpoint_uuid_snapshot=campaign_endpoint.pk, machine_id_snapshot=campaign_endpoint.machine_id,
+            package=visual_package, operation='install', artifact_sha256='c' * 64,
+            artifact_revision=1, profile_revision=1, profile_sha256='d' * 64,
+            operator=operator, authorization='synthetic browser history', snapshot={'package': {'friendly_name': 'Visual Installer'}},
+        )
+        SoftwareOperationReconciliation.objects.create(
+            operation=historical_operation, job=inconclusive_job, package=visual_package,
+            endpoint_uuid_snapshot=campaign_endpoint.pk, machine_id_snapshot=campaign_endpoint.machine_id,
+            outcome=SoftwareOperationReconciliation.OUTCOME_TARGET_STATE_REACHED,
+            evidence={'source': 'authenticated_software_collection', 'inventory_snapshot_id': 'visual-snapshot',
+                      'identity_method': 'package_name_and_publisher',
+                      'observed': {'identity': 'Visual Installer', 'present': True, 'version': '', 'publisher': ''}},
+            evidence_sha256='e' * 64, actor=operator, actor_snapshot=operator.get_username(),
+        )
         unc_profile, _ = create_printer_profile_revision(operator, friendly_name='Finance Queue',
             description='Fila compartilhada para o fixture visual', reason='Fixture local visual', configuration={
                 'schema_version': 1,
@@ -295,10 +316,11 @@ class SoftwareCenterVisualTests(StaticLiveServerTestCase):
                     'uninstall': {'status': 'suggested', 'method': 'msi_product_code',
                                   'product_code': '11111111-1111-4111-8111-111111111111',
                                   'source': 'MSI Property table.ProductCode', 'review_required': True},
-                    'detection': {'status': 'suggested', 'method': 'msi_product_code',
-                                  'product_code': '11111111-1111-4111-8111-111111111111',
-                                  'source': 'MSI Property table.ProductCode', 'review_required': True},
                 },
+                'detection': {'status': 'suggested', 'mode': 'all',
+                              'checks': [{'method': 'msi_product_code',
+                                          'product_code': '11111111-1111-4111-8111-111111111111'}],
+                              'source': 'MSI Property table.ProductCode', 'review_required': True},
                 'expected_installed_version': {'value': '2.4.1', 'source': 'MSI Property table.ProductVersion',
                                                'status': 'candidate', 'note': 'Confirme após instalação.'},
             },
