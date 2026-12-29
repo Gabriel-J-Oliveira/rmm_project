@@ -1846,6 +1846,60 @@ class SoftwarePackageOperation(models.Model):
         return f'{self.operation} - {self.request_id}'
 
 
+class SoftwareOperationReconciliation(models.Model):
+    """Immutable operator decision backed by a complete, authenticated inventory snapshot."""
+
+    OUTCOME_TARGET_STATE_REACHED = 'target_state_reached'
+    OUTCOME_TARGET_STATE_NOT_REACHED = 'target_state_not_reached'
+    OUTCOME_CHOICES = [
+        (OUTCOME_TARGET_STATE_REACHED, 'Target state confirmed'),
+        (OUTCOME_TARGET_STATE_NOT_REACHED, 'Target state not reached'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    operation = models.ForeignKey(
+        SoftwarePackageOperation, on_delete=models.PROTECT, related_name='reconciliations',
+    )
+    job = models.ForeignKey('AgentJob', on_delete=models.PROTECT, related_name='software_reconciliations')
+    package = models.ForeignKey(
+        SoftwarePackageRecord, on_delete=models.PROTECT, related_name='operation_reconciliations',
+    )
+    endpoint_uuid_snapshot = models.UUIDField()
+    machine_id_snapshot = models.CharField(max_length=255)
+    outcome = models.CharField(max_length=32, choices=OUTCOME_CHOICES)
+    evidence = models.JSONField()
+    evidence_sha256 = models.CharField(max_length=64)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL,
+        related_name='software_operation_reconciliations',
+    )
+    actor_snapshot = models.CharField(max_length=150)
+    reason_code = models.CharField(max_length=80, default='authenticated_inventory_after_operation')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['endpoint_uuid_snapshot', '-created_at'])]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(outcome__in=['target_state_reached', 'target_state_not_reached']),
+                name='software_operation_reconcile_outcome_valid',
+            ),
+            models.UniqueConstraint(
+                fields=['operation', 'evidence_sha256'],
+                name='software_operation_reconcile_evidence_uniq',
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk and type(self).objects.filter(pk=self.pk).exists():
+            raise ValueError('software_operation_reconciliation_immutable')
+        return super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f'{self.operation_id} - {self.outcome}'
+
+
 class AlertPolicy(models.Model):
     class Metric(models.TextChoices):
         CPU = 'cpu', 'Uso de CPU'

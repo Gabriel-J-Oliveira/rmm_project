@@ -23,6 +23,7 @@ internal static class SoftwareMsiV2Tests
         await AuthenticatedStreamingTransport();
         await ArtifactTransferUsesJobTimeout();
         MachineContextDetectionFailsClosed();
+        Schema3DetectionProductBinding();
         JsonElement digestFixture = JsonSerializer.SerializeToElement(new
         {
             schema_version = 1,
@@ -363,6 +364,27 @@ internal static class SoftwareMsiV2Tests
             "An indeterminate Windows Installer error was mistaken for absence.");
         Check(SoftwareInstallation.InterpretMachineProductInfo(0, "") == (true, ""),
             "A successful machine-context ProductCode query with an empty version was not recognized as present.");
+    }
+
+    private static void Schema3DetectionProductBinding()
+    {
+        Guid authorized = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        using JsonDocument matching = JsonDocument.Parse("""
+            {"mode":"all","checks":[
+              {"method":"msi_product_code","product_code":"11111111-2222-3333-4444-555555555555"},
+              {"method":"windows_service","service_name":"VendorService","expected_status":"any"}
+            ]}
+            """);
+        SoftwareInstallation.ValidateSchema3MsiProductBinding(matching.RootElement, authorized);
+        using JsonDocument mismatched = JsonDocument.Parse("""
+            {"mode":"all","checks":[
+              {"method":"msi_product_code","product_code":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}
+            ]}
+            """);
+        bool rejected = false;
+        try { SoftwareInstallation.ValidateSchema3MsiProductBinding(mismatched.RootElement, authorized); }
+        catch (InvalidDataException error) { rejected = error.Message == "SOFTWARE_MSI_DETECTION_PRODUCT_MISMATCH"; }
+        Check(rejected, "Schema-3 MSI detection accepted a ProductCode outside the authorized package.");
     }
 
     private static async Task RejectsProfileForDifferentMachine()

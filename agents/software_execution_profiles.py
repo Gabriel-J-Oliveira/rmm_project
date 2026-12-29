@@ -14,6 +14,7 @@ class ExecutionProfileError(ValueError):
 
 
 _VERSION_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.+_ -]{0,119}$')
+_NUMERIC_VERSION_RE = re.compile(r'^\d+(?:\.\d+){0,15}$')
 _MACRO_PATH_RE = re.compile(r'^%(?:ProgramFiles|ProgramFiles\(x86\)|ProgramData|LOCALAPPDATA)%\\[^\x00\r\n]+$')
 _REGISTRY_KEY_RE = re.compile(
     r'^SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\[^\\]{1,128}$', re.IGNORECASE,
@@ -24,6 +25,28 @@ _REGISTRY_VALUE_RE = re.compile(r'^[A-Za-z0-9 _().-]{1,128}$')
 _EXIT_CODE_MAX = 65535
 _OPERATION_TIMEOUT_MIN = 30
 _OPERATION_TIMEOUT_MAX = 1800
+
+
+def versions_equivalent(left, right):
+    """Compare bounded dotted numeric components and preserve suffix semantics exactly."""
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    def split_numeric(value):
+        suffix_index = min((index for index in (value.find('-'), value.find('+')) if index >= 0), default=-1)
+        numeric = value if suffix_index < 0 else value[:suffix_index]
+        suffix = '' if suffix_index < 0 else value[suffix_index:]
+        if not _NUMERIC_VERSION_RE.fullmatch(numeric) or any(len(part) > 32 for part in numeric.split('.')):
+            return None
+        return [part.lstrip('0') or '0' for part in numeric.split('.')], suffix
+
+    left_value = split_numeric(left)
+    right_value = split_numeric(right)
+    if left_value is not None and right_value is not None and left_value[1] == right_value[1]:
+        left_parts, right_parts = left_value[0], right_value[0]
+        width = max(len(left_parts), len(right_parts))
+        return (left_parts + ['0'] * (width - len(left_parts))
+                == right_parts + ['0'] * (width - len(right_parts)))
+    return left == right
 
 
 def _arguments(value, field):
@@ -155,8 +178,126 @@ def _normalize_exe_v2(value):
     }
 
 
+def _normalize_detection_v3(value):
+    if (not isinstance(value, dict) or set(value) != {'mode', 'checks'}
+            or value.get('mode') != 'all' or not isinstance(value.get('checks'), list)
+            or not 1 <= len(value['checks']) <= 4):
+        raise ExecutionProfileError('detection_checks_invalid')
+    checks = []
+    identities = set()
+    for check in value['checks']:
+        if not isinstance(check, dict):
+            raise ExecutionProfileError('invalid_detection_profile')
+        method = check.get('method')
+        if method == 'msi_product_code':
+            if set(check) != {'method', 'product_code'}:
+                raise ExecutionProfileError('invalid_detection_profile')
+            normalized = {'method': method, 'product_code': _guid(check.get('product_code'), 'detection_product_code')}
+            identity = normalized['product_code']
+        elif method == 'registry_uninstall':
+            if set(check) not in ({'method', 'registry_key', 'display_name'},
+                                  {'method', 'registry_key', 'display_name', 'publisher'}):
+                raise ExecutionProfileError('invalid_detection_profile')
+            key = check.get('registry_key')
+            name = str(check.get('display_name') or '').strip()
+            publisher = str(check.get('publisher') or '').strip()
+            if (not isinstance(key, str) or not _REGISTRY_KEY_RE.fullmatch(key) or not name or len(name) > 180
+                    or len(publisher) > 180 or any(ord(ch) < 32 for ch in publisher)):
+                raise ExecutionProfileError('registry_detection_invalid')
+            normalized = {'method': method, 'registry_key': key, 'display_name': name}
+            if 'publisher' in check:
+                normalized['publisher'] = publisher
+            identity = '/'.join(('HKLM', 'registry64', key, name))
+        else:
+            normalized = _exe_detection(check)
+            identity = _exe_detection_identity(normalized)
+        key = (method, identity.casefold())
+        if key in identities:
+            raise ExecutionProfileError('duplicate_detection_check')
+        identities.add(key)
+        checks.append(normalized)
+    return {'mode': 'all', 'checks': checks}
+
+
+def _exe_detection_identity(detection):
+    method = detection.get('method')
+    if method == 'registry_value':
+        return '/'.join((detection.get('hive', ''), detection.get('view', ''),
+                         detection.get('key', ''), detection.get('value_name', '')))
+    if method == 'file_version':
+        return detection.get('path', '')
+    if method == 'windows_service':
+        return detection.get('service_name', '')
+    return ''
+
+
+def _normalize_profile_v3(value, package_type):
+    allowed = {'schema_version', 'install', 'update', 'uninstall', 'detection', 'expected_version', 'reboot_behavior'}
+    if not isinstance(value, dict) or set(value) != allowed:
+        raise ExecutionProfileError('invalid_profile_fields')
+    if package_type not in {'msi', 'exe'}:
+        raise ExecutionProfileError('unsupported_package_type')
+    if value.get('reboot_behavior') not in {'report_only', 'defer_to_policy', 'require_operator'}:
+        raise ExecutionProfileError('invalid_reboot_behavior')
+    expected = value.get('expected_version')
+    if not isinstance(expected, str) or (expected and not _VERSION_RE.fullmatch(expected)):
+        raise ExecutionProfileError('expected_version_required_or_invalid')
+    install, update, uninstall = value.get('install'), value.get('update'), value.get('uninstall')
+    if package_type == 'exe':
+        install = None if install is None else _exe_operation(install, 'exe', 'install')
+        update = None if update is None else _exe_operation(update, 'vendor_exe', 'update')
+        uninstall = None if uninstall is None else _exe_operation(
+            uninstall, 'vendor_exe', 'uninstall', uninstall=True)
+    else:
+        product_code = None
+        if install is not None:
+            if (not isinstance(install, dict) or set(install) != {'method', 'arguments', 'product_code'}
+                    or install.get('method') != 'msi' or install.get('arguments') != []):
+                raise ExecutionProfileError('install_method_mismatch')
+            product_code = _guid(install.get('product_code'), 'product_code')
+            install = {'method': 'msi', 'arguments': [], 'product_code': product_code}
+        if update is not None:
+            if (not isinstance(update, dict) or set(update) != {'method', 'arguments'}
+                    or update.get('method') != 'msi_upgrade' or update.get('arguments') != []):
+                raise ExecutionProfileError('update_method_mismatch')
+            update = {'method': 'msi_upgrade', 'arguments': []}
+        if uninstall is not None:
+            if (not isinstance(uninstall, dict) or set(uninstall) != {'method', 'product_code'}
+                    or uninstall.get('method') != 'msi_product_code'):
+                raise ExecutionProfileError('uninstall_method_mismatch')
+            uninstall = {'method': 'msi_product_code',
+                         'product_code': _guid(uninstall.get('product_code'), 'uninstall_product_code')}
+    if install is None and update is None and uninstall is None:
+        raise ExecutionProfileError('operation_profile_empty')
+    if update is not None and not expected:
+        raise ExecutionProfileError('update_target_version_required')
+    detection = _normalize_detection_v3(value.get('detection'))
+    checks = detection['checks']
+    if package_type == 'msi':
+        product_checks = [check['product_code'] for check in checks if check['method'] == 'msi_product_code']
+        configured_codes = [operation['product_code'] for operation in (install, uninstall)
+                            if isinstance(operation, dict) and isinstance(operation.get('product_code'), str)]
+        if product_checks and (len(product_checks) != 1 or not configured_codes
+                               or any(code.casefold() != product_checks[0].casefold()
+                                      for code in configured_codes)):
+            raise ExecutionProfileError('detection_product_code_mismatch')
+    version_checks = {'registry_value', 'registry_uninstall', 'file_version'}
+    if expected and not any(check['method'] in version_checks for check in checks):
+        raise ExecutionProfileError('expected_version_unverifiable')
+    # An update requires a target version; versionless install/uninstall are
+    # supported through exact identity and presence/absence checks.
+    return {
+        'schema_version': 3, 'install': install, 'update': update, 'uninstall': uninstall,
+        'detection': detection, 'expected_version': expected,
+        'reboot_behavior': value['reboot_behavior'],
+    }
+
+
 def normalize_execution_profile(value, package_type):
     """Validate a complete structured profile; strings are never shell commands."""
+    if (isinstance(value, dict) and package_type in {'msi', 'exe'}
+            and type(value.get('schema_version')) is int and value.get('schema_version') == 3):
+        return _normalize_profile_v3(value, package_type)
     if (isinstance(value, dict) and package_type == 'exe'
             and type(value.get('schema_version')) is int and value.get('schema_version') == 2):
         return _normalize_exe_v2(value)
@@ -293,6 +434,6 @@ def package_operation_is_ready(package, operation):
         and package.execution_profile_status == 'approved'
         and package.execution_profile_approved_at and package.execution_profile_approved_by_id
         and package_profile_binding_matches(package)
-        and (package.package_type != 'exe' or package.execution_profile.get('schema_version') == 2)
+        and (package.package_type != 'exe' or package.execution_profile.get('schema_version') in {2, 3})
         and operation_is_configured(package.execution_profile, operation)
     )

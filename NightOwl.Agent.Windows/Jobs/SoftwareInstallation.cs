@@ -355,6 +355,8 @@ internal sealed class SoftwareInstallation
         {
             try { ValidateSchema3Detection(detection, envelope.Operation, profile.ExpectedVersion); }
             catch (InvalidDataException error) { throw new SoftwareOperationException(error.Message); }
+            try { ValidateSchema3MsiProductBinding(detection, productCode); }
+            catch (InvalidDataException error) { throw new SoftwareOperationException(error.Message); }
             if (envelope.Operation is "install" or "update"
                 && Guid.Parse(body.GetProperty("install").GetProperty("product_code").GetString()!) != productCode)
                 throw new SoftwareOperationException("SOFTWARE_PROFILE_INVALID");
@@ -1018,6 +1020,26 @@ internal sealed class SoftwareInstallation
         }
         if (operation != "uninstall" && !string.IsNullOrWhiteSpace(expectedVersion) && !hasVersionCapableCheck)
             throw new InvalidDataException("SOFTWARE_TARGET_VERSION_EVIDENCE_UNAVAILABLE");
+    }
+
+    internal static void ValidateSchema3MsiProductBinding(JsonElement detection, Guid authorizedProductCode)
+    {
+        if (detection.ValueKind != JsonValueKind.Object
+            || !detection.TryGetProperty("checks", out JsonElement checks)
+            || checks.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("SOFTWARE_DETECTION_PROFILE_INVALID");
+        foreach (JsonElement check in checks.EnumerateArray())
+        {
+            if (check.ValueKind != JsonValueKind.Object
+                || !check.TryGetProperty("method", out JsonElement method)
+                || method.ValueKind != JsonValueKind.String || method.GetString() != "msi_product_code")
+                continue;
+            if (!check.TryGetProperty("product_code", out JsonElement productCode)
+                || productCode.ValueKind != JsonValueKind.String
+                || !Guid.TryParse(productCode.GetString(), out Guid parsed)
+                || parsed != authorizedProductCode)
+                throw new InvalidDataException("SOFTWARE_MSI_DETECTION_PRODUCT_MISMATCH");
+        }
     }
 
     internal static object BuildSchema3Evidence(IReadOnlyList<SoftwareCheckEvidence> checks) =>

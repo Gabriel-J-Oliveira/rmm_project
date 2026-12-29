@@ -13,9 +13,7 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_protect
-from django.views.decorators.http import require_GET, require_POST
-from rest_framework.authentication import SessionAuthentication
-from rest_framework.permissions import IsAuthenticated
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -27,10 +25,12 @@ from .software_operation_contract import (
     SoftwareOperationBlocked,
     create_software_operation_job,
     operation_capability,
+    profile_capability,
     validate_software_operation_download,
     validate_software_operation_profile,
 )
 from .software_execution_profiles import package_operation_is_ready, package_profile_binding_matches
+from .software_operation_reconciliation import SoftwareReconciliationBlocked, reconcile_software_operation
 from .software_publisher_policy import PublisherPolicyError, operation_policy_snapshot
 
 
@@ -90,6 +90,66 @@ def software_operation_create(request, package_id, endpoint_id):
     }, status=202 if created else 200))
 
 
+@require_http_methods(['GET', 'POST'])
+@csrf_protect
+@never_cache
+def software_operation_reconcile(request, operation_id):
+    """Record an operator-authorized decision from authenticated inventory; never edits the job."""
+    if not _operator_allowed(request.user):
+        return _no_store(JsonResponse({'error': 'forbidden'}, status=403))
+    if request.method == 'GET':
+        from .models import SoftwareOperationReconciliation, SoftwarePackageOperation
+        operation = (SoftwarePackageOperation.objects.select_related('job', 'package')
+                     .filter(pk=operation_id).first())
+        if operation is None or operation.job_id is None:
+            return _no_store(JsonResponse({'error': 'software_operation_not_found'}, status=404))
+        reconciliation = SoftwareOperationReconciliation.objects.filter(operation=operation).first()
+        return _no_store(JsonResponse({
+            'operation_id': str(operation.pk), 'job_id': str(operation.job_id),
+            'package_id': str(operation.package_id), 'endpoint_id': str(operation.endpoint_uuid_snapshot),
+            'machine_id': operation.machine_id_snapshot, 'operation': operation.operation,
+            'job_status': operation.job.status, 'job_error_code': operation.job.error_code or None,
+            'reconciliation': None if reconciliation is None else {
+                'id': str(reconciliation.pk), 'outcome': reconciliation.outcome,
+                'evidence': reconciliation.evidence, 'evidence_sha256': reconciliation.evidence_sha256,
+                'actor': reconciliation.actor_snapshot, 'created_at': reconciliation.created_at.isoformat(),
+            },
+        }))
+    if request.body and len(request.body) > 1024:
+        return _no_store(JsonResponse({'error': 'request_too_large'}, status=413))
+    try:
+        body = json.loads(request.body or b'{}')
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return _no_store(JsonResponse({'error': 'invalid_json'}, status=400))
+    if body != {}:
+        return _no_store(JsonResponse({'error': 'invalid_request'}, status=400))
+    try:
+        record, created = reconcile_software_operation(request.user, operation_id)
+    except PermissionDenied:
+        return _no_store(JsonResponse({'error': 'forbidden'}, status=403))
+    except SoftwareReconciliationBlocked as exc:
+        return _no_store(JsonResponse({'error': exc.code}, status=409))
+    except (AgentJob.DoesNotExist, AgentMachine.DoesNotExist):
+        return _no_store(JsonResponse({'error': 'software_operation_not_found'}, status=404))
+    except RuntimeError:
+        return _no_store(JsonResponse({'error': 'audit_unavailable'}, status=503))
+    return _no_store(JsonResponse({
+        'reconciliation_id': str(record.pk),
+        'operation_id': str(record.operation_id),
+        'job_id': str(record.job_id),
+        'package_id': str(record.package_id),
+        'endpoint_id': str(record.endpoint_uuid_snapshot),
+        'machine_id': record.machine_id_snapshot,
+        'outcome': record.outcome,
+        'evidence': record.evidence,
+        'evidence_sha256': record.evidence_sha256,
+        'actor': record.actor_snapshot,
+        'created_at': record.created_at.isoformat(),
+        'created': created,
+        'job_history_preserved': True,
+    }, status=201 if created else 200))
+
+
 @require_GET
 @never_cache
 def software_operation_options(request, endpoint_id):
@@ -140,6 +200,8 @@ def software_operation_options(request, endpoint_id):
                 reason = 'operation_not_configured'
             elif not agent_version_matches or not capability or capability not in capabilities:
                 reason = 'agent_capability_unconfirmed'
+            elif profile_capability(package.execution_profile) and profile_capability(package.execution_profile) not in capabilities:
+                reason = 'agent_profile_capability_unconfirmed'
             else:
                 try:
                     operation_policy_snapshot(endpoint, package.package_type, operation)

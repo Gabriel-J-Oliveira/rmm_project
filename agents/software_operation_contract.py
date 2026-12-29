@@ -15,7 +15,9 @@ from config.authz import has_homologated_operations_access, is_nightowl_technica
 from .internal_jobs import SOFTWARE_OPERATION_CAPABILITIES, internal_capability
 from .models import AgentJob, AgentMachine, AuditEvent, SoftwarePackageOperation, SoftwarePackageRecord
 from .lifecycle_jobs import job_contract_parameters
-from .software_execution_profiles import package_profile_binding_matches, operation_is_configured
+from .software_execution_profiles import (
+    package_profile_binding_matches, operation_is_configured, versions_equivalent,
+)
 from .software_package_storage import open_private
 
 
@@ -31,6 +33,13 @@ def operation_capability(package_type, operation):
     mapping = SOFTWARE_OPERATION_CAPABILITIES if package_type == SoftwarePackageRecord.TYPE_MSI else (
         EXE_OPERATION_CAPABILITIES if package_type == SoftwarePackageRecord.TYPE_EXE else {})
     return mapping.get(operation)
+
+
+MULTI_EVIDENCE_PROFILE_CAPABILITY = 'software_operation_profile:3'
+
+
+def profile_capability(profile):
+    return MULTI_EVIDENCE_PROFILE_CAPABILITY if isinstance(profile, dict) and profile.get('schema_version') == 3 else ''
 ACTIVE_STATES = (AgentJob.STATUS_QUEUED, AgentJob.STATUS_SENT, AgentJob.STATUS_RUNNING)
 SOFTWARE_JOB_SCHEMA_VERSION = 2
 SOFTWARE_OPERATION_PERMISSION = 'agents.execute_softwarepackageoperation'
@@ -104,7 +113,7 @@ def prepare_software_operation_snapshot(operator, endpoint_id, package_id, opera
         raise SoftwareOperationBlocked('agent_executor_not_supported')
     if (package.package_type == SoftwarePackageRecord.TYPE_EXE
             and (not isinstance(package.execution_profile, dict)
-                 or package.execution_profile.get('schema_version') != 2)):
+                 or package.execution_profile.get('schema_version') not in {2, 3})):
         # Existing schema-1 EXE profiles remain readable and retain their audit
         # record, but require explicit reconfiguration/reapproval for the v2 executor.
         raise SoftwareOperationBlocked('exe_profile_reapproval_required')
@@ -147,6 +156,9 @@ def prepare_software_operation_snapshot(operator, endpoint_id, package_id, opera
         raise SoftwareOperationBlocked('agent_executor_not_supported')
     if not internal_capability(endpoint, capability):
         raise SoftwareOperationBlocked('agent_capability_unconfirmed')
+    required_profile_capability = profile_capability(package.execution_profile)
+    if required_profile_capability and not internal_capability(endpoint, required_profile_capability):
+        raise SoftwareOperationBlocked('agent_profile_capability_unconfirmed')
 
     # This complete snapshot is the input contract for the later materializer.
     # It carries no URL, command string, credential, or caller-controlled path.
@@ -157,6 +169,11 @@ def prepare_software_operation_snapshot(operator, endpoint_id, package_id, opera
         'endpoint': {'uuid': str(endpoint.pk), 'machine_id': endpoint.machine_id},
         'package': {
             'uuid': str(package.pk), 'package_type': package.package_type,
+            'friendly_name': package.friendly_name,
+            'version': package.version,
+            'publisher': ((package.metadata.get('publisher', '').strip()[:255]
+                           if isinstance(package.metadata.get('publisher', ''), str) else '')
+                          if isinstance(package.metadata, dict) else ''),
             'approval_status': package.approval_status,
             'artifact_approved_at': package.approved_at.isoformat(),
             'artifact_approved_by': str(package.approved_by_id),
@@ -385,7 +402,7 @@ def validate_software_operation_dispatch(job, *, endpoint=None, allow_dispatched
             or package.package_type not in {SoftwarePackageRecord.TYPE_MSI, SoftwarePackageRecord.TYPE_EXE}
             or (package.package_type == SoftwarePackageRecord.TYPE_EXE
                 and (not isinstance(package.execution_profile, dict)
-                     or package.execution_profile.get('schema_version') != 2))
+                     or package.execution_profile.get('schema_version') not in {2, 3}))
             or not operation_is_configured(package.execution_profile, record.operation)):
         raise SoftwareOperationBlocked('software_package_authorization_changed')
     # Feature flags gate creation of new remote executions. Once a job was
@@ -447,6 +464,9 @@ def validate_software_operation_dispatch(job, *, endpoint=None, allow_dispatched
     capability = operation_capability(package.package_type, record.operation)
     if not capability or not internal_capability(target, capability):
         raise SoftwareOperationBlocked('agent_capability_unconfirmed')
+    required_profile_capability = profile_capability(package.execution_profile)
+    if required_profile_capability and not internal_capability(target, required_profile_capability):
+        raise SoftwareOperationBlocked('agent_profile_capability_unconfirmed')
     if package.package_type == SoftwarePackageRecord.TYPE_EXE:
         configured_timeout = package.execution_profile[record.operation]['timeout_seconds']
         if job.timeout_seconds != configured_timeout:
@@ -520,7 +540,12 @@ def validate_software_operation_profile(machine, job_id):
             or (package_snapshot.get('size_bytes', record.package.size_bytes) is None)
             or not operation_is_configured(profile, record.operation)):
         raise SoftwareOperationBlocked('software_operation_profile_invalid')
-    if package_type == SoftwarePackageRecord.TYPE_MSI:
+    if profile.get('schema_version') == 3:
+        if (not isinstance(detection, dict) or detection.get('mode') != 'all'
+                or not isinstance(detection.get('checks'), list) or not detection['checks']):
+            raise SoftwareOperationBlocked('software_operation_profile_invalid')
+        product_code = ''
+    elif package_type == SoftwarePackageRecord.TYPE_MSI:
         product_code = detection.get('product_code')
         if detection.get('method') != 'msi_product_code' or not isinstance(product_code, str):
             raise SoftwareOperationBlocked('software_operation_profile_invalid')
@@ -575,9 +600,6 @@ def validate_software_operation_completion(job, result):
             or output.get('success') is not True or type(output.get('exit_code')) is not int
             or not 0 <= output['exit_code'] <= 65535 or type(output.get('reboot_pending')) is not bool):
         raise ValueError('software_operation_confirmation_invalid')
-    evidence = output.get('evidence')
-    if not isinstance(evidence, dict):
-        raise ValueError('software_operation_evidence_invalid')
     try:
         operation_record = job.software_operation
     except SoftwarePackageOperation.DoesNotExist:
@@ -587,6 +609,12 @@ def validate_software_operation_completion(job, result):
             or operation_record.machine_id_snapshot != job.endpoint.machine_id):
         raise ValueError('software_operation_snapshot_mismatch')
     profile = operation_record.snapshot.get('package', {}).get('profile', {})
+    evidence = output.get('evidence')
+    if profile.get('schema_version') == 3:
+        _validate_multi_detection_completion(operation_record, output, evidence, profile)
+        return
+    if not isinstance(evidence, dict):
+        raise ValueError('software_operation_evidence_invalid')
     if operation_record.package.package_type == SoftwarePackageRecord.TYPE_MSI:
         if (set(evidence) != {'method', 'product_code', 'version', 'installed'}
                 or evidence.get('method') != 'msi_product_code'
@@ -599,8 +627,10 @@ def validate_software_operation_completion(job, result):
         expected_product_code = profile.get('detection', {}).get('product_code')
         if evidence.get('product_code', '').casefold() != str(expected_product_code or '').casefold():
             raise ValueError('software_operation_evidence_mismatch')
+        expected_version = profile.get('expected_version', '')
         valid_state = (evidence['installed'] is False and evidence['version'] == '') if operation_record.operation == 'uninstall' else (
-            evidence['installed'] is True and evidence['version'] == profile.get('expected_version'))
+            evidence['installed'] is True and (versions_equivalent(evidence['version'], expected_version)
+                                               if expected_version else True))
         if not valid_state:
             raise ValueError('software_operation_evidence_mismatch')
         return
@@ -627,8 +657,10 @@ def validate_software_operation_completion(job, result):
         valid_state = (evidence['installed'] is True and evidence['state'] in {'running', 'stopped'}
                        and (expected_status == 'any' or evidence['state'] == expected_status))
     else:
+        expected_version = profile.get('expected_version', '')
         valid_state = (evidence['installed'] is True and evidence['state'] == 'present'
-                       and evidence['version'] == profile.get('expected_version'))
+                       and (versions_equivalent(evidence['version'], expected_version)
+                            if expected_version else evidence['version'] == ''))
     if not valid_state:
         raise ValueError('software_operation_evidence_mismatch')
 
@@ -644,22 +676,85 @@ def _exe_detection_identity(detection):
         return detection.get('path', '')
     if method == 'windows_service':
         return detection.get('service_name', '')
+    if method == 'msi_product_code':
+        try:
+            return str(uuid.UUID(str(detection.get('product_code', '')).strip('{}'))).upper()
+        except (ValueError, TypeError, AttributeError):
+            return ''
+    if method == 'registry_uninstall':
+        return '/'.join(('HKLM', 'registry64', detection.get('registry_key', ''), detection.get('display_name', '')))
     return ''
 
 
+def _validate_multi_detection_completion(operation_record, output, evidence, profile):
+    checks = profile.get('detection', {}).get('checks', [])
+    if not isinstance(checks, list) or not 1 <= len(checks) <= 4 or not isinstance(evidence, list) or len(evidence) != len(checks):
+        raise ValueError('software_operation_evidence_invalid')
+    operation = operation_record.operation
+    operation_profile = profile.get(operation) or {}
+    accepted = operation_profile.get('accepted_exit_codes', [0, 3010])
+    reboot_codes = operation_profile.get('reboot_exit_codes', [3010] if 3010 in accepted else [])
+    if output['exit_code'] not in accepted or output['reboot_pending'] != (output['exit_code'] in reboot_codes):
+        raise ValueError('software_operation_evidence_mismatch')
+    expected_version = profile.get('expected_version', '')
+    version_checks = {'registry_value', 'registry_uninstall', 'file_version'}
+    for configured, actual in zip(checks, evidence):
+        if (not isinstance(actual, dict)
+                or set(actual) != {'method', 'identity', 'state', 'version', 'installed'}
+                or not all(isinstance(actual.get(key), str) for key in ('method', 'identity', 'state', 'version'))
+                or type(actual.get('installed')) is not bool
+                or len(actual['identity']) > 512 or len(actual['state']) > 32 or len(actual['version']) > 120
+                or actual['method'] != configured.get('method')
+                or actual['identity'] != _exe_detection_identity(configured)):
+            raise ValueError('software_operation_evidence_mismatch')
+        if operation == 'uninstall':
+            valid = actual['installed'] is False and actual['state'] == 'absent' and actual['version'] == ''
+        else:
+            if configured.get('method') == 'windows_service':
+                expected_status = configured.get('expected_status', 'any')
+                present = (actual['installed'] is True and actual['state'] in {'running', 'stopped'}
+                           and (expected_status == 'any' or actual['state'] == expected_status))
+            else:
+                present = actual['installed'] is True and actual['state'] == 'present'
+            if present and configured.get('method') in version_checks and expected_version:
+                present = versions_equivalent(actual['version'], expected_version)
+            valid = present
+        if not valid:
+            raise ValueError('software_operation_evidence_mismatch')
+
+
 def _failure_evidence_valid(job, evidence, *, phase='', error_code=''):
-    if not isinstance(evidence, dict):
+    if not isinstance(evidence, (dict, list)):
         return False
     try:
         operation = job.software_operation
     except (AttributeError, SoftwarePackageOperation.DoesNotExist):
-        return set(evidence) == {'method', 'product_code', 'version', 'installed'} and evidence == {
-            'method': 'msi_product_code', 'product_code': '', 'version': '', 'installed': False}
-    if operation.package.package_type == SoftwarePackageRecord.TYPE_MSI:
+        if isinstance(evidence, list):
+            return False
         return set(evidence) == {'method', 'product_code', 'version', 'installed'} and evidence == {
             'method': 'msi_product_code', 'product_code': '', 'version': '', 'installed': False}
     profile = operation.snapshot.get('package', {}).get('profile', {})
     detection = profile.get('detection', {}) if isinstance(profile, dict) else {}
+    if (phase == 'verification' and error_code == 'SOFTWARE_INSTALLED_STATE_UNCONFIRMED'
+            and profile.get('schema_version') == 3 and isinstance(detection, dict)):
+        checks = detection.get('checks')
+        if not isinstance(checks, list) or not 1 <= len(checks) <= 4 or not isinstance(evidence, list) or len(evidence) != len(checks):
+            return False
+        for configured, actual in zip(checks, evidence):
+            if (not isinstance(actual, dict)
+                    or set(actual) != {'method', 'identity', 'state', 'version', 'installed'}
+                    or actual.get('method') != configured.get('method')
+                    or actual.get('identity') != _exe_detection_identity(configured)
+                    or actual.get('state') not in {'unknown', 'absent', 'present', 'running', 'stopped', 'pending'}
+                    or (actual.get('installed') is not None and type(actual.get('installed')) is not bool)
+                    or not isinstance(actual.get('version'), str) or len(actual['version']) > 120):
+                return False
+        return True
+    if not isinstance(evidence, dict):
+        return False
+    if operation.package.package_type == SoftwarePackageRecord.TYPE_MSI:
+        return set(evidence) == {'method', 'product_code', 'version', 'installed'} and evidence == {
+            'method': 'msi_product_code', 'product_code': '', 'version': '', 'installed': False}
     if (phase == 'verification' and error_code == 'SOFTWARE_INSTALLED_STATE_UNCONFIRMED'
             and isinstance(detection, dict)
             and set(evidence) == {'method', 'identity', 'state', 'version', 'installed'}):
