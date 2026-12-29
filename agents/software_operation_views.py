@@ -1,6 +1,7 @@
 """Authenticated creation and agent-only artifact delivery for typed software jobs."""
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from datetime import timedelta
@@ -20,7 +21,8 @@ from rest_framework.views import APIView
 from config.authz import has_homologated_operations_access
 from .audit import create_audit_event
 from .authentication import authenticate_agent_token
-from .models import AgentJob, AgentMachine, AuditEvent, InventorySnapshot, SoftwarePackageRecord
+from .models import (AgentJob, AgentMachine, AuditEvent, InventorySnapshot,
+                     SoftwareOperationReconciliation, SoftwarePackageOperation, SoftwarePackageRecord)
 from .software_operation_contract import (
     SoftwareOperationBlocked,
     create_software_operation_job,
@@ -324,3 +326,57 @@ class AgentSoftwareOperationProfileView(APIView):
         except (SoftwareOperationBlocked, ValueError):
             return _no_store(Response({'error': 'operation_profile_not_found'}, status=404))
         return _no_store(Response(profile, status=200))
+
+
+class AgentSoftwareOperationReconciliationView(APIView):
+    """Return the latest audited decision for one operation to its owning agent."""
+
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request, operation_id):
+        machine = authenticate_agent_token(request)
+        if request.GET:
+            return _no_store(Response({'error': 'invalid_request'}, status=400))
+        operation = (SoftwarePackageOperation.objects
+                     .select_related('job')
+                     .filter(pk=operation_id, endpoint_uuid_snapshot=machine.pk,
+                             machine_id_snapshot=machine.machine_id,
+                             job__endpoint_id=machine.pk)
+                     .first())
+        if operation is None or operation.job_id is None:
+            return _no_store(Response({'error': 'operation_not_found'}, status=404))
+        reconciliation = (SoftwareOperationReconciliation.objects
+                          .filter(operation=operation)
+                          .order_by('-created_at', '-pk')
+                          .first())
+        evidence_digest = ''
+        if reconciliation is not None:
+            evidence_digest = hashlib.sha256(json.dumps(
+                reconciliation.evidence, sort_keys=True, separators=(',', ':'), ensure_ascii=True,
+            ).encode('utf-8')).hexdigest()
+        if reconciliation is not None and (
+                reconciliation.job_id != operation.job_id
+                or reconciliation.package_id != operation.package_id
+                or reconciliation.endpoint_uuid_snapshot != operation.endpoint_uuid_snapshot
+                or reconciliation.machine_id_snapshot != operation.machine_id_snapshot
+                or reconciliation.outcome not in {
+                    SoftwareOperationReconciliation.OUTCOME_TARGET_STATE_REACHED,
+                    SoftwareOperationReconciliation.OUTCOME_TARGET_STATE_NOT_REACHED,
+                }
+                or len(reconciliation.evidence_sha256) != 64
+                or any(character not in '0123456789abcdef' for character in reconciliation.evidence_sha256)
+                or evidence_digest != reconciliation.evidence_sha256):
+            return _no_store(Response({'error': 'reconciliation_binding_invalid'}, status=409))
+        return _no_store(Response({
+            'operation_id': str(operation.pk),
+            'job_id': str(operation.job_id),
+            'package_id': str(operation.package_id),
+            'machine_id': operation.machine_id_snapshot,
+            'operation': operation.operation,
+            'reconciliation': None if reconciliation is None else {
+                'id': str(reconciliation.pk),
+                'outcome': reconciliation.outcome,
+                'evidence_sha256': reconciliation.evidence_sha256,
+            },
+        }, status=200))

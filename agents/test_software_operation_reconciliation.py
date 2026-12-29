@@ -20,7 +20,7 @@ from .software_operation_reconciliation import (
 class SoftwareOperationReconciliationTests(TestCase):
     def setUp(self):
         self.operator = get_user_model().objects.create_superuser('software-reconcile-operator')
-        self.machine, _token = AgentMachine.create_with_token(
+        self.machine, self.agent_token = AgentMachine.create_with_token(
             hostname='SYNTHETIC-SOFTWARE-RECONCILE', machine_id=str(uuid.uuid4()),
         )
         self.package = SoftwarePackageRecord.objects.create(
@@ -237,6 +237,76 @@ class SoftwareOperationReconciliationTests(TestCase):
         self.assertEqual(detail.json()['reconciliation']['id'], response.json()['reconciliation_id'])
         self.job.refresh_from_db()
         self.assertEqual(self.job.status, AgentJob.STATUS_FAILED)
+
+    def test_authenticated_agent_reads_only_its_latest_reconciliation_decision(self):
+        url = reverse('agent-software-operation-reconciliation', args=[self.operation.pk])
+        pending = self.client.get(url, HTTP_AUTHORIZATION=f'Bearer {self.agent_token}')
+        self.assertEqual(pending.status_code, 200, pending.content)
+        self.assertIsNone(pending.json()['reconciliation'])
+        self.assertEqual(pending.json()['job_id'], str(self.job.pk))
+        self._inventory([{'name': 'WinSCP 6.7.2', 'version': '6.7.2', 'publisher': 'Martin Prikryl'}])
+        record, _created = reconcile_software_operation(self.operator, self.operation.pk)
+        response = self.client.get(url, HTTP_AUTHORIZATION=f'Bearer {self.agent_token}')
+        self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()
+        self.assertEqual(body['operation_id'], str(self.operation.pk))
+        self.assertEqual(body['job_id'], str(self.job.pk))
+        self.assertEqual(body['package_id'], str(self.package.pk))
+        self.assertEqual(body['machine_id'], self.machine.machine_id)
+        self.assertEqual(body['reconciliation'], {
+            'id': str(record.pk), 'outcome': SoftwareOperationReconciliation.OUTCOME_TARGET_STATE_REACHED,
+            'evidence_sha256': record.evidence_sha256,
+        })
+
+    def test_authenticated_agent_cannot_read_another_endpoints_decision(self):
+        other, token = AgentMachine.create_with_token(
+            hostname='SYNTHETIC-OTHER-SOFTWARE-RECONCILE', machine_id=str(uuid.uuid4()),
+        )
+        url = reverse('agent-software-operation-reconciliation', args=[self.operation.pk])
+        response = self.client.get(url, HTTP_AUTHORIZATION=f'Bearer {token}')
+        self.assertEqual(response.status_code, 404)
+        self.assertNotEqual(other.pk, self.machine.pk)
+
+    def test_agent_get_returns_only_the_latest_reconciliation(self):
+        self._inventory([{'name': 'WinSCP 6.7.1', 'version': '6.7.1', 'publisher': 'Martin Prikryl'}])
+        first, _created = reconcile_software_operation(self.operator, self.operation.pk)
+        self._inventory([{'name': 'WinSCP 6.7.2', 'version': '6.7.2', 'publisher': 'Martin Prikryl'}],
+                        at=timezone.now() + timedelta(seconds=1))
+        latest, _created = reconcile_software_operation(self.operator, self.operation.pk)
+        self.assertNotEqual(first.pk, latest.pk)
+        response = self.client.get(
+            reverse('agent-software-operation-reconciliation', args=[self.operation.pk]),
+            HTTP_AUTHORIZATION=f'Bearer {self.agent_token}',
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['reconciliation']['id'], str(latest.pk))
+        self.assertEqual(response.json()['reconciliation']['outcome'],
+                         SoftwareOperationReconciliation.OUTCOME_TARGET_STATE_REACHED)
+
+    def test_agent_get_fails_closed_on_corrupt_reconciliation_binding(self):
+        self._inventory([{'name': 'WinSCP 6.7.2', 'version': '6.7.2', 'publisher': 'Martin Prikryl'}])
+        record, _created = reconcile_software_operation(self.operator, self.operation.pk)
+        SoftwareOperationReconciliation.objects.filter(pk=record.pk).update(
+            machine_id_snapshot=str(uuid.uuid4()),
+        )
+        response = self.client.get(
+            reverse('agent-software-operation-reconciliation', args=[self.operation.pk]),
+            HTTP_AUTHORIZATION=f'Bearer {self.agent_token}',
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()['error'], 'reconciliation_binding_invalid')
+
+    def test_agent_get_fails_closed_when_evidence_digest_no_longer_matches(self):
+        self._inventory([{'name': 'WinSCP 6.7.2', 'version': '6.7.2', 'publisher': 'Martin Prikryl'}])
+        record, _created = reconcile_software_operation(self.operator, self.operation.pk)
+        corrupted = dict(record.evidence, observed=dict(record.evidence['observed'], version='9.9.9'))
+        SoftwareOperationReconciliation.objects.filter(pk=record.pk).update(evidence=corrupted)
+        response = self.client.get(
+            reverse('agent-software-operation-reconciliation', args=[self.operation.pk]),
+            HTTP_AUTHORIZATION=f'Bearer {self.agent_token}',
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()['error'], 'reconciliation_binding_invalid')
 
 
 class SoftwareOperationReconciliationPostgreSQLConcurrencyTests(TransactionTestCase):
