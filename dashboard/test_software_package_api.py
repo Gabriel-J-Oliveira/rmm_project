@@ -1202,6 +1202,41 @@ class SoftwarePackageApiTests(TransactionTestCase):
         self.assertEqual(self.approve_profile(package).status_code, 200)
         return SoftwarePackageRecord.objects.get(pk=package.pk)
 
+    def test_failed_exe_ack_retains_exit_code_and_bound_detection_evidence(self):
+        from uuid import uuid4
+        from agents.software_operation_contract import _exe_detection_identity
+        package = self._approved_exe_profile_package()
+        endpoint = self._endpoint_with_software_capability()
+        heartbeat = InventorySnapshot.objects.filter(machine=endpoint).latest('received_at')
+        heartbeat.raw_payload['agent']['capabilities'] = ['software_exe_install:1']
+        heartbeat.save(update_fields=['raw_payload'])
+        operation, _ = create_software_operation_job(self.operator, endpoint.pk, package.pk, 'install', str(uuid4()))
+        job = operation.job
+        job.status = AgentJob.STATUS_SENT
+        job.dispatched_at = timezone.now()
+        job.save(update_fields=['status', 'dispatched_at'])
+        detection = operation.snapshot['package']['profile']['detection']
+        evidence = {'method': 'registry_value', 'identity': _exe_detection_identity(detection),
+                    'state': 'present', 'version': '1.9.0', 'installed': True}
+        output = {**job.payload, 'phase': 'verification', 'verified': False, 'success': False,
+                  'error_code': 'SOFTWARE_INSTALLED_STATE_UNCONFIRMED', 'exit_code': 0,
+                  'reboot_pending': False, 'evidence': evidence}
+        agent = Client(HTTP_AUTHORIZATION=f'Bearer {endpoint.test_agent_token}')
+        body = {'job_id': str(job.pk), 'machine_id': endpoint.machine_id, 'status': 'failed',
+                'exit_code': 0, 'result': {'machine_id': endpoint.machine_id, 'output': output,
+                                            'output_truncated': False, 'agent_version': endpoint.agent_version}}
+        response = agent.post(reverse('agent-jobs-result'), body, content_type='application/json',
+                              HTTP_IDEMPOTENCY_KEY='exe-detection-evidence')
+        self.assertEqual(response.status_code, 200, response.content)
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.exit_code, job.error_code),
+                         ('failed', 0, 'SOFTWARE_INSTALLED_STATE_UNCONFIRMED'))
+        self.assertEqual(job.result['output']['evidence'], evidence)
+        from agents.software_operation_contract import validate_software_operation_failure
+        output['evidence'] = {**evidence, 'identity': 'different-target'}
+        with self.assertRaises(ValueError):
+            validate_software_operation_failure(job, body['result'])
+
     @override_settings(
         NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_ENABLED=True,
         NIGHTOWL_SOFTWARE_DEPLOYMENT_CAMPAIGNS_DISPATCH_ENABLED=False,

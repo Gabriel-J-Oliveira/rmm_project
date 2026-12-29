@@ -647,7 +647,7 @@ def _exe_detection_identity(detection):
     return ''
 
 
-def _failure_evidence_valid(job, evidence):
+def _failure_evidence_valid(job, evidence, *, phase='', error_code=''):
     if not isinstance(evidence, dict):
         return False
     try:
@@ -658,6 +658,19 @@ def _failure_evidence_valid(job, evidence):
     if operation.package.package_type == SoftwarePackageRecord.TYPE_MSI:
         return set(evidence) == {'method', 'product_code', 'version', 'installed'} and evidence == {
             'method': 'msi_product_code', 'product_code': '', 'version': '', 'installed': False}
+    profile = operation.snapshot.get('package', {}).get('profile', {})
+    detection = profile.get('detection', {}) if isinstance(profile, dict) else {}
+    if (phase == 'verification' and error_code == 'SOFTWARE_INSTALLED_STATE_UNCONFIRMED'
+            and isinstance(detection, dict)
+            and set(evidence) == {'method', 'identity', 'state', 'version', 'installed'}):
+        state = evidence.get('state')
+        installed = evidence.get('installed')
+        return (evidence.get('method') == detection.get('method')
+                and evidence.get('identity') == _exe_detection_identity(detection)
+                and isinstance(evidence.get('version'), str) and len(evidence['version']) <= 120
+                and ((state == 'unknown' and installed is None)
+                     or (state == 'absent' and installed is False)
+                     or (state in {'present', 'running', 'stopped', 'pending'} and installed is True)))
     return (set(evidence) == {'method', 'identity', 'state', 'version', 'installed'} and evidence == {
         'method': 'exe', 'identity': '', 'state': 'unknown', 'version': '', 'installed': False}
         or set(evidence) == {'method', 'product_code', 'version', 'installed'} and evidence == {
@@ -693,7 +706,8 @@ def validate_software_operation_failure(job, result):
                     }
                     or type(output.get('exit_code')) is not int or output['exit_code'] < 0
                     or type(output.get('reboot_pending')) is not bool
-                    or not _failure_evidence_valid(job, output.get('evidence'))):
+                    or not _failure_evidence_valid(job, output.get('evidence'),
+                                                   phase=output.get('phase'), error_code=output.get('error_code'))):
                 raise ValueError('software_operation_failure_invalid')
             error_code = output.get('error_code')
         elif set(output) in (
