@@ -631,7 +631,18 @@
         }
         if (job.result) { var result = document.createElement('p'); result.textContent = 'Resultado: ' + job.result; node.append(result); }
         if (job.errorCode || job.error_code) { var error = document.createElement('p'); error.textContent = 'Código de erro: ' + (job.errorCode || job.error_code); node.append(error); }
-        if (job.exitCode != null || job.exit_code != null) { var exit = document.createElement('p'); exit.textContent = 'Exit code informado pelo agente: ' + (job.exitCode != null ? job.exitCode : job.exit_code); node.append(exit); }
+        var output = job.resultJson && job.resultJson.output;
+        if (output && output.schema_version === 2 && typeof output.phase === 'string') {
+            var exit = document.createElement('p');
+            if (['profile', 'download', 'signature', 'precondition', 'uninstall_signature'].indexOf(output.phase) >= 0) {
+                exit.textContent = 'Falha antes da execução do instalador; não há código de saída do processo.';
+            } else if (output.phase === 'verification' || output.phase === 'verified' || output.error_code === 'SOFTWARE_EXE_EXIT_NOT_ACCEPTED' || output.error_code === 'SOFTWARE_MSI_EXIT_FAILED') {
+                exit.textContent = 'Código de saída do instalador: ' + output.exit_code + (output.phase === 'verification' ? ' · verificação posterior não confirmada.' : '');
+            } else {
+                exit.textContent = 'Execução interrompida ou sem retorno comprovado do instalador.';
+            }
+            node.append(exit);
+        } else if (job.exitCode != null || job.exit_code != null) { var exit = document.createElement('p'); exit.textContent = 'Exit code informado pelo agente: ' + (job.exitCode != null ? job.exitCode : job.exit_code); node.append(exit); }
         var terminal = ['completed','failed','timed_out','expired','cancelled','canceled'].indexOf(job.rawStatus || job.status) >= 0;
         var newOperation = root.querySelector('[data-operation-new]');
         if (newOperation) newOperation.hidden = !terminal;

@@ -2944,6 +2944,13 @@
         const resultSummary = jobResultLabel(job);
         const errorMessage = job.errorMessage || result.error_message || result.message;
         const jobTypeName = String(job.type || "").toLowerCase();
+        const softwareOutput = jobTypeName === "install_software" && result.output && result.output.schema_version === 2 ? result.output : null;
+        let softwareExit = null;
+        if (softwareOutput) {
+            if (["profile", "download", "signature", "precondition", "uninstall_signature"].includes(softwareOutput.phase)) softwareExit = "Falha antes da execução; sem código do instalador";
+            else if (["verification", "verified"].includes(softwareOutput.phase) || ["SOFTWARE_EXE_EXIT_NOT_ACCEPTED", "SOFTWARE_MSI_EXIT_FAILED"].includes(softwareOutput.error_code)) softwareExit = String(softwareOutput.exit_code) + (softwareOutput.phase === "verification" ? " — verificação posterior não confirmada" : "");
+            else softwareExit = "Retorno do instalador não comprovado";
+        }
         const versionRelevant = ["update_agent", "agent_offline_recovery", "recover_agent"].indexOf(jobTypeName) >= 0;
         const rollbackRelevant = hasMeaningfulJobData(job.rollbackStatus) || Object.prototype.hasOwnProperty.call(result, "rollback_confirmed") || result.update_status === "rolled_back";
         const versionFacts = versionRelevant ? [
@@ -2961,7 +2968,7 @@
             { label: "Criado por", value: job.createdBy },
             { label: "Data/hora de execucao", value: formatDate(job.startedAt || job.finishedAt || job.createdAt) },
             { label: "Duracao", value: formatDuration(job.durationMs) },
-            { label: "Exit code", value: job.exitCode },
+            { label: softwareOutput ? "Código de saída do instalador" : "Exit code", value: softwareOutput ? softwareExit : job.exitCode },
             { label: "Codigo de erro", value: job.errorCode || result.error_code || result.original_error_code, mono: true },
             { label: "Mensagem de erro", value: errorMessage },
             { label: "Resultado", value: resultSummary },
