@@ -127,16 +127,43 @@ function encodeMsiTableStreamName(name) {
         assert.equal((await createResponse).status(), 201);
         await page.getByRole('link', {name: 'E2E Package MSI'}).waitFor();
         await drawer.locator('[data-software-drawer-kicker]').getByText('Cadastro de instalador', {exact: true}).waitFor();
+        await drawer.getByRole('heading', {name: 'Análise estática do instalador'}).waitFor();
+        await drawer.getByText('MSI Property table.ProductName', {exact: false}).waitFor();
+        await drawer.getByText('Não confirma a versão instalada.', {exact: false}).waitFor();
+        assert.equal(await drawer.locator('[data-package-action="approve-profile"]').count(), 0,
+            'Static analysis suggestions do not approve an operational profile');
+        const analyzeResponse = page.waitForResponse(response => response.url().endsWith('/analyze/') && response.request().method() === 'POST');
+        await drawer.getByRole('button', {name: 'Reanalisar arquivo atual'}).click();
+        assert.equal((await analyzeResponse).status(), 200);
+        await page.waitForFunction(() => {
+            const button = document.querySelector('[data-package-analyze]');
+            return button && !button.disabled;
+        }, null, {timeout: 5000});
+        await drawer.getByRole('button', {name: 'Aplicar sugestões ao formulário'}).click();
+        const assistedProfileForm = drawer.locator('[data-package-form="profile"]');
+        assert.equal(await assistedProfileForm.locator('input[name="product_code"]').inputValue(), '11111111-1111-4111-8111-111111111111');
+        assert.equal(await assistedProfileForm.locator('input[name="expected_version"]').inputValue(), '2.4.1');
+        assert.equal(await assistedProfileForm.locator('input[name="uninstall_enabled"]').isChecked(), true);
         assert.equal(await uploadGrid.locator('.software-upload-card').count(), 2);
         const firstHash = await drawer.locator('.software-mono').textContent();
         await drawer.locator('[data-package-reason]').fill('Origem revisada pelo operador');
+        const artifactApprovalResponse = page.waitForResponse(response => response.url().endsWith('/approve/') && response.request().method() === 'POST');
         await drawer.locator('[data-package-action="approve"]').click();
+        const artifactApproval = await artifactApprovalResponse;
+        assert.equal(artifactApproval.status(), 200, 'Package approval response: ' + await artifactApproval.text());
         await drawer.locator('.software-detail-grid').getByText('Aprovado', {exact: true}).waitFor();
         const profileForm = drawer.locator('[data-package-form="profile"]');
-        await profileForm.locator('input[name="product_code"]').fill('22222222-2222-4222-8222-222222222222');
+        await drawer.getByRole('button', {name: 'Aplicar sugestões ao formulário'}).click();
+        assert.equal(await profileForm.locator('input[name="product_code"]').inputValue(), '11111111-1111-4111-8111-111111111111');
         await profileForm.locator('input[name="expected_version"]').fill('1.2.3');
         await profileForm.locator('input[name="reason"]').fill('Perfil MSI documentado para o fixture visual');
-        const profileResponse = page.waitForResponse(response => response.url().endsWith('/profile/') && response.request().method() === 'POST');
+        const profileValidity = await profileForm.evaluate(form => ({
+            valid: form.checkValidity(),
+            invalid: Array.from(form.elements).filter(element => element.willValidate && !element.checkValidity())
+                .map(element => ({name: element.name, value: element.value, type: element.type}))
+        }));
+        assert.equal(profileValidity.valid, true, JSON.stringify(profileValidity));
+        const profileResponse = page.waitForResponse(response => response.url().endsWith('/profile/') && response.request().method() === 'POST', {timeout: 5000});
         await profileForm.getByRole('button', {name: 'Salvar perfil como rascunho'}).click();
         assert.equal((await profileResponse).status(), 200);
         await drawer.locator('[data-profile-state="draft"]').waitFor();

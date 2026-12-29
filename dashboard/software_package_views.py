@@ -20,6 +20,7 @@ from agents.software_execution_profiles import (
     ExecutionProfileError, execution_profile_digest, normalize_execution_profile,
     package_profile_binding_matches, package_operation_is_ready,
 )
+from agents.software_package_analyzer import analyze_installer_file
 from config.authz import has_homologated_operations_access, is_nightowl_technical_user
 
 
@@ -104,6 +105,33 @@ def _snapshot(package):
         'execution_profile_approved_at': package.execution_profile_approved_at.isoformat() if package.execution_profile_approved_at else None,
         'execution_profile_approved_by': package.execution_profile_approved_by.get_username() if package.execution_profile_approved_by else None,
         'artifact_uploaded_at': package.artifact_uploaded_at.isoformat() if package.artifact_uploaded_at else None,
+    }
+
+
+def _analysis_snapshot(package):
+    """Audit useful analysis facts without duplicating public certificate PEM."""
+    analysis = (package.metadata or {}).get('analysis') or {}
+    signature = analysis.get('signature') or {}
+    return {
+        **_snapshot(package),
+        'static_analysis': {
+            'schema_version': analysis.get('schema_version'),
+            'status': analysis.get('status'),
+            'analyzed_at': analysis.get('analyzed_at'),
+            'artifact_sha256': analysis.get('artifact_sha256'),
+            'artifact_revision': analysis.get('artifact_revision'),
+            'fields': analysis.get('fields') or {},
+            'signature': {
+                'metadata_present': bool(signature.get('metadata_present')),
+                'validation_status': signature.get('validation_status', 'not_performed'),
+                'candidates': [{key: candidate.get(key) for key in (
+                    'fingerprint_sha256', 'subject', 'issuer', 'serial_number', 'not_before',
+                    'not_after', 'extraction',
+                )} for candidate in signature.get('candidates', []) if isinstance(candidate, dict)],
+            },
+            'profile_suggestions': analysis.get('profile_suggestions') or {},
+            'warnings': analysis.get('warnings') or [],
+        },
     }
 
 
@@ -271,6 +299,10 @@ def software_package_create(request):
         staged = stage_upload(uploaded)
         signer_candidates = (extract_authenticode_signer_candidates(staged.path)
                              if staged.package_type == 'exe' else [])
+        analysis = analyze_installer_file(staged.path, staged.package_type, staged.size_bytes, signer_candidates)
+        analysis['artifact_sha256'] = staged.sha256
+        analysis['artifact_revision'] = 1
+        signer_candidates = analysis['signature']['candidates']
         from uuid import uuid4
         package_id = uuid4()
         final_key = promote_staged(staged, package_id)
@@ -285,10 +317,11 @@ def software_package_create(request):
                 signer='', approval_status=SoftwarePackageRecord.STATUS_DRAFT, created_by=request.user,
                 metadata={'detected_format': staged.detected_format,
                           'authenticode': 'not_verified',
-                          'signer_candidates': signer_candidates},
+                          'signer_candidates': signer_candidates,
+                          'analysis': analysis},
             )
             _audit(request, 'software_package.created', 'Instalador cadastrado', package_id=package.pk,
-                   after=_snapshot(package), reason='Cadastro inicial; aprovação pendente.')
+                   after=_analysis_snapshot(package), reason='Cadastro inicial; análise estática limitada; aprovação pendente.')
             response_item = _package_data(package, request)
         committed = True
         return JsonResponse({'item': response_item}, status=201)
@@ -333,6 +366,55 @@ def software_package_detail(request, pk):
         'actor': event.actor_name, 'created_at': event.created_at.isoformat(),
         'before': event.metadata.get('before'), 'after': event.metadata.get('after'),
     } for event in events]})
+
+
+@login_required
+@require_http_methods(['POST'])
+@never_cache
+def software_package_analyze(request, pk):
+    """Reanalyze the exact current private artifact without uploading or executing it."""
+    denied = _check_permission(request, 'agents.change_softwarepackagerecord')
+    if denied:
+        return denied
+    try:
+        payload = _body(request)
+        if set(payload) != {'revision'}:
+            raise PackageActionError('invalid_fields')
+        with transaction.atomic():
+            package = get_object_or_404(SoftwarePackageRecord.objects.select_for_update(), pk=pk)
+            _revision(payload, package)
+            if not package.artifact_key or not package.sha256:
+                raise PackageActionError('artifact_missing', 409)
+            if not _verify_storage_artifact(package):
+                raise PackageActionError('artifact_missing_or_integrity_failed', 409)
+            path = private_root() / package.artifact_key
+            before = _analysis_snapshot(package)
+            old_analysis = (package.metadata or {}).get('analysis') or {}
+            candidates = (extract_authenticode_signer_candidates(path)
+                          if package.package_type == SoftwarePackageRecord.TYPE_EXE else [])
+            analysis = analyze_installer_file(path, package.package_type, package.size_bytes, candidates)
+            analysis['artifact_sha256'] = package.sha256
+            analysis['artifact_revision'] = package.artifact_revision
+            package.metadata = {
+                **(package.metadata or {}),
+                'authenticode': 'not_verified',
+                'signer_candidates': analysis['signature']['candidates'],
+                'analysis': analysis,
+            }
+            package.revision += 1
+            package.last_modified_by = request.user
+            package.save(update_fields=['metadata', 'revision', 'last_modified_by', 'updated_at'])
+            _audit(request, 'software_package.analyzed', 'Metadados estáticos do instalador reanalisados',
+                   package_id=package.pk, before=before, after=_analysis_snapshot(package),
+                   reason='Análise estática do binário privado; nenhum instalador foi executado. '
+                          f"Hash {package.sha256}; revisão do artefato {package.artifact_revision}; "
+                          f"status {analysis['status']}; análise anterior {old_analysis.get('analyzed_at') or 'ausente'}.")
+            item = _package_data(package, request)
+        return JsonResponse({'item': item})
+    except PackageActionError as exc:
+        return _response_error(exc)
+    except ImproperlyConfigured:
+        return JsonResponse({'error': 'storage_unconfigured'}, status=503)
 
 
 @login_required
@@ -499,13 +581,16 @@ def software_package_replace(request, pk):
         staged = stage_upload(uploaded)
         signer_candidates = (extract_authenticode_signer_candidates(staged.path)
                              if staged.package_type == 'exe' else [])
+        analysis = analyze_installer_file(staged.path, staged.package_type, staged.size_bytes, signer_candidates)
+        analysis['artifact_sha256'] = staged.sha256
+        signer_candidates = analysis['signature']['candidates']
         now = timezone.now()
         with transaction.atomic():
             package = get_object_or_404(SoftwarePackageRecord.objects.select_for_update(), pk=pk)
             _revision(payload, package)
             if _has_active_operation(package):
                 raise PackageActionError('package_in_use_by_active_operation', 409)
-            before = _snapshot(package)
+            before = _analysis_snapshot(package)
             old_key = package.artifact_key
             final_key = promote_staged(staged, package.pk)
             package.original_filename = staged.original_filename
@@ -514,6 +599,7 @@ def software_package_replace(request, pk):
             package.sha256 = staged.sha256
             package.artifact_key = final_key
             package.artifact_revision += 1
+            analysis['artifact_revision'] = package.artifact_revision
             package.artifact_uploaded_at = now
             package.uploaded_by = request.user
             package.signature_status = SoftwarePackageRecord.SIGNATURE_UNKNOWN
@@ -530,10 +616,11 @@ def software_package_replace(request, pk):
             package.revision += 1
             package.metadata = {**(package.metadata or {}), 'detected_format': staged.detected_format,
                                 'authenticode': 'not_verified',
-                                'signer_candidates': signer_candidates}
+                                'signer_candidates': signer_candidates,
+                                'analysis': analysis}
             package.save()
             _audit(request, 'software_package.artifact_replaced', 'Instalador substituído; aprovação invalidada',
-                   package_id=package.pk, before=before, after=_snapshot(package), reason=reason)
+                   package_id=package.pk, before=before, after=_analysis_snapshot(package), reason=reason)
             transaction.on_commit(lambda key=old_key: _cleanup_private_file(key))
             response_item = _package_data(package, request)
         committed = True

@@ -3,7 +3,7 @@
 
 {% block title %}Central de Softwares | Night Owl{% endblock %}
 {% block body_class %}page-software{% endblock %}
-{% block styles %}<link rel="stylesheet" href="{% static 'css/software_center.css' %}?v=rc49-manual-operations-1"><link rel="stylesheet" href="{% static 'css/printer_profiles.css' %}?v=rc49-08b-2"><link rel="stylesheet" href="{% static 'css/printer_campaigns.css' %}?v=rc49-08d-1">{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{% static 'css/software_center.css' %}?v=sw02-analyzer-1"><link rel="stylesheet" href="{% static 'css/printer_profiles.css' %}?v=rc49-08b-2"><link rel="stylesheet" href="{% static 'css/printer_campaigns.css' %}?v=rc49-08d-1">{% endblock %}
 
 {% block breadcrumbs %}
 <nav class="breadcrumbs" aria-label="Breadcrumb"><span>Night Owl</span><i data-lucide="chevron-right"></i><strong>Central de Softwares</strong></nav>
@@ -15,6 +15,7 @@
       data-publisher-sync-base="{% url 'software-publisher-sync-endpoint' endpoint_id='00000000-0000-0000-0000-000000000000' %}"
       data-can-manage-publishers="{{ can_manage_publishers|yesno:'true,false' }}"
       data-package-create-url="{{ package_create_url }}" data-package-detail-base="{% url 'software-package-detail' pk='00000000-0000-0000-0000-000000000000' %}"
+      data-package-analyze-base="{% url 'software-package-analyze' pk='00000000-0000-0000-0000-000000000000' %}"
       data-package-profile-base="{% url 'software-package-profile' pk='00000000-0000-0000-0000-000000000000' %}"
       data-package-profile-approve-base="{% url 'software-package-profile-approve' pk='00000000-0000-0000-0000-000000000000' %}"
       data-package-max-upload-bytes="{{ package_max_upload_bytes }}" data-can-upload="{{ can_upload_packages|yesno:'true,false' }}"
