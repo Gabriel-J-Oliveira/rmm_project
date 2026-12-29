@@ -88,6 +88,9 @@ internal sealed record SoftwareOperationProfile(int SchemaVersion, string Operat
 
 internal sealed record ApprovedSoftware(string Id,string Url,string Sha256,long Size,string ProductCode,string Version,string SignerSha256);
 internal sealed record ExeDetectionEvidence(bool? Installed, string Version, string State, string Identity);
+internal sealed record SoftwareCheckEvidence(string Method, string Identity, string State, string? Version,
+    bool? Installed, string? ServiceState);
+internal sealed record RegistryUninstallValues(string? DisplayName, string? Publisher, string? DisplayVersion);
 
 internal sealed class SoftwareInstallation
 {
@@ -141,6 +144,11 @@ internal sealed class SoftwareInstallation
                 .Where(item => SoftwarePublisherPolicyStore.IsUsableFor(config, "exe", item.Item1)).Select(item => item.Item2)
             : Array.Empty<string>();
 
+    internal static IEnumerable<string> ProfileSchemaCapabilities(AgentConfig config) =>
+        Capabilities(config).Any() || ExeCapabilities(config).Any()
+            ? new[] { "software_operation_profile:3" }
+            : Array.Empty<string>();
+
     private string? FindTrustedSignerPin(AgentConfig config, string packageType, string operation, string path)
     {
         foreach (string pin in SoftwarePublisherPolicyStore.EffectivePins(config, packageType, operation))
@@ -160,6 +168,7 @@ internal sealed class SoftwareInstallation
         int exitCode = 1;
         SoftwareOperationEnvelope? envelope = null;
         string? ownedOperationDirectory = null;
+        IReadOnlyList<SoftwareCheckEvidence>? profileEvidence = null;
         try
         {
             if (config.SoftwareMsiMaxArtifactBytes is < 1 or > MaximumArtifactBytes
@@ -178,12 +187,18 @@ internal sealed class SoftwareInstallation
             }
             if (profile.PackageType == "exe")
             {
+                if (profile.Profile.GetProperty("schema_version").GetInt32() == 3
+                    && !ProfileSchemaCapabilities(config).Any())
+                    throw new SoftwareOperationException("SOFTWARE_PROFILE_SCHEMA_CAPABILITY_REQUIRED");
                 return await ExecuteExeV2Async(config, job, transport, started, ct, hostCt, watch, envelope, profile);
             }
             if (!config.SoftwareMsiOperationsEnabled || profile.PackageType != "msi"
                 || !SoftwarePublisherPolicyStore.IsUsableFor(config, "msi", envelope.Operation))
                 throw new SoftwareOperationException("SOFTWARE_LOCAL_TRUST_POLICY_UNAVAILABLE");
             ValidateProfile(profile, envelope);
+            if (profile.Profile.GetProperty("schema_version").GetInt32() == 3
+                && !ProfileSchemaCapabilities(config).Any())
+                throw new SoftwareOperationException("SOFTWARE_PROFILE_SCHEMA_CAPABILITY_REQUIRED");
             string productCode = Guid.Parse(profile.ProductCode).ToString("B").ToUpperInvariant();
 
             string stateRoot = Path.GetFullPath(Path.GetDirectoryName(config.StatePath) ?? throw new SoftwareOperationException("SOFTWARE_STAGING_UNAVAILABLE"));
@@ -213,14 +228,38 @@ internal sealed class SoftwareInstallation
             WriteJournal(journalPath, job.Id, envelope, "artifact_verified");
 
             phase = "precondition";
-            (bool? Installed, string Version) before = _detect(productCode);
-            if (before.Installed is null) throw new SoftwareOperationException("SOFTWARE_DETECTION_UNAVAILABLE");
-            if (envelope.Operation == "install" && before.Installed == true)
-                throw new SoftwareOperationException("SOFTWARE_ALREADY_INSTALLED");
-            if (envelope.Operation == "update" && before.Installed != true)
-                throw new SoftwareOperationException("SOFTWARE_UPDATE_TARGET_MISSING");
-            if (envelope.Operation == "uninstall" && before.Installed == false)
-                return BuildVerifiedResult(job, started, watch, envelope, profile, 0, false, false, before.Version);
+            bool schema3 = profile.Profile.GetProperty("schema_version").GetInt32() == 3;
+            IReadOnlyList<SoftwareCheckEvidence>? beforeChecks = null;
+            (bool? Installed, string Version) before = (null, "");
+            if (schema3)
+            {
+                beforeChecks = DetectSchema3Checks(profile.Profile.GetProperty("detection"));
+                profileEvidence = beforeChecks;
+                if (!Schema3ChecksAreDeterminate(beforeChecks))
+                    throw new SoftwareOperationException("SOFTWARE_DETECTION_UNAVAILABLE");
+                bool allAbsent = beforeChecks.All(check => check.Installed == false);
+                bool allPresent = beforeChecks.All(check => check.Installed == true);
+                if (envelope.Operation == "install" && allPresent)
+                    throw new SoftwareOperationException("SOFTWARE_ALREADY_INSTALLED");
+                if (envelope.Operation == "install" && !allAbsent)
+                    throw new SoftwareOperationException("SOFTWARE_DETECTION_STATE_CONFLICT");
+                if (envelope.Operation == "update" && !allPresent)
+                    throw new SoftwareOperationException("SOFTWARE_UPDATE_TARGET_MISSING");
+                if (envelope.Operation == "uninstall" && allAbsent)
+                    return BuildVerifiedResult(job, started, watch, envelope, profile, 0, false, false, "",
+                        BuildSchema3Evidence(beforeChecks));
+            }
+            else
+            {
+                before = _detect(productCode);
+                if (before.Installed is null) throw new SoftwareOperationException("SOFTWARE_DETECTION_UNAVAILABLE");
+                if (envelope.Operation == "install" && before.Installed == true)
+                    throw new SoftwareOperationException("SOFTWARE_ALREADY_INSTALLED");
+                if (envelope.Operation == "update" && before.Installed != true)
+                    throw new SoftwareOperationException("SOFTWARE_UPDATE_TARGET_MISSING");
+                if (envelope.Operation == "uninstall" && before.Installed == false)
+                    return BuildVerifiedResult(job, started, watch, envelope, profile, 0, false, false, before.Version);
+            }
 
             phase = "msiexec";
             // Re-read the signed local policy after download and detection. A
@@ -238,28 +277,46 @@ internal sealed class SoftwareInstallation
             if (exitCode is not (0 or 3010)) throw new SoftwareOperationException("SOFTWARE_MSI_EXIT_FAILED");
 
             phase = "verification";
-            (bool? Installed, string Version) after = _detect(productCode);
-            bool verified = envelope.Operation == "uninstall"
-                ? after.Installed == false && after.Version.Length == 0
-                : after.Installed == true && after.Version.Equals(profile.ExpectedVersion, StringComparison.Ordinal);
+            (bool? Installed, string Version) after = (null, "");
+            IReadOnlyList<SoftwareCheckEvidence>? afterChecks = null;
+            bool verified;
+            if (schema3)
+            {
+                afterChecks = DetectSchema3Checks(profile.Profile.GetProperty("detection"));
+                profileEvidence = afterChecks;
+                verified = Schema3EvidenceMatchesTarget(afterChecks, envelope.Operation, profile.ExpectedVersion,
+                    profile.Profile.GetProperty("detection"));
+                if (afterChecks.Count == 1) after = (afterChecks[0].Installed, afterChecks[0].Version ?? "");
+            }
+            else
+            {
+                after = _detect(productCode);
+                verified = envelope.Operation == "uninstall"
+                    ? after.Installed == false && after.Version.Length == 0
+                    : MatchesExpectedState(after.Installed, after.Version, profile.ExpectedVersion);
+            }
             if (!verified) throw new SoftwareOperationException("SOFTWARE_INSTALLED_STATE_UNCONFIRMED");
             WriteJournal(journalPath, job.Id, envelope, "verified");
             return BuildVerifiedResult(job, started, watch, envelope, profile, exitCode, exitCode == 3010,
-                after.Installed == true, after.Version);
+                schema3 ? afterChecks!.All(check => check.Installed == true) : after.Installed == true,
+                after.Version, afterChecks is null ? null : BuildSchema3Evidence(afterChecks));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             string error = hostCt.IsCancellationRequested ? "SOFTWARE_OPERATION_INTERRUPTED" : "SOFTWARE_OPERATION_TIMEOUT";
-            return BuildFailureResult(job, started, watch, envelope, error, phase, exitCode);
+            return BuildFailureResult(job, started, watch, envelope, error, phase, exitCode,
+                evidenceOverride: profileEvidence is null ? null : BuildSchema3Evidence(profileEvidence));
         }
         catch (SoftwareOperationException error)
         {
-            return BuildFailureResult(job, started, watch, envelope, error.Code, phase, exitCode);
+            return BuildFailureResult(job, started, watch, envelope, error.Code, phase, exitCode,
+                evidenceOverride: profileEvidence is null ? null : BuildSchema3Evidence(profileEvidence));
         }
         catch (Exception)
         {
             return BuildFailureResult(job, started, watch, envelope,
-                phase == "download" ? "SOFTWARE_DOWNLOAD_FAILED" : "SOFTWARE_EXECUTION_FAILED", phase, exitCode);
+                phase == "download" ? "SOFTWARE_DOWNLOAD_FAILED" : "SOFTWARE_EXECUTION_FAILED", phase, exitCode,
+                evidenceOverride: profileEvidence is null ? null : BuildSchema3Evidence(profileEvidence));
         }
         finally
         {
@@ -283,16 +340,29 @@ internal sealed class SoftwareInstallation
             || profile.ArtifactRevision != envelope.ArtifactRevision || profile.ProfileRevision != envelope.ProfileRevision
             || !profile.ProfileSha256.Equals(envelope.ProfileSha256, StringComparison.OrdinalIgnoreCase)
             || profile.SizeBytes is < 1 or > MaximumArtifactBytes || !Guid.TryParse(profile.ProductCode, out Guid productCode)
-            || string.IsNullOrWhiteSpace(profile.ExpectedVersion) || profile.ExpectedVersion.Length > 120
+            || profile.ExpectedVersion.Length > 120
             || !Guid.TryParse(profile.MachineId, out _))
             throw new SoftwareOperationException("SOFTWARE_PROFILE_SNAPSHOT_MISMATCH");
         JsonElement body = profile.Profile;
         if (!ProfileDigest(body).Equals(envelope.ProfileSha256, StringComparison.Ordinal))
             throw new SoftwareOperationException("SOFTWARE_PROFILE_HASH_INVALID");
-        if (body.ValueKind != JsonValueKind.Object || body.GetProperty("schema_version").GetInt32() != 1
-            || body.GetProperty("expected_version").GetString() != profile.ExpectedVersion
-            || body.GetProperty("detection").GetProperty("method").GetString() != "msi_product_code"
-            || Guid.Parse(body.GetProperty("detection").GetProperty("product_code").GetString()!) != productCode)
+        if (body.ValueKind != JsonValueKind.Object
+            || body.GetProperty("schema_version").GetInt32() is not (1 or 3)
+            || body.GetProperty("expected_version").GetString() != profile.ExpectedVersion)
+            throw new SoftwareOperationException("SOFTWARE_PROFILE_INVALID");
+        JsonElement detection = body.GetProperty("detection");
+        if (body.GetProperty("schema_version").GetInt32() == 3)
+        {
+            try { ValidateSchema3Detection(detection, envelope.Operation, profile.ExpectedVersion); }
+            catch (InvalidDataException error) { throw new SoftwareOperationException(error.Message); }
+            try { ValidateSchema3MsiProductBinding(detection, productCode); }
+            catch (InvalidDataException error) { throw new SoftwareOperationException(error.Message); }
+            if (envelope.Operation is "install" or "update"
+                && Guid.Parse(body.GetProperty("install").GetProperty("product_code").GetString()!) != productCode)
+                throw new SoftwareOperationException("SOFTWARE_PROFILE_INVALID");
+        }
+        else if (detection.GetProperty("method").GetString() != "msi_product_code"
+            || Guid.Parse(detection.GetProperty("product_code").GetString()!) != productCode)
             throw new SoftwareOperationException("SOFTWARE_PROFILE_INVALID");
         string section = envelope.Operation == "uninstall" ? "uninstall" : envelope.Operation;
         string method = envelope.Operation switch { "install" => "msi", "update" => "msi_upgrade", "uninstall" => "msi_product_code", _ => "" };
@@ -307,6 +377,8 @@ internal sealed class SoftwareInstallation
         }
         else if (Guid.Parse(operation.GetProperty("product_code").GetString()!) != productCode)
             throw new SoftwareOperationException("SOFTWARE_PROFILE_INVALID");
+        if (envelope.Operation == "update" && string.IsNullOrWhiteSpace(profile.ExpectedVersion))
+            throw new SoftwareOperationException("SOFTWARE_UPDATE_VERSION_UNVERIFIABLE");
     }
 
     private async Task<JobExecutionResult> ExecuteExeV2Async(AgentConfig config, AgentJobRequest job,
@@ -321,6 +393,7 @@ internal sealed class SoftwareInstallation
         string? trustedSignerPin = null;
         ExeDetectionEvidence? verificationEvidence = null;
         string? verificationMethod = null;
+        IReadOnlyList<SoftwareCheckEvidence>? verificationChecks = null;
         try
         {
             if (!config.SoftwareExeOperationsEnabled
@@ -332,7 +405,8 @@ internal sealed class SoftwareInstallation
             int configuredTimeout = op.GetProperty("timeout_seconds").GetInt32();
             if (job.TimeoutSeconds != configuredTimeout)
                 throw new SoftwareOperationException("SOFTWARE_OPERATION_TIMEOUT_MISMATCH");
-            string identity = ExeDetectionIdentity(body.GetProperty("detection"));
+            bool schema3 = body.GetProperty("schema_version").GetInt32() == 3;
+            if (!schema3) _ = ExeDetectionIdentity(body.GetProperty("detection"));
             string stateRoot = Path.GetFullPath(Path.GetDirectoryName(config.StatePath)
                 ?? throw new SoftwareOperationException("SOFTWARE_STAGING_UNAVAILABLE"));
             EnsureNoReparsePath(stateRoot);
@@ -350,23 +424,55 @@ internal sealed class SoftwareInstallation
             WriteExeJournal(journal, job.Id, envelope, "profile_validated");
 
             phase = "precondition";
-            ExeDetectionEvidence before = _detectExe(body.GetProperty("detection"));
-            if (before.Installed is null) throw new SoftwareOperationException("SOFTWARE_DETECTION_UNAVAILABLE");
-            if (envelope.Operation == "install" && before.Installed == true)
-                throw new SoftwareOperationException("SOFTWARE_ALREADY_INSTALLED");
-            if (envelope.Operation == "update")
+            ExeDetectionEvidence before = new(null, "", "unknown", "");
+            if (schema3)
             {
-                if (before.Installed != true)
-                    throw new SoftwareOperationException("SOFTWARE_UPDATE_TARGET_MISSING");
-                string detectionMethod = body.GetProperty("detection").GetProperty("method").GetString() ?? "";
-                if (detectionMethod == "windows_service")
-                    throw new SoftwareOperationException("SOFTWARE_UPDATE_VERSION_UNVERIFIABLE");
-                if (before.Version.Equals(profile.ExpectedVersion, StringComparison.Ordinal))
-                    return BuildExeVerifiedResult(job, started, watch, envelope, profile, 0, false, before);
+                IReadOnlyList<SoftwareCheckEvidence> beforeChecks = DetectSchema3Checks(body.GetProperty("detection"));
+                verificationChecks = beforeChecks;
+                if (!Schema3ChecksAreDeterminate(beforeChecks))
+                    throw new SoftwareOperationException("SOFTWARE_DETECTION_UNAVAILABLE");
+                bool allAbsent = beforeChecks.All(check => check.Installed == false);
+                bool allPresent = beforeChecks.All(check => check.Installed == true);
+                if (envelope.Operation == "install" && allPresent)
+                    throw new SoftwareOperationException("SOFTWARE_ALREADY_INSTALLED");
+                if (envelope.Operation == "install" && !allAbsent)
+                    throw new SoftwareOperationException("SOFTWARE_DETECTION_STATE_CONFLICT");
+                if (envelope.Operation == "update")
+                {
+                    if (!allPresent) throw new SoftwareOperationException("SOFTWARE_UPDATE_TARGET_MISSING");
+                    if (!beforeChecks.Any(check => check.Version is not null
+                            && (check.Method is "registry_value" or "file_version" or "msi_product_code")))
+                        throw new SoftwareOperationException("SOFTWARE_DETECTION_UNAVAILABLE");
+                    if (Schema3EvidenceMatchesTarget(beforeChecks, envelope.Operation, profile.ExpectedVersion,
+                            body.GetProperty("detection")))
+                        return BuildExeVerifiedResult(job, started, watch, envelope, profile, 0, false,
+                            new(true, beforeChecks.FirstOrDefault(check => check.Version is not null)?.Version ?? "", "present", ""),
+                            BuildSchema3Evidence(beforeChecks));
+                }
+                if (envelope.Operation == "uninstall" && allAbsent)
+                    return BuildExeVerifiedResult(job, started, watch, envelope, profile, 0, false,
+                        new(false, "", "absent", ""), BuildSchema3Evidence(beforeChecks));
             }
-            if (envelope.Operation == "uninstall" && before.Installed == false)
-                return BuildExeVerifiedResult(job, started, watch, envelope, profile, 0, false,
-                    new(false, "", "absent", identity));
+            else
+            {
+                before = _detectExe(body.GetProperty("detection"));
+                if (before.Installed is null) throw new SoftwareOperationException("SOFTWARE_DETECTION_UNAVAILABLE");
+                if (envelope.Operation == "install" && before.Installed == true)
+                    throw new SoftwareOperationException("SOFTWARE_ALREADY_INSTALLED");
+                if (envelope.Operation == "update")
+                {
+                    if (before.Installed != true)
+                        throw new SoftwareOperationException("SOFTWARE_UPDATE_TARGET_MISSING");
+                    string detectionMethod = body.GetProperty("detection").GetProperty("method").GetString() ?? "";
+                    if (detectionMethod == "windows_service")
+                        throw new SoftwareOperationException("SOFTWARE_UPDATE_VERSION_UNVERIFIABLE");
+                    if (VersionsEquivalent(before.Version, profile.ExpectedVersion))
+                        return BuildExeVerifiedResult(job, started, watch, envelope, profile, 0, false, before);
+                }
+                if (envelope.Operation == "uninstall" && before.Installed == false)
+                    return BuildExeVerifiedResult(job, started, watch, envelope, profile, 0, false,
+                        new(false, "", "absent", ExeDetectionIdentity(body.GetProperty("detection"))));
+            }
 
             string executable;
             IReadOnlyList<string> arguments = ReadArguments(op.GetProperty("arguments"));
@@ -419,42 +525,61 @@ internal sealed class SoftwareInstallation
             if (!accepted.Contains(exitCode)) throw new SoftwareOperationException("SOFTWARE_EXE_EXIT_NOT_ACCEPTED");
 
             phase = "verification";
-            ExeDetectionEvidence after = _detectExe(body.GetProperty("detection"));
-            verificationEvidence = after;
-            verificationMethod = body.GetProperty("detection").GetProperty("method").GetString();
             bool verified;
-            if (envelope.Operation == "uninstall")
-                verified = after.Installed == false && after.State == "absent" && after.Version.Length == 0;
-            else if (body.GetProperty("detection").GetProperty("method").GetString() == "windows_service")
+            ExeDetectionEvidence after = new(null, "", "unknown", "");
+            if (schema3)
             {
-                string expectedState = body.GetProperty("detection").GetProperty("expected_status").GetString() ?? "any";
-                verified = after.Installed == true && after.State is "running" or "stopped"
-                    && (expectedState == "any" || after.State == expectedState);
+                verificationChecks = DetectSchema3Checks(body.GetProperty("detection"));
+                verified = Schema3EvidenceMatchesTarget(verificationChecks, envelope.Operation,
+                    profile.ExpectedVersion, body.GetProperty("detection"));
+                if (verificationChecks.Count == 1)
+                {
+                    SoftwareCheckEvidence check = verificationChecks[0];
+                    after = new(check.Installed, check.Version ?? "", check.ServiceState ?? check.State, check.Identity);
+                }
             }
             else
-                verified = after.Installed == true && after.State == "present"
-                    && after.Version.Equals(profile.ExpectedVersion, StringComparison.Ordinal);
+            {
+                after = _detectExe(body.GetProperty("detection"));
+                verificationEvidence = after;
+                verificationMethod = body.GetProperty("detection").GetProperty("method").GetString();
+                if (envelope.Operation == "uninstall")
+                    verified = after.Installed == false && after.State == "absent" && after.Version.Length == 0;
+                else if (body.GetProperty("detection").GetProperty("method").GetString() == "windows_service")
+                {
+                    string expectedState = body.GetProperty("detection").GetProperty("expected_status").GetString() ?? "any";
+                    verified = after.Installed == true && after.State is "running" or "stopped"
+                        && (expectedState == "any" || after.State == expectedState);
+                }
+                else
+                    verified = after.Installed == true && after.State == "present"
+                        && MatchesExpectedState(after.Installed, after.Version, profile.ExpectedVersion);
+            }
             if (!verified) throw new SoftwareOperationException("SOFTWARE_INSTALLED_STATE_UNCONFIRMED");
             WriteExeJournal(journal, job.Id, envelope, "verified");
             return BuildExeVerifiedResult(job, started, watch, envelope, profile, exitCode,
-                reboot.Contains(exitCode), after);
+                reboot.Contains(exitCode), after,
+                verificationChecks is null ? null : BuildSchema3Evidence(verificationChecks));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             preserveForRecovery = processMayHaveStarted;
             string error = hostCt.IsCancellationRequested ? "SOFTWARE_OPERATION_INTERRUPTED" : "SOFTWARE_OPERATION_TIMEOUT";
-            return BuildFailureResult(job, started, watch, envelope, error, phase, exitCode, "exe");
+            return BuildFailureResult(job, started, watch, envelope, error, phase, exitCode, "exe",
+                evidenceOverride: verificationChecks is null ? null : BuildSchema3Evidence(verificationChecks));
         }
         catch (SoftwareOperationException error)
         {
             preserveForRecovery = processMayHaveStarted;
-            return BuildFailureResult(job, started, watch, envelope, error.Code, phase, exitCode, "exe", verificationEvidence, verificationMethod);
+            return BuildFailureResult(job, started, watch, envelope, error.Code, phase, exitCode, "exe", verificationEvidence,
+                verificationMethod, verificationChecks is null ? null : BuildSchema3Evidence(verificationChecks));
         }
         catch (Exception)
         {
             preserveForRecovery = processMayHaveStarted;
             string error = phase == "download" ? "SOFTWARE_DOWNLOAD_FAILED" : "SOFTWARE_EXECUTION_FAILED";
-            return BuildFailureResult(job, started, watch, envelope, error, phase, exitCode, "exe");
+            return BuildFailureResult(job, started, watch, envelope, error, phase, exitCode, "exe",
+                evidenceOverride: verificationChecks is null ? null : BuildSchema3Evidence(verificationChecks));
         }
         finally
         {
@@ -482,14 +607,23 @@ internal sealed class SoftwareInstallation
             || !ProfileDigest(profile.Profile).Equals(envelope.ProfileSha256, StringComparison.Ordinal))
             throw new SoftwareOperationException("SOFTWARE_PROFILE_SNAPSHOT_MISMATCH");
         JsonElement body = profile.Profile;
-        if (body.ValueKind != JsonValueKind.Object || body.GetProperty("schema_version").GetInt32() != 2
+        if (body.ValueKind != JsonValueKind.Object || body.GetProperty("schema_version").GetInt32() is not (2 or 3)
             || body.GetProperty("expected_version").GetString() != profile.ExpectedVersion)
             throw new SoftwareOperationException("SOFTWARE_PROFILE_INVALID");
         JsonElement detection = body.GetProperty("detection");
-        string method = detection.GetProperty("method").GetString() ?? "";
-        if (method is not ("registry_value" or "file_version" or "windows_service"))
-            throw new SoftwareOperationException("SOFTWARE_DETECTION_METHOD_INVALID");
-        _ = ExeDetectionIdentity(detection);
+        int profileSchema = body.GetProperty("schema_version").GetInt32();
+        if (profileSchema == 3)
+        {
+            try { ValidateSchema3Detection(detection, envelope.Operation, profile.ExpectedVersion); }
+            catch (InvalidDataException error) { throw new SoftwareOperationException(error.Message); }
+        }
+        else
+        {
+            string method = detection.GetProperty("method").GetString() ?? "";
+            if (method is not ("registry_value" or "file_version" or "windows_service"))
+                throw new SoftwareOperationException("SOFTWARE_DETECTION_METHOD_INVALID");
+            _ = ExeDetectionIdentity(detection);
+        }
         string expectedMethod = envelope.Operation switch
         {
             "install" => "exe",
@@ -509,10 +643,10 @@ internal sealed class SoftwareInstallation
             throw new SoftwareOperationException("SOFTWARE_OPERATION_EXIT_CODES_INVALID");
         if (envelope.Operation == "uninstall")
             _ = ValidateConfiguredExecutablePath(op.GetProperty("executable_path").GetString() ?? "");
-        if ((method is "registry_value" or "file_version") && string.IsNullOrWhiteSpace(profile.ExpectedVersion)
-            && (envelope.Operation is "install" or "update"))
-            throw new SoftwareOperationException("SOFTWARE_EXPECTED_VERSION_REQUIRED");
-        if (envelope.Operation == "update" && method == "windows_service")
+        if (envelope.Operation == "update" && string.IsNullOrWhiteSpace(profile.ExpectedVersion))
+            throw new SoftwareOperationException("SOFTWARE_UPDATE_VERSION_UNVERIFIABLE");
+        if (profileSchema == 2 && envelope.Operation == "update"
+            && detection.GetProperty("method").GetString() == "windows_service")
             throw new SoftwareOperationException("SOFTWARE_UPDATE_VERSION_UNVERIFIABLE");
     }
 
@@ -582,6 +716,19 @@ internal sealed class SoftwareInstallation
                 throw new SoftwareOperationException("SOFTWARE_SERVICE_DETECTION_INVALID");
             return name;
         }
+        if (method == "registry_uninstall")
+        {
+            string key = detection.GetProperty("registry_key").GetString() ?? "";
+            string name = detection.GetProperty("display_name").GetString() ?? "";
+            string publisher = detection.TryGetProperty("publisher", out JsonElement publisherValue)
+                && publisherValue.ValueKind == JsonValueKind.String ? publisherValue.GetString() ?? "" : "";
+            if (!Regex.IsMatch(key, @"^SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\[^\\]{1,128}$",
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+                || string.IsNullOrWhiteSpace(name) || name.Length > 180 || name.Any(char.IsControl)
+                || publisher.Length > 180 || publisher.Any(char.IsControl))
+                throw new SoftwareOperationException("SOFTWARE_REGISTRY_UNINSTALL_DETECTION_INVALID");
+            return $"HKLM/registry64/{key}/{name.Trim()}";
+        }
         throw new SoftwareOperationException("SOFTWARE_DETECTION_METHOD_INVALID");
     }
 
@@ -604,6 +751,8 @@ internal sealed class SoftwareInstallation
                 string version = value as string ?? throw new InvalidDataException("SOFTWARE_REGISTRY_VERSION_INVALID");
                 return new(true, version, "present", identity);
             }
+            if (method == "registry_uninstall")
+                return DetectRegistryUninstall(detection, ReadRegistryUninstallValues);
             if (method == "file_version")
             {
                 string path = ResolveConfiguredPath(detection.GetProperty("path").GetString() ?? "", allowLocalAppData: false);
@@ -645,6 +794,284 @@ internal sealed class SoftwareInstallation
         catch (DirectoryNotFoundException) { return new(false, "", "absent", identity); }
         catch (Exception) { return new(null, "", "unknown", identity); }
         return new(null, "", "unknown", identity);
+    }
+
+    internal static ExeDetectionEvidence DetectRegistryUninstall(JsonElement detection,
+        Func<string, RegistryUninstallValues?> readValues)
+    {
+        string identity = ExeDetectionIdentity(detection);
+        try
+        {
+            string registryKey = detection.GetProperty("registry_key").GetString()!;
+            RegistryUninstallValues? values = readValues(registryKey);
+            if (values is null) return new(false, "", "absent", identity);
+            string expectedName = detection.GetProperty("display_name").GetString()!.Trim();
+            if (string.IsNullOrWhiteSpace(values.DisplayName) || string.IsNullOrWhiteSpace(values.Publisher))
+                return new(null, "", "unknown", identity);
+            if (!string.Equals(values.DisplayName.Trim(), expectedName, StringComparison.OrdinalIgnoreCase))
+                return new(false, "", "absent", identity);
+            if (detection.TryGetProperty("publisher", out JsonElement expectedPublisher)
+                && !string.Equals(values.Publisher.Trim(), expectedPublisher.GetString()?.Trim(), StringComparison.OrdinalIgnoreCase))
+                return new(false, "", "absent", identity);
+            return new(true, values.DisplayVersion ?? "", "present", identity);
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException
+            or InvalidOperationException or System.Security.SecurityException)
+        { return new(null, "", "unknown", identity); }
+    }
+
+    private static RegistryUninstallValues? ReadRegistryUninstallValues(string registryKey)
+    {
+        using RegistryKey root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using RegistryKey? key = root.OpenSubKey(registryKey, writable: false);
+        if (key is null) return null;
+        return new(
+            key.GetValue("DisplayName", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string,
+            key.GetValue("Publisher", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string,
+            key.GetValue("DisplayVersion", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string);
+    }
+
+    internal static bool VersionsEquivalent(string? actual, string? expected)
+    {
+        if (string.Equals(actual, expected, StringComparison.Ordinal)) return true;
+        if (string.IsNullOrEmpty(actual) || string.IsNullOrEmpty(expected)
+            || !TrySplitNumericVersion(actual, out string[] actualParts, out string actualSuffix)
+            || !TrySplitNumericVersion(expected, out string[] expectedParts, out string expectedSuffix)
+            || !string.Equals(actualSuffix, expectedSuffix, StringComparison.Ordinal))
+            return false;
+
+        int actualCount = TrimNumericZeros(actualParts);
+        int expectedCount = TrimNumericZeros(expectedParts);
+        if (actualCount != expectedCount) return false;
+        for (int index = 0; index < actualCount; index++)
+            if (!NormalizeNumericComponent(actualParts[index]).Equals(
+                    NormalizeNumericComponent(expectedParts[index]), StringComparison.Ordinal)) return false;
+        return true;
+    }
+
+    private static bool MatchesExpectedState(bool? installed, string version, string expectedVersion) =>
+        installed == true && (string.IsNullOrWhiteSpace(expectedVersion)
+            || VersionsEquivalent(version, expectedVersion));
+
+    private static bool TrySplitNumericVersion(string value, out string[] components, out string suffix)
+    {
+        int suffixIndex = value.IndexOfAny(['-', '+']);
+        string numeric = suffixIndex < 0 ? value : value[..suffixIndex];
+        suffix = suffixIndex < 0 ? "" : value[suffixIndex..];
+        components = numeric.Split('.');
+        return components.Length is >= 1 and <= 16
+            && components.All(component => component.Length is > 0 and <= 32
+                && component.All(character => character is >= '0' and <= '9'));
+    }
+
+    private static int TrimNumericZeros(string[] components)
+    {
+        int count = components.Length;
+        while (count > 1 && IsZero(components[count - 1])) count--;
+        return count;
+    }
+
+    private static string NormalizeNumericComponent(string value)
+    {
+        string normalized = value.TrimStart('0');
+        return normalized.Length == 0 ? "0" : normalized;
+    }
+
+    private static bool IsZero(string value) => value.All(character => character == '0');
+
+    internal static IReadOnlyList<SoftwareCheckEvidence> EvaluateSchema3Checks(JsonElement detection,
+        Func<JsonElement, ExeDetectionEvidence> detectExe,
+        Func<string, (bool? Installed, string Version)> detectMsi)
+    {
+        if (detection.ValueKind != JsonValueKind.Object || !HasExactProperties(detection, "mode", "checks")
+            || detection.GetProperty("mode").ValueKind != JsonValueKind.String
+            || detection.GetProperty("mode").GetString() != "all")
+            throw new InvalidDataException("SOFTWARE_DETECTION_PROFILE_INVALID");
+        JsonElement checks = detection.GetProperty("checks");
+        if (checks.ValueKind != JsonValueKind.Array || checks.GetArrayLength() is < 1 or > 4)
+            throw new InvalidDataException("SOFTWARE_DETECTION_CHECKS_INVALID");
+
+        List<SoftwareCheckEvidence> evidence = new(checks.GetArrayLength());
+        HashSet<string> identities = new(StringComparer.OrdinalIgnoreCase);
+        foreach (JsonElement check in checks.EnumerateArray())
+        {
+            if (check.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("SOFTWARE_DETECTION_CHECK_INVALID");
+            string method = check.TryGetProperty("method", out JsonElement methodValue)
+                && methodValue.ValueKind == JsonValueKind.String ? methodValue.GetString() ?? "" : "";
+            string identity;
+            ExeDetectionEvidence observed;
+            if (method == "msi_product_code")
+            {
+                if (!HasExactProperties(check, "method", "product_code")
+                    || check.GetProperty("product_code").ValueKind != JsonValueKind.String
+                    || !Guid.TryParse(check.GetProperty("product_code").GetString(), out Guid productCode))
+                    throw new InvalidDataException("SOFTWARE_MSI_DETECTION_INVALID");
+                identity = productCode.ToString("D").ToUpperInvariant();
+                (bool? installed, string version) = detectMsi(identity);
+                observed = new(installed, version, installed switch { true => "present", false => "absent", _ => "unknown" }, identity);
+            }
+            else
+            {
+                identity = Schema3CheckIdentity(check);
+                observed = detectExe(check);
+                if (!string.Equals(identity, observed.Identity, StringComparison.Ordinal))
+                    throw new InvalidDataException("SOFTWARE_DETECTION_IDENTITY_MISMATCH");
+            }
+            string key = method + "/" + identity;
+            if (!identities.Add(key)) throw new InvalidDataException("SOFTWARE_DETECTION_CHECK_DUPLICATE");
+            string state = observed.Installed switch { true => "present", false => "absent", _ => "unknown" };
+            string? serviceState = method == "windows_service" ? observed.State : null;
+            evidence.Add(new(method, identity, state, string.IsNullOrEmpty(observed.Version) ? null : observed.Version,
+                observed.Installed, serviceState));
+        }
+        return evidence;
+    }
+
+    internal static bool Schema3EvidenceMatchesTarget(IReadOnlyList<SoftwareCheckEvidence> checks,
+        string operation, string expectedVersion, JsonElement detection)
+    {
+        if (checks.Count is < 1 or > 4 || operation is not ("install" or "update" or "uninstall")) return false;
+        bool targetPresent = operation != "uninstall";
+        bool hasTargetVersionProof = operation == "uninstall" || string.IsNullOrWhiteSpace(expectedVersion);
+        JsonElement configuredChecks = detection.GetProperty("checks");
+        if (configuredChecks.ValueKind != JsonValueKind.Array || configuredChecks.GetArrayLength() != checks.Count) return false;
+        int index = 0;
+        foreach (JsonElement configured in configuredChecks.EnumerateArray())
+        {
+            SoftwareCheckEvidence observed = checks[index++];
+            string method = configured.GetProperty("method").GetString() ?? "";
+            if (observed.Method != method || observed.Installed is null || observed.Installed.Value != targetPresent
+                || observed.State != (targetPresent ? "present" : "absent")) return false;
+            if (method == "windows_service" && targetPresent)
+            {
+                string expectedStatus = configured.GetProperty("expected_status").GetString() ?? "any";
+                if (observed.ServiceState is not ("running" or "stopped")
+                    || expectedStatus != "any" && observed.ServiceState != expectedStatus) return false;
+            }
+            if (!string.IsNullOrEmpty(expectedVersion) && observed.Version is not null)
+            {
+                if (!VersionsEquivalent(observed.Version, expectedVersion)) return false;
+                if (method is "registry_value" or "registry_uninstall" or "file_version" or "msi_product_code")
+                    hasTargetVersionProof = true;
+            }
+        }
+        return hasTargetVersionProof;
+    }
+
+    private IReadOnlyList<SoftwareCheckEvidence> DetectSchema3Checks(JsonElement detection) =>
+        EvaluateSchema3Checks(detection, _detectExe, _detect);
+
+    private static bool Schema3ChecksAreDeterminate(IReadOnlyList<SoftwareCheckEvidence> checks) =>
+        checks.Count is >= 1 and <= 4 && checks.All(check => check.Installed is not null
+            && (check.State is "present" or "absent")
+            && (check.ServiceState is null or "running" or "stopped" or "absent"));
+
+    internal static void ValidateSchema3Detection(JsonElement detection, string operation, string expectedVersion)
+    {
+        if (detection.ValueKind != JsonValueKind.Object || !HasExactProperties(detection, "mode", "checks")
+            || detection.GetProperty("mode").ValueKind != JsonValueKind.String
+            || detection.GetProperty("mode").GetString() != "all")
+            throw new InvalidDataException("SOFTWARE_DETECTION_PROFILE_INVALID");
+        JsonElement checks = detection.GetProperty("checks");
+        if (checks.ValueKind != JsonValueKind.Array || checks.GetArrayLength() is < 1 or > 4)
+            throw new InvalidDataException("SOFTWARE_DETECTION_CHECKS_INVALID");
+        if (operation == "update" && string.IsNullOrWhiteSpace(expectedVersion))
+            throw new InvalidDataException("SOFTWARE_UPDATE_VERSION_UNVERIFIABLE");
+
+        HashSet<string> identities = new(StringComparer.OrdinalIgnoreCase);
+        bool hasVersionCapableCheck = false;
+        foreach (JsonElement check in checks.EnumerateArray())
+        {
+            if (check.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("SOFTWARE_DETECTION_CHECK_INVALID");
+            string method = check.TryGetProperty("method", out JsonElement methodValue)
+                && methodValue.ValueKind == JsonValueKind.String ? methodValue.GetString() ?? "" : "";
+            string identity;
+            if (method == "msi_product_code")
+            {
+                if (!HasExactProperties(check, "method", "product_code")
+                    || check.GetProperty("product_code").ValueKind != JsonValueKind.String
+                    || !Guid.TryParse(check.GetProperty("product_code").GetString(), out Guid productCode))
+                    throw new InvalidDataException("SOFTWARE_MSI_DETECTION_INVALID");
+                identity = productCode.ToString("D").ToUpperInvariant();
+            }
+            else
+            {
+                string[] fields = method switch
+                {
+                    "registry_value" => ["method", "hive", "view", "key", "value_name"],
+                    "file_version" => ["method", "path", "version_field"],
+                    "windows_service" => ["method", "service_name", "expected_status"],
+                    "registry_uninstall" => ["method", "registry_key", "display_name"],
+                    _ => throw new InvalidDataException("SOFTWARE_DETECTION_METHOD_INVALID"),
+                };
+                bool validProperties = HasExactProperties(check, fields)
+                    || method == "registry_uninstall"
+                        && HasExactProperties(check, "method", "registry_key", "display_name", "publisher");
+                if (!validProperties)
+                    throw new InvalidDataException("SOFTWARE_DETECTION_CHECK_INVALID");
+                identity = Schema3CheckIdentity(check);
+            }
+            if (!identities.Add(method + "/" + identity))
+                throw new InvalidDataException("SOFTWARE_DETECTION_CHECK_DUPLICATE");
+            if (method is "registry_value" or "registry_uninstall" or "file_version" or "msi_product_code")
+                hasVersionCapableCheck = true;
+        }
+        if (operation != "uninstall" && !string.IsNullOrWhiteSpace(expectedVersion) && !hasVersionCapableCheck)
+            throw new InvalidDataException("SOFTWARE_TARGET_VERSION_EVIDENCE_UNAVAILABLE");
+    }
+
+    internal static void ValidateSchema3MsiProductBinding(JsonElement detection, Guid authorizedProductCode)
+    {
+        if (detection.ValueKind != JsonValueKind.Object
+            || !detection.TryGetProperty("checks", out JsonElement checks)
+            || checks.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("SOFTWARE_DETECTION_PROFILE_INVALID");
+        foreach (JsonElement check in checks.EnumerateArray())
+        {
+            if (check.ValueKind != JsonValueKind.Object
+                || !check.TryGetProperty("method", out JsonElement method)
+                || method.ValueKind != JsonValueKind.String || method.GetString() != "msi_product_code")
+                continue;
+            if (!check.TryGetProperty("product_code", out JsonElement productCode)
+                || productCode.ValueKind != JsonValueKind.String
+                || !Guid.TryParse(productCode.GetString(), out Guid parsed)
+                || parsed != authorizedProductCode)
+                throw new InvalidDataException("SOFTWARE_MSI_DETECTION_PRODUCT_MISMATCH");
+        }
+    }
+
+    internal static object BuildSchema3Evidence(IReadOnlyList<SoftwareCheckEvidence> checks) =>
+        checks.Select(check => new
+        {
+            method = check.Method,
+            identity = check.Identity,
+            state = check.Method == "windows_service" && check.ServiceState is not null
+                ? check.ServiceState : check.State,
+            version = check.Version,
+            installed = check.Installed,
+        }).ToArray();
+
+    private static bool HasExactProperties(JsonElement value, params string[] expected) =>
+        value.EnumerateObject().Select(property => property.Name).OrderBy(name => name, StringComparer.Ordinal)
+            .SequenceEqual(expected.OrderBy(name => name, StringComparer.Ordinal), StringComparer.Ordinal);
+
+    private static string Schema3CheckIdentity(JsonElement check)
+    {
+        try
+        {
+            if (check.GetProperty("method").GetString() == "msi_product_code")
+            {
+                if (!HasExactProperties(check, "method", "product_code")
+                    || !Guid.TryParse(check.GetProperty("product_code").GetString(), out Guid productCode))
+                    throw new InvalidDataException("SOFTWARE_MSI_DETECTION_INVALID");
+                return productCode.ToString("D").ToUpperInvariant();
+            }
+            return ExeDetectionIdentity(check);
+        }
+        catch (Exception error) when (error is InvalidOperationException or KeyNotFoundException or FormatException)
+        { throw new InvalidDataException("SOFTWARE_DETECTION_CHECK_INVALID"); }
     }
 
     private static bool IsAllowedMacroPath(string path, bool allowLocalAppData) =>
@@ -693,7 +1120,7 @@ internal sealed class SoftwareInstallation
 
     private static JobExecutionResult BuildExeVerifiedResult(AgentJobRequest job, DateTimeOffset started, Stopwatch watch,
         SoftwareOperationEnvelope envelope, SoftwareOperationProfile profile, int exitCode, bool reboot,
-        ExeDetectionEvidence evidence)
+        ExeDetectionEvidence evidence, object? evidenceOverride = null)
     {
         watch.Stop();
         return new JobExecutionResult { JobId = job.Id, Status = "completed", StartedAt = started,
@@ -703,7 +1130,7 @@ internal sealed class SoftwareInstallation
                 artifact_revision = envelope.ArtifactRevision, profile_revision = envelope.ProfileRevision,
                 profile_sha256 = envelope.ProfileSha256, phase = "verified", verified = true, success = true,
                 exit_code = exitCode, reboot_pending = reboot,
-                evidence = new { method = profile.Profile.GetProperty("detection").GetProperty("method").GetString(),
+                evidence = evidenceOverride ?? (object)new { method = profile.Profile.GetProperty("detection").GetProperty("method").GetString(),
                     identity = evidence.Identity, state = evidence.State, version = evidence.Version,
                     installed = evidence.Installed == true } }, Stdout = "", Stderr = "", ErrorMessage = "" };
     }
@@ -799,7 +1226,8 @@ internal sealed class SoftwareInstallation
     }
 
     private static JobExecutionResult BuildVerifiedResult(AgentJobRequest job, DateTimeOffset started, Stopwatch watch,
-        SoftwareOperationEnvelope envelope, SoftwareOperationProfile profile, int exitCode, bool reboot, bool installed, string version)
+        SoftwareOperationEnvelope envelope, SoftwareOperationProfile profile, int exitCode, bool reboot, bool installed,
+        string version, object? evidenceOverride = null)
     {
         watch.Stop();
         return new JobExecutionResult { JobId = job.Id, Status = "completed", StartedAt = started,
@@ -809,25 +1237,26 @@ internal sealed class SoftwareInstallation
                 artifact_revision = envelope.ArtifactRevision, profile_revision = envelope.ProfileRevision,
                 profile_sha256 = envelope.ProfileSha256, phase = "verified", verified = true, success = true,
                 exit_code = exitCode, reboot_pending = reboot,
-                evidence = new { method = "msi_product_code", product_code = Guid.Parse(profile.ProductCode).ToString("B").ToUpperInvariant(),
+                evidence = evidenceOverride ?? (object)new { method = "msi_product_code", product_code = Guid.Parse(profile.ProductCode).ToString("B").ToUpperInvariant(),
                     version = installed ? version : "", installed } }, Stdout = "", Stderr = "", ErrorMessage = "" };
     }
 
     private static JobExecutionResult BuildFailureResult(AgentJobRequest job, DateTimeOffset started, Stopwatch watch,
         SoftwareOperationEnvelope? envelope, string error, string phase, int exitCode, string packageType = "msi",
-        ExeDetectionEvidence? verificationEvidence = null, string? verificationMethod = null)
+        ExeDetectionEvidence? verificationEvidence = null, string? verificationMethod = null,
+        object? evidenceOverride = null)
     {
         watch.Stop();
         object output;
         if (envelope is null) output = new { type = "install_software", error_code = error, phase };
         else
         {
-            object evidence = verificationEvidence is not null && verificationMethod is not null
+            object evidence = evidenceOverride ?? (verificationEvidence is not null && verificationMethod is not null
                 ? new { method = verificationMethod, identity = verificationEvidence.Identity, state = verificationEvidence.State,
                     version = verificationEvidence.Version, installed = verificationEvidence.Installed }
                 : packageType == "exe"
                 ? new { method = "exe", identity = "", state = "unknown", version = "", installed = false }
-                : new { method = "msi_product_code", product_code = "", version = "", installed = false };
+                : new { method = "msi_product_code", product_code = "", version = "", installed = false });
             output = new Dictionary<string, object?>
             {
             ["schema_version"] = 2, ["operation_id"] = envelope.OperationId, ["operation"] = envelope.Operation,
@@ -906,6 +1335,7 @@ internal sealed class SoftwareInstallation
         uint initial = MsiGetProductInfoEx(product, null, MsiInstallContextMachine,
             "VersionString", null, ref length);
         if (initial == ErrorUnknownProduct) return (false, "");
+        if (initial == 0 && length == 0) return (true, "");
         if (!TryGetMachineProductInfoCapacity(initial, length, out uint capacity)) return (null, "");
         System.Text.StringBuilder value = new((int)capacity);
         length = capacity;
@@ -931,7 +1361,7 @@ internal sealed class SoftwareInstallation
     internal static (bool? Installed, string Version) InterpretMachineProductInfo(uint error, string version) =>
         error switch
         {
-            0 when !string.IsNullOrWhiteSpace(version) && version.Length <= 120 => (true, version),
+            0 when version.Length <= 120 => (true, version),
             ErrorUnknownProduct => (false, ""),
             _ => (null, "")
         };

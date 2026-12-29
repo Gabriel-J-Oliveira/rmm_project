@@ -205,6 +205,51 @@ class SoftwareOperationPullTimeoutTests(TestCase):
         pulled_legacy = next(item for item in response.json()['jobs'] if item['id'] == str(legacy_job.pk))
         self.assertEqual(pulled_legacy['timeout_seconds'], 300)
 
+    def test_profile_three_requires_explicit_agent_capability_before_materialization(self):
+        from .software_operation_contract import SoftwareOperationBlocked
+        from .software_execution_profiles import normalize_execution_profile
+
+        profile = normalize_execution_profile({
+            'schema_version': 3,
+            'install': {'method': 'exe', 'arguments': ['/quiet'], 'timeout_seconds': 120,
+                        'accepted_exit_codes': [0], 'reboot_exit_codes': []},
+            'update': None, 'uninstall': None,
+            'detection': {'mode': 'all', 'checks': [
+                {'method': 'file_version', 'path': r'%ProgramFiles%\Vendor\Product\app.exe',
+                 'version_field': 'product_version'},
+                {'method': 'windows_service', 'service_name': 'VendorService', 'expected_status': 'any'},
+            ]},
+            'expected_version': '1.0.0', 'reboot_behavior': 'report_only',
+        }, 'exe')
+        self.package.package_type = SoftwarePackageRecord.TYPE_EXE
+        self.package.execution_profile = profile
+        self.package.execution_profile_revision = 1
+        self.package.execution_profile_sha256 = execution_profile_digest(profile)
+        self.package.execution_profile_artifact_sha256 = self.package.sha256
+        self.package.execution_profile_artifact_revision = self.package.artifact_revision
+        self.package.execution_profile_status = 'approved'
+        self.package.execution_profile_approved_at = timezone.now()
+        self.package.execution_profile_approved_by = self.operator
+        self.package.save()
+        machine, _token = AgentMachine.create_with_token(
+            hostname='SYNTHETIC-SOFTWARE-PROFILE-CAP', machine_id=str(uuid.uuid4()),
+        )
+        machine.status = AgentMachine.STATUS_ONLINE
+        machine.last_seen_at = timezone.now()
+        machine.save(update_fields=['status', 'last_seen_at'])
+        only_operation_cap = lambda _machine, capability: capability != 'software_operation_profile:3'
+        with patch('agents.software_operation_contract.internal_capability', side_effect=only_operation_cap), \
+                patch('agents.software_operation_contract._artifact_matches', return_value=True):
+            with self.assertRaisesMessage(SoftwareOperationBlocked, 'agent_profile_capability_unconfirmed'):
+                create_software_operation_job(self.operator, machine.pk, self.package.pk, 'install', str(uuid.uuid4()))
+        with patch('agents.software_operation_contract.internal_capability', return_value=True), \
+                patch('agents.software_operation_contract._artifact_matches', return_value=True):
+            operation, created = create_software_operation_job(
+                self.operator, machine.pk, self.package.pk, 'install', str(uuid.uuid4()),
+            )
+        self.assertTrue(created)
+        self.assertEqual(operation.snapshot['package']['profile']['schema_version'], 3)
+
 
 class SoftwareOperationSerializedAgentAckTests(TestCase):
     """Exercise the JSON shape emitted by JobExecutionResult/LimitResult through the ACK API."""
@@ -226,7 +271,7 @@ class SoftwareOperationSerializedAgentAckTests(TestCase):
             'update': {'method': 'msi_upgrade', 'arguments': []},
             'uninstall': {'method': 'msi_product_code', 'product_code': self.product_code},
             'detection': {'method': 'msi_product_code', 'product_code': self.product_code},
-            'expected_version': '2.3.4',
+            'expected_version': '2.3.4.0',
             'reboot_behavior': 'report_only',
         }
         self.package = SoftwarePackageRecord.objects.create(
@@ -367,7 +412,7 @@ class SoftwareOperationSerializedAgentAckTests(TestCase):
                 'method': 'registry_value', 'hive': 'HKLM', 'view': 'registry64',
                 'key': r'SOFTWARE\Vendor\Product', 'value_name': 'DisplayVersion',
             },
-            'expected_version': '2.3.4', 'reboot_behavior': 'report_only',
+            'expected_version': '2.3.4.0', 'reboot_behavior': 'report_only',
         }, 'exe')
         self.package.package_type = SoftwarePackageRecord.TYPE_EXE
         self.package.execution_profile = profile
@@ -444,3 +489,58 @@ class SoftwareOperationSerializedAgentAckTests(TestCase):
         failure_job.refresh_from_db()
         self.assertEqual(failure_job.status, AgentJob.STATUS_FAILED)
         self.assertEqual(failure_job.error_code, 'SOFTWARE_EXE_EXIT_NOT_ACCEPTED')
+
+    def test_versionless_msi_install_accepts_product_identity_and_presence(self):
+        self.package.execution_profile = self.package.execution_profile | {'expected_version': ''}
+        self.package.execution_profile_sha256 = execution_profile_digest(self.package.execution_profile)
+        self.package.save(update_fields=['execution_profile', 'execution_profile_sha256'])
+        job = self._create_dispatched_job('install')
+        result = self._serialized_agent_result(job, AgentJob.STATUS_COMPLETED)
+        response = self._post_result(result, f'versionless-{job.pk}-completed')
+        self.assertEqual(response.status_code, 200, response.content)
+        job.refresh_from_db()
+        self.assertEqual(job.status, AgentJob.STATUS_COMPLETED)
+
+    def test_schema_three_combined_evidence_requires_every_check_and_target_version(self):
+        from .software_execution_profiles import normalize_execution_profile
+
+        product = '11111111-2222-3333-4444-555555555555'
+        profile = normalize_execution_profile({
+            'schema_version': 3,
+            'install': {'method': 'msi', 'arguments': [], 'product_code': product},
+            'update': {'method': 'msi_upgrade', 'arguments': []},
+            'uninstall': {'method': 'msi_product_code', 'product_code': product},
+            'detection': {'mode': 'all', 'checks': [
+                {'method': 'msi_product_code', 'product_code': product},
+                {'method': 'registry_value', 'hive': 'HKLM', 'view': 'registry64',
+                 'key': r'SOFTWARE\Vendor\Combined', 'value_name': 'DisplayVersion'},
+                {'method': 'windows_service', 'service_name': 'VendorService', 'expected_status': 'any'},
+            ]},
+            'expected_version': '2.3.4.0', 'reboot_behavior': 'report_only',
+        }, 'msi')
+        self.package.execution_profile = profile
+        self.package.execution_profile_sha256 = execution_profile_digest(profile)
+        self.package.save(update_fields=['execution_profile', 'execution_profile_sha256'])
+        job = self._create_dispatched_job('install')
+        result = self._serialized_agent_result(job, AgentJob.STATUS_COMPLETED)
+        result['result']['output']['evidence'] = [
+            {'method': 'msi_product_code', 'identity': product.upper(), 'state': 'present',
+             'version': '2.3.4', 'installed': True},
+            {'method': 'registry_value', 'identity': r'HKLM/registry64/SOFTWARE\Vendor\Combined/DisplayVersion',
+             'state': 'present', 'version': '2.3.4', 'installed': True},
+            {'method': 'windows_service', 'identity': 'VendorService', 'state': 'running',
+             'version': '', 'installed': True},
+        ]
+        response = self._post_result(result, f'combined-{job.pk}-completed')
+        self.assertEqual(response.status_code, 200, response.content)
+        job.refresh_from_db()
+        self.assertEqual(job.status, AgentJob.STATUS_COMPLETED)
+
+        bad_job = self._create_dispatched_job('update')
+        bad = self._serialized_agent_result(bad_job, AgentJob.STATUS_COMPLETED)
+        bad['result']['output']['evidence'] = list(result['result']['output']['evidence'])
+        bad['result']['output']['evidence'][1]['version'] = '2.3.3'
+        rejected = self._post_result(bad, f'combined-{bad_job.pk}-wrong-version')
+        self.assertEqual(rejected.status_code, 400, rejected.content)
+        bad_job.refresh_from_db()
+        self.assertEqual(bad_job.status, AgentJob.STATUS_SENT)

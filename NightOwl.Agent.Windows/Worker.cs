@@ -604,6 +604,7 @@ public sealed class Worker : BackgroundService
             .Where(type => type is "configure_telemetry" or "collect_services" or "collect_printers" || type == "install_software" && config.SoftwareInstallEnabled)
             .Concat(SoftwareInstallation.Capabilities(config))
             .Concat(SoftwareInstallation.ExeCapabilities(config))
+            .Concat(SoftwareInstallation.ProfileSchemaCapabilities(config))
             .Concat(SoftwarePublisherPolicyStore.SyncCapability(config))
             .Concat(OperationalActions.Capabilities(config))
             .Concat(config.AllowedJobTypes.Contains("uninstall_agent", StringComparer.Ordinal)
