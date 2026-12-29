@@ -14,6 +14,7 @@ internal static class SoftwareMsiV2Tests
     internal static async Task RunAsync()
     {
         await InstallAndRebootEvidence();
+        await VersionlessInstallUsesProductIdentityEvidence();
         await UpdateUsesApprovedUpgradeProfile();
         await UninstallAbsenceEvidence();
         await PublisherRevocationAfterDetectionBlocksMsiLaunch();
@@ -34,9 +35,13 @@ internal static class SoftwareMsiV2Tests
             "MSI profile digest differs from the backend's canonical JSON contract.");
         Check(SoftwareInstallation.Capabilities(new AgentConfig()).Count() == 0,
             "MSI capabilities were advertised without a local trust policy.");
+        Check(!SoftwareInstallation.ProfileSchemaCapabilities(new AgentConfig()).Any(),
+            "Schema-3 capability was advertised without a usable operation policy.");
         AgentConfig ready = ReadyConfig(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
         Check(SoftwareInstallation.Capabilities(ready).SequenceEqual(SoftwareInstallation.OperationCapabilities),
             "MSI capabilities are not gated by the local executor policy.");
+        Check(SoftwareInstallation.ProfileSchemaCapabilities(ready).SequenceEqual(new[] { "software_operation_profile:3" }),
+            "Schema-3 capability was not advertised for an authorized MSI operation policy.");
         ready.SoftwareMsiTrustedPublisherSha256 = new() { "not-a-thumbprint" };
         Check(!SoftwareInstallation.Capabilities(ready).Any(), "Invalid publisher pin opened MSI capabilities.");
     }
@@ -75,6 +80,32 @@ internal static class SoftwareMsiV2Tests
                 "Install did not report live ProductCode/version evidence.");
             Check(transport.Downloads == 1 && !Directory.Exists(Path.Combine(root, "software-operation-staging", job.Id)),
                 "Artifact streaming or operation staging cleanup failed.");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private static async Task VersionlessInstallUsesProductIdentityEvidence()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "nightowl-msi-versionless-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            byte[] artifact = "synthetic MSI bytes"u8.ToArray();
+            AgentConfig config = ReadyConfig(root);
+            Guid product = Guid.NewGuid();
+            AgentJobRequest job = Job("install", product, artifact, expectedVersion: "");
+            FakeTransport transport = new(job, config, product, artifact, expectedVersion: "");
+            bool installed = false;
+            SoftwareInstallation executor = new(authentic: (_, _) => true,
+                run: (_, _, _) => { installed = true; return Task.FromResult(0); },
+                detect: _ => installed ? (true, "") : (false, ""));
+            JobExecutionResult result = await executor.ExecuteV2Async(config, job, transport,
+                DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
+            using JsonDocument data = JsonDocument.Parse(JsonSerializer.Serialize(result.Result));
+            Check(result.Status == "completed" && data.RootElement.GetProperty("verified").GetBoolean()
+                && data.RootElement.GetProperty("evidence").GetProperty("installed").GetBoolean()
+                && data.RootElement.GetProperty("evidence").GetProperty("version").GetString() == "",
+                "Versionless MSI install was not verified by ProductCode presence.");
         }
         finally { Directory.Delete(root, true); }
     }
@@ -330,8 +361,8 @@ internal static class SoftwareMsiV2Tests
             "A product absent from machine context was not recognized as absent.");
         Check(SoftwareInstallation.InterpretMachineProductInfo(5, "") == (null, ""),
             "An indeterminate Windows Installer error was mistaken for absence.");
-        Check(SoftwareInstallation.InterpretMachineProductInfo(0, "") == (null, ""),
-            "An installed product with missing version evidence was accepted.");
+        Check(SoftwareInstallation.InterpretMachineProductInfo(0, "") == (true, ""),
+            "A successful machine-context ProductCode query with an empty version was not recognized as present.");
     }
 
     private static async Task RejectsProfileForDifferentMachine()
@@ -375,13 +406,13 @@ internal static class SoftwareMsiV2Tests
         return config;
     }
 
-    private static AgentJobRequest Job(string operation, Guid product, byte[] artifact)
+    private static AgentJobRequest Job(string operation, Guid product, byte[] artifact, string expectedVersion = "4.2.1")
     {
         string hash = Convert.ToHexString(SHA256.HashData(artifact)).ToLowerInvariant();
         Guid package = Guid.NewGuid();
         Guid request = Guid.NewGuid();
         Guid operationId = Guid.NewGuid();
-        object profile = ProfileBody(operation, product);
+        object profile = ProfileBody(operation, product, expectedVersion);
         string profileHash = SoftwareInstallation.ProfileDigest(JsonSerializer.SerializeToElement(profile));
         return new AgentJobRequest { Id = Guid.NewGuid().ToString("D"), Type = "install_software", TimeoutSeconds = 1800,
             Payload = new Dictionary<string, object?> { ["schema_version"] = 2, ["operation_id"] = operationId.ToString("D"),
@@ -390,7 +421,7 @@ internal static class SoftwareMsiV2Tests
                 ["profile_sha256"] = profileHash } };
     }
 
-    private static object ProfileBody(string operation, Guid product)
+    private static object ProfileBody(string operation, Guid product, string expectedVersion = "4.2.1")
     {
         string productCode = product.ToString("B").ToUpperInvariant();
         object? update = operation == "update" ? new { method = "msi_upgrade", arguments = Array.Empty<string>() } : null;
@@ -398,11 +429,12 @@ internal static class SoftwareMsiV2Tests
         return new { schema_version = 1,
             install = new { method = "msi", arguments = Array.Empty<string>(), product_code = productCode },
             update, uninstall, detection = new { method = "msi_product_code", product_code = productCode },
-            expected_version = "4.2.1", reboot_behavior = "report_only" };
+            expected_version = expectedVersion, reboot_behavior = "report_only" };
     }
 
     private sealed class FakeTransport(AgentJobRequest job, AgentConfig config, Guid product, byte[] artifact,
-        bool invalidDigest = false, bool cancelDownload = false, bool wrongMachine = false) : ISoftwareOperationTransport
+        bool invalidDigest = false, bool cancelDownload = false, bool wrongMachine = false,
+        string expectedVersion = "4.2.1") : ISoftwareOperationTransport
     {
         internal int Downloads { get; private set; }
         public Task<JsonElement> GetProfileAsync(AgentConfig _, string jobId, CancellationToken ct)
@@ -410,14 +442,14 @@ internal static class SoftwareMsiV2Tests
             Check(jobId == job.Id, "Profile request used a different job identity.");
             string operation = (string)job.Payload["operation"]!;
             string productCode = product.ToString("B").ToUpperInvariant();
-            object profileBody = ProfileBody(operation, product);
+            object profileBody = ProfileBody(operation, product, expectedVersion);
             var body = new
             {
                 schema_version = 2, operation_id = job.Payload["operation_id"], operation,
                 request_id = job.Payload["request_id"], package_uuid = job.Payload["package_uuid"],
                 artifact_sha256 = job.Payload["artifact_sha256"], artifact_revision = 3, profile_revision = 7,
                 profile_sha256 = job.Payload["profile_sha256"], size_bytes = artifact.LongLength, product_code = productCode,
-                expected_version = "4.2.1", machine_id = wrongMachine ? Guid.NewGuid().ToString("D") : config.MachineId,
+                expected_version = expectedVersion, machine_id = wrongMachine ? Guid.NewGuid().ToString("D") : config.MachineId,
                 profile = profileBody
             };
             return Task.FromResult(JsonSerializer.SerializeToElement(body));
