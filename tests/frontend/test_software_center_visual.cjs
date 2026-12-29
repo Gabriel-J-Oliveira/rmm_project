@@ -85,7 +85,12 @@ function encodeMsiTableStreamName(name) {
             const state = document.querySelector('[data-publishers-state]');
             return state && !state.textContent.includes('Carregando');
         });
-        assert.equal(await page.locator('[data-publishers-list]').innerText(), 'Nenhum publisher cadastrado. Não há dados demonstrativos.');
+        const publisherList = page.locator('[data-publishers-list]');
+        assert.equal(await publisherList.locator('.software-publisher-card').count(), 0,
+            'The synthetic fixture must not invent approved publisher records');
+        assert.equal(await page.locator('[data-publishers-list] > .software-data-state').innerText(),
+            'Nenhum publisher cadastrado. Não há dados demonstrativos.',
+            'The empty publisher state remains explicit while endpoint synchronization and policy history render below it');
         await page.getByText(/Reconciliação pelo timer de manutenção existente: desabilitada; padrão seguro/).waitFor();
         await page.getByRole('button', {name: 'Cadastrar certificado'}).click();
         assert.equal(await page.locator('[data-publisher-replacement]').count(), 1,
