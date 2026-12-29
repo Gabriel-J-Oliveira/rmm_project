@@ -194,6 +194,15 @@ internal static class SoftwareExeV2Tests
                 DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
             Check(uncertain.Status == "failed" && ErrorCode(uncertain) == "SOFTWARE_INSTALLED_STATE_UNCONFIRMED"
                 && runs == 1, "An unverified update did not retain its recovery journal.");
+            JsonElement result = JsonSerializer.SerializeToElement(uncertain.Result);
+            JsonElement evidence = result.GetProperty("evidence");
+            Check(uncertain.ExitCode == 0 && result.GetProperty("exit_code").GetInt32() == 0
+                && evidence.GetProperty("method").GetString() == "registry_value"
+                && evidence.GetProperty("identity").GetString() == RegistryIdentity
+                && evidence.GetProperty("state").GetString() == "present"
+                && evidence.GetProperty("version").GetString() == "3.1.0"
+                && evidence.GetProperty("installed").GetBoolean(),
+                "The installer exit code and actual post-install detection evidence must be retained on failure.");
 
             AgentJobRequest replayJob = Job("update", package, artifact, expectedVersion: "4.2.0", out JsonElement replayProfile);
             ExeTransport replayTransport = new(replayJob, config, artifact, replayProfile);
