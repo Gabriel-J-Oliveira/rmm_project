@@ -241,7 +241,7 @@ internal sealed class SoftwareInstallation
             (bool? Installed, string Version) after = _detect(productCode);
             bool verified = envelope.Operation == "uninstall"
                 ? after.Installed == false && after.Version.Length == 0
-                : after.Installed == true && after.Version.Equals(profile.ExpectedVersion, StringComparison.Ordinal);
+                : MatchesExpectedState(after.Installed, after.Version, profile.ExpectedVersion);
             if (!verified) throw new SoftwareOperationException("SOFTWARE_INSTALLED_STATE_UNCONFIRMED");
             WriteJournal(journalPath, job.Id, envelope, "verified");
             return BuildVerifiedResult(job, started, watch, envelope, profile, exitCode, exitCode == 3010,
@@ -283,7 +283,7 @@ internal sealed class SoftwareInstallation
             || profile.ArtifactRevision != envelope.ArtifactRevision || profile.ProfileRevision != envelope.ProfileRevision
             || !profile.ProfileSha256.Equals(envelope.ProfileSha256, StringComparison.OrdinalIgnoreCase)
             || profile.SizeBytes is < 1 or > MaximumArtifactBytes || !Guid.TryParse(profile.ProductCode, out Guid productCode)
-            || string.IsNullOrWhiteSpace(profile.ExpectedVersion) || profile.ExpectedVersion.Length > 120
+            || profile.ExpectedVersion.Length > 120
             || !Guid.TryParse(profile.MachineId, out _))
             throw new SoftwareOperationException("SOFTWARE_PROFILE_SNAPSHOT_MISMATCH");
         JsonElement body = profile.Profile;
@@ -307,6 +307,8 @@ internal sealed class SoftwareInstallation
         }
         else if (Guid.Parse(operation.GetProperty("product_code").GetString()!) != productCode)
             throw new SoftwareOperationException("SOFTWARE_PROFILE_INVALID");
+        if (envelope.Operation == "update" && string.IsNullOrWhiteSpace(profile.ExpectedVersion))
+            throw new SoftwareOperationException("SOFTWARE_UPDATE_VERSION_UNVERIFIABLE");
     }
 
     private async Task<JobExecutionResult> ExecuteExeV2Async(AgentConfig config, AgentJobRequest job,
@@ -361,7 +363,7 @@ internal sealed class SoftwareInstallation
                 string detectionMethod = body.GetProperty("detection").GetProperty("method").GetString() ?? "";
                 if (detectionMethod == "windows_service")
                     throw new SoftwareOperationException("SOFTWARE_UPDATE_VERSION_UNVERIFIABLE");
-                if (before.Version.Equals(profile.ExpectedVersion, StringComparison.Ordinal))
+                if (VersionsEquivalent(before.Version, profile.ExpectedVersion))
                     return BuildExeVerifiedResult(job, started, watch, envelope, profile, 0, false, before);
             }
             if (envelope.Operation == "uninstall" && before.Installed == false)
@@ -433,7 +435,7 @@ internal sealed class SoftwareInstallation
             }
             else
                 verified = after.Installed == true && after.State == "present"
-                    && after.Version.Equals(profile.ExpectedVersion, StringComparison.Ordinal);
+                    && MatchesExpectedState(after.Installed, after.Version, profile.ExpectedVersion);
             if (!verified) throw new SoftwareOperationException("SOFTWARE_INSTALLED_STATE_UNCONFIRMED");
             WriteExeJournal(journal, job.Id, envelope, "verified");
             return BuildExeVerifiedResult(job, started, watch, envelope, profile, exitCode,
@@ -509,9 +511,8 @@ internal sealed class SoftwareInstallation
             throw new SoftwareOperationException("SOFTWARE_OPERATION_EXIT_CODES_INVALID");
         if (envelope.Operation == "uninstall")
             _ = ValidateConfiguredExecutablePath(op.GetProperty("executable_path").GetString() ?? "");
-        if ((method is "registry_value" or "file_version") && string.IsNullOrWhiteSpace(profile.ExpectedVersion)
-            && (envelope.Operation is "install" or "update"))
-            throw new SoftwareOperationException("SOFTWARE_EXPECTED_VERSION_REQUIRED");
+        if (envelope.Operation == "update" && string.IsNullOrWhiteSpace(profile.ExpectedVersion))
+            throw new SoftwareOperationException("SOFTWARE_UPDATE_VERSION_UNVERIFIABLE");
         if (envelope.Operation == "update" && method == "windows_service")
             throw new SoftwareOperationException("SOFTWARE_UPDATE_VERSION_UNVERIFIABLE");
     }
@@ -646,6 +647,54 @@ internal sealed class SoftwareInstallation
         catch (Exception) { return new(null, "", "unknown", identity); }
         return new(null, "", "unknown", identity);
     }
+
+    internal static bool VersionsEquivalent(string? actual, string? expected)
+    {
+        if (string.Equals(actual, expected, StringComparison.Ordinal)) return true;
+        if (string.IsNullOrEmpty(actual) || string.IsNullOrEmpty(expected)
+            || !TrySplitNumericVersion(actual, out string[] actualParts, out string actualSuffix)
+            || !TrySplitNumericVersion(expected, out string[] expectedParts, out string expectedSuffix)
+            || !string.Equals(actualSuffix, expectedSuffix, StringComparison.Ordinal))
+            return false;
+
+        int actualCount = TrimNumericZeros(actualParts);
+        int expectedCount = TrimNumericZeros(expectedParts);
+        if (actualCount != expectedCount) return false;
+        for (int index = 0; index < actualCount; index++)
+            if (!NormalizeNumericComponent(actualParts[index]).Equals(
+                    NormalizeNumericComponent(expectedParts[index]), StringComparison.Ordinal)) return false;
+        return true;
+    }
+
+    private static bool MatchesExpectedState(bool? installed, string version, string expectedVersion) =>
+        installed == true && (string.IsNullOrWhiteSpace(expectedVersion)
+            || VersionsEquivalent(version, expectedVersion));
+
+    private static bool TrySplitNumericVersion(string value, out string[] components, out string suffix)
+    {
+        int suffixIndex = value.IndexOfAny(['-', '+']);
+        string numeric = suffixIndex < 0 ? value : value[..suffixIndex];
+        suffix = suffixIndex < 0 ? "" : value[suffixIndex..];
+        components = numeric.Split('.');
+        return components.Length is >= 1 and <= 16
+            && components.All(component => component.Length is > 0 and <= 32
+                && component.All(character => character is >= '0' and <= '9'));
+    }
+
+    private static int TrimNumericZeros(string[] components)
+    {
+        int count = components.Length;
+        while (count > 1 && IsZero(components[count - 1])) count--;
+        return count;
+    }
+
+    private static string NormalizeNumericComponent(string value)
+    {
+        string normalized = value.TrimStart('0');
+        return normalized.Length == 0 ? "0" : normalized;
+    }
+
+    private static bool IsZero(string value) => value.All(character => character == '0');
 
     private static bool IsAllowedMacroPath(string path, bool allowLocalAppData) =>
         (path.StartsWith(@"%ProgramFiles%\", StringComparison.OrdinalIgnoreCase)
@@ -906,6 +955,7 @@ internal sealed class SoftwareInstallation
         uint initial = MsiGetProductInfoEx(product, null, MsiInstallContextMachine,
             "VersionString", null, ref length);
         if (initial == ErrorUnknownProduct) return (false, "");
+        if (initial == 0 && length == 0) return (true, "");
         if (!TryGetMachineProductInfoCapacity(initial, length, out uint capacity)) return (null, "");
         System.Text.StringBuilder value = new((int)capacity);
         length = capacity;
@@ -931,7 +981,7 @@ internal sealed class SoftwareInstallation
     internal static (bool? Installed, string Version) InterpretMachineProductInfo(uint error, string version) =>
         error switch
         {
-            0 when !string.IsNullOrWhiteSpace(version) && version.Length <= 120 => (true, version),
+            0 when version.Length <= 120 => (true, version),
             ErrorUnknownProduct => (false, ""),
             _ => (null, "")
         };

@@ -35,6 +35,8 @@ internal static class SoftwareExeV2Tests
         await RejectsUntrustedPublisherAndArtifactHashMismatch();
         await PublisherRevocationAfterDetectionBlocksExeLaunch();
         await ExistingExpectedVersionIsNotReexecuted();
+        await NumericVersionsCompareWithoutChangingReportedValues();
+        await VersionlessInstallUsesPresenceEvidenceAndVersionlessUpdateFailsClosed();
         await UncertainResultBlocksASecondRequest();
         await ExplicitUninstallerIsCopiedAndPublisherChecked();
         FileDetectionDistinguishesAbsentFromInaccessible();
@@ -171,6 +173,79 @@ internal static class SoftwareExeV2Tests
                 DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
             Check(result.Status == "completed" && runs == 0 && transport.Downloads == 0,
                 "An update already at the expected version was executed again.");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task NumericVersionsCompareWithoutChangingReportedValues()
+    {
+        Check(SoftwareInstallation.VersionsEquivalent("6.7.2", "6.7.2.0"),
+            "Trailing numeric zero components should be equivalent.");
+        Check(SoftwareInstallation.VersionsEquivalent("06.007.2.0", "6.7.2"),
+            "Numeric component formatting should compare numerically.");
+        Check(!SoftwareInstallation.VersionsEquivalent("6.7.2", "6.7.3"),
+            "Different numeric versions were treated as equivalent.");
+        Check(!SoftwareInstallation.VersionsEquivalent("6.7.2-rc1", "6.7.2"),
+            "A prerelease was treated as the stable release.");
+        Check(!SoftwareInstallation.VersionsEquivalent("6.7.2-rc1", "6.7.2-rc2"),
+            "Different prerelease suffixes were treated as equivalent.");
+        Check(SoftwareInstallation.VersionsEquivalent("6.7.2.0-rc1", "6.7.2-rc1"),
+            "Equivalent numeric cores with the same prerelease suffix should match.");
+
+        string root = NewRoot();
+        try
+        {
+            byte[] artifact = "synthetic version evidence"u8.ToArray();
+            AgentConfig config = ReadyConfig(root);
+            AgentJobRequest job = Job("update", Guid.NewGuid(), artifact, "6.7.2.0", out JsonElement profile);
+            ExeTransport transport = new(job, config, artifact, profile);
+            int runs = 0;
+            SoftwareInstallation executor = new(authentic: (_, _) => true,
+                detectExe: _ => { runs++; return new(true, "6.7.2", "present", RegistryIdentity); },
+                runExe: (_, _, _) => { throw new InvalidOperationException("Already-current target should not run."); });
+            JobExecutionResult result = await executor.ExecuteV2Async(config, job, transport,
+                DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
+            using JsonDocument resultJson = JsonDocument.Parse(JsonSerializer.Serialize(result.Result));
+            Check(result.Status == "completed" && runs == 1
+                && resultJson.RootElement.GetProperty("evidence").GetProperty("version").GetString() == "6.7.2",
+                "Version equivalence changed the raw reported version or failed to recognize the target.");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task VersionlessInstallUsesPresenceEvidenceAndVersionlessUpdateFailsClosed()
+    {
+        string root = NewRoot();
+        try
+        {
+            byte[] artifact = "synthetic versionless package"u8.ToArray();
+            AgentConfig config = ReadyConfig(root);
+            AgentJobRequest job = Job("install", Guid.NewGuid(), artifact, expectedVersion: "", out JsonElement profile);
+            ExeTransport transport = new(job, config, artifact, profile);
+            int runs = 0, detections = 0;
+            SoftwareInstallation executor = new(authentic: (_, _) => true,
+                detectExe: _ => ++detections == 1
+                    ? new(false, "", "absent", RegistryIdentity)
+                    : new(true, "", "present", RegistryIdentity),
+                runExe: (_, _, _) => { runs++; return Task.FromResult(0); });
+            JobExecutionResult result = await executor.ExecuteV2Async(config, job, transport,
+                DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
+            using JsonDocument resultJson = JsonDocument.Parse(JsonSerializer.Serialize(result.Result));
+            Check(result.Status == "completed" && runs == 1
+                && resultJson.RootElement.GetProperty("evidence").GetProperty("installed").GetBoolean()
+                && resultJson.RootElement.GetProperty("evidence").GetProperty("version").GetString() == "",
+                "A versionless package was not verified by stable identity and positive presence.");
+
+            AgentJobRequest update = Job("update", Guid.NewGuid(), artifact, expectedVersion: "", out JsonElement updateProfile);
+            ExeTransport updateTransport = new(update, config, artifact, updateProfile);
+            int updateRuns = 0;
+            SoftwareInstallation updateExecutor = new(authentic: (_, _) => true,
+                detectExe: _ => new(true, "", "present", RegistryIdentity),
+                runExe: (_, _, _) => { updateRuns++; return Task.FromResult(0); });
+            JobExecutionResult rejected = await updateExecutor.ExecuteV2Async(config, update, updateTransport,
+                DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
+            Check(rejected.Status == "failed" && ErrorCode(rejected) == "SOFTWARE_UPDATE_VERSION_UNVERIFIABLE"
+                && updateRuns == 0, "A versionless update was allowed without proof of its target state.");
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -418,7 +493,7 @@ internal static class SoftwareExeV2Tests
         {
             Check(jobId == job.Id, "EXE profile used another job id.");
             string operation = (string)job.Payload["operation"]!;
-            string expected = operation == "uninstall" ? "" : "4.2.0";
+            string expected = approvedProfile.GetProperty("expected_version").GetString() ?? "";
             return Task.FromResult(JsonSerializer.SerializeToElement(new
             {
                 schema_version = 2, operation_id = job.Payload["operation_id"], operation,
