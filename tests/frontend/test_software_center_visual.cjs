@@ -431,7 +431,8 @@ function encodeMsiTableStreamName(name) {
             await page.route(url => url.pathname.startsWith('/api/endpoints/'), async route => {
                 const job = Array.from(jobIds.entries()).at(-1);
                 const phase = job && ({install:'download', update:'verification', uninstall:'verified'}[job[0]]);
-                await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({jobs: job ? [{id: job[1], status: 'completed', rawStatus: 'completed', progressMessage: 'Evidência do executor recebida', result: 'Estado instalado confirmado pelo agente', exitCode: 1, resultJson: {output: {schema_version: 2, phase, exit_code: 0}}}] : []})});
+                const state = phase === 'verified' ? 'completed' : 'failed';
+                await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify({jobs: job ? [{id: job[1], status: state, rawStatus: state, progressMessage: 'Evidência do executor recebida', result: state === 'completed' ? 'Estado confirmado pelo agente' : 'Verificação não concluída', exitCode: phase === 'verified' ? 0 : 1, resultJson: {output: {schema_version: 2, phase, exit_code: 0}}}] : []})});
             });
             await page.setViewportSize({width: 1440, height: 1000});
             await page.goto(server + '/endpoints/' + endpointId + '/');
@@ -502,8 +503,7 @@ function encodeMsiTableStreamName(name) {
                 const operationResponse = page.waitForResponse(response => response.url().includes('/api/software/packages/' + packageId + '/operations/' + duplicateHostnameEndpointId + '/') && response.request().method() === 'POST');
                 await manualForm.locator('[data-operation-submit]').click();
                 assert.equal((await operationResponse).status(), 202, operation + ' uses the existing authenticated manual operation API');
-                await manualForm.locator('[data-job-status="completed"]').waitFor();
-                assert.match(await manualForm.locator('[data-operation-result]').innerText(), /Estado instalado confirmado pelo agente/);
+                await manualForm.locator('[data-job-status="' + (operation === 'uninstall' ? 'completed' : 'failed') + '"]').waitFor();
                 const resultText = await manualForm.locator('[data-operation-result]').innerText();
                 if (operation === 'install') assert.match(resultText, /Falha antes da execução do instalador; não há código de saída/);
                 if (operation === 'update') assert.match(resultText, /Código de saída do instalador: 0 · verificação posterior não confirmada/);
