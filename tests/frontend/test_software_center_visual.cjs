@@ -177,12 +177,6 @@ function encodeMsiTableStreamName(name) {
         assert.equal(await assistedProfileForm.locator('input[name="uninstall_enabled"]').isChecked(), true);
         assert.equal(await assistedProfileForm.locator('[data-detection-check-row]').count(), 1,
             'The analyzer suggestion is projected into the v3 evidence editor for operator review');
-        await assistedProfileForm.getByRole('button', {name: 'Adicionar evidência'}).click();
-        assert.equal(await assistedProfileForm.locator('[data-detection-check-row]').count(), 2,
-            'The v3 profile supports multiple ANDed detection evidence rows');
-        await assistedProfileForm.locator('[data-detection-check-row]').nth(1).locator('select[name="check_method"]').selectOption('registry_uninstall');
-        await assistedProfileForm.locator('[data-detection-check-row]').nth(1).locator('input[name="check_registry_key"]').fill('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VisualProduct');
-        await assistedProfileForm.locator('[data-detection-check-row]').nth(1).locator('input[name="check_display_name"]').fill('Visual MSI Product');
         assert.equal(await uploadGrid.locator('.software-upload-card').count(), 2);
         const firstHash = await drawer.locator('.software-mono').textContent();
         await drawer.locator('[data-package-reason]').fill('Origem revisada pelo operador');
@@ -192,6 +186,14 @@ function encodeMsiTableStreamName(name) {
         assert.equal(artifactApproval.status(), 200, 'Package approval response: ' + await artifactApproval.text());
         await drawer.locator('.software-detail-grid').getByText('Aprovado', {exact: true}).waitFor();
         const profileForm = drawer.locator('[data-package-form="profile"]');
+        await drawer.getByRole('button', {name: 'Aplicar sugestões ao formulário'}).click();
+        assert.equal(await profileForm.locator('input[name="product_code"]').inputValue(), '11111111-1111-4111-8111-111111111111');
+        await profileForm.getByRole('button', {name: 'Adicionar evidência'}).click();
+        assert.equal(await profileForm.locator('[data-detection-check-row]').count(), 2,
+            'The v3 profile supports multiple ANDed detection evidence rows');
+        await profileForm.locator('[data-detection-check-row]').nth(1).locator('select[name="check_method"]').selectOption('registry_uninstall');
+        await profileForm.locator('[data-detection-check-row]').nth(1).locator('input[name="check_registry_key"]').fill('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VisualProduct');
+        await profileForm.locator('[data-detection-check-row]').nth(1).locator('input[name="check_display_name"]').fill('Visual MSI Product');
         await profileForm.locator('input[name="expected_version"]').fill('2.4.1');
         await profileForm.locator('input[name="reason"]').fill('Perfil MSI documentado para o fixture visual');
         const profileValidity = await profileForm.evaluate(form => ({
