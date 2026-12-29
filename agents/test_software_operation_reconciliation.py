@@ -146,6 +146,35 @@ class SoftwareOperationReconciliationTests(TestCase):
         record, _created = reconcile_software_operation(self.operator, self.operation.pk)
         self.assertEqual(record.outcome, SoftwareOperationReconciliation.OUTCOME_TARGET_STATE_REACHED)
 
+    def test_legacy_profile_path_and_target_version_reconcile_without_unfrozen_publisher(self):
+        self.package.friendly_name = 'WinSCP 6.7.2 - EXE'
+        self.package.metadata = {'detected_format': 'exe'}
+        self.package.save(update_fields=['friendly_name', 'metadata'])
+        self._inventory([{
+            'name': 'WinSCP 6.7.2', 'version': '6.7.2', 'publisher': 'Martin Prikryl',
+            'install_location': 'C:\\Program Files (x86)\\WinSCP\\',
+        }])
+
+        record, created = reconcile_software_operation(self.operator, self.operation.pk)
+
+        self.assertTrue(created)
+        self.assertEqual(record.outcome, SoftwareOperationReconciliation.OUTCOME_TARGET_STATE_REACHED)
+        self.assertEqual(record.evidence['identity_method'], 'frozen_file_version_install_location')
+        self.assertEqual(record.evidence['observed']['version'], '6.7.2')
+
+    def test_legacy_profile_path_fallback_rejects_ambiguous_install_locations(self):
+        self.package.metadata = {'detected_format': 'exe'}
+        self.package.save(update_fields=['metadata'])
+        self._inventory([
+            {'name': 'WinSCP 6.7.2', 'version': '6.7.2', 'publisher': 'Martin Prikryl',
+             'install_location': 'C:\\Program Files (x86)\\WinSCP\\'},
+            {'name': 'WinSCP 6.7.2 (copy)', 'version': '6.7.2', 'publisher': 'Martin Prikryl',
+             'install_location': 'C:\\Program Files (x86)\\WinSCP\\'},
+        ])
+
+        with self.assertRaisesMessage(SoftwareReconciliationBlocked, 'software_reconciliation_identity_ambiguous'):
+            reconcile_software_operation(self.operator, self.operation.pk)
+
     def test_newer_incomplete_heartbeat_does_not_hide_complete_post_job_inventory(self):
         complete = self._inventory(
             [{'name': 'WinSCP 6.7.2', 'version': '6.7.2', 'publisher': 'Martin Prikryl'}],
