@@ -384,7 +384,26 @@
     function profileForForm(pkg) {
         var current = pkg.execution_profile && typeof pkg.execution_profile === 'object' ? pkg.execution_profile : {};
         var profile = Object.assign({}, current);
-        profile.detection = {mode:'all', checks:legacyDetectionChecks(current, pkg.package_type)};
+        var checks = legacyDetectionChecks(current, pkg.package_type);
+        var supportedDetectionMethods = pkg.package_type === 'msi'
+            ? ['msi_product_code', 'registry_uninstall', 'registry_value', 'file_version']
+            : ['registry_uninstall', 'registry_value', 'file_version', 'windows_service'];
+        profile.detection = {mode:'all', checks:checks.filter(function (check) {
+            return supportedDetectionMethods.includes(check.method);
+        })};
+        var expectedMethods = pkg.package_type === 'msi'
+            ? {install:'msi', update:'msi_upgrade', uninstall:'msi_product_code'}
+            : {install:'exe', update:'exe', uninstall:'exe'};
+        var savedOperations = ['install', 'update', 'uninstall'];
+        profile.incompatible_saved_methods = false;
+        savedOperations.forEach(function (operation) {
+            var saved = current[operation];
+            if (!saved) return;
+            if (saved.method !== expectedMethods[operation]) {
+                profile[operation] = null;
+                profile.incompatible_saved_methods = true;
+            }
+        });
         if (current.schema_version !== 3) profile.schema_version = 3;
         if (!Object.prototype.hasOwnProperty.call(current, 'install')) profile.install = pkg.package_type === 'msi' ? {method:'msi', arguments:[], product_code:''} : null;
         return profile;
@@ -469,6 +488,7 @@
         var body = '<section class="software-detail-section software-execution-profile"><h3>Configuração de execução</h3>' +
             '<p class="software-profile-state" data-profile-state="' + esc(state) + '">' + esc(stateText) +
             (pkg.profile_binding_current === false && pkg.execution_profile_sha256 ? ' · Perfil vinculado a outro arquivo/revisão' : '') + '</p>' +
+            (profile.incompatible_saved_methods ? '<p class="software-package-warning">O perfil histórico contém operações de outro tipo de instalador. O histórico foi preservado; configure e salve um novo rascunho compatível antes de aprovar.</p>' : '') +
             (savedProfile.schema_version ? '<p class="software-readonly-note">Contrato salvo: perfil v' + esc(savedProfile.schema_version) + (savedProfile.schema_version < 3 ? ' · compatível; ao editar e salvar, será criado rascunho v3' : '') + '</p>' : '') +
             '<dl class="software-profile-operations"><div><dt>Operações preparadas</dt><dd><ul>' + operations + '</ul></dd></div></dl>' +
             '<p class="software-package-warning">Operações manuais autorizadas ficam na aba Operação manual e nas ações do endpoint. A disponibilidade depende da capability atual, publisher vigente, identidade e validação final do servidor.</p>';
@@ -521,7 +541,8 @@
             ? analysis.profile_suggestions.operations : {};
         var suggestionLabels = {install:'Instalação', update:'Atualização', uninstall:'Desinstalação', detection:'Detecção'};
         var suggestionHtml = Object.keys(suggestionLabels).map(function (key) {
-            var suggestion = suggestions[key];
+            var suggestion = key === 'detection' && analysis && analysis.profile_suggestions
+                ? analysis.profile_suggestions.detection : suggestions[key];
             return '<li><strong>' + esc(suggestionLabels[key]) + ':</strong> ' +
                 (suggestion ? 'sugestão disponível · ' + esc(suggestion.source || 'metadado estático') : 'sem sugestão confiável; requer configuração do operador') + '</li>';
         }).join('');
@@ -1008,7 +1029,7 @@
 
     function syncPackageMutationControls() {
         var pending = drawer.dataset.packageMutationPending === 'true';
-        drawer.querySelectorAll('[data-use-profile-suggestions]').forEach(function (button) {
+        drawer.querySelectorAll('[data-use-profile-suggestions], [data-software-drawer-close]').forEach(function (button) {
             button.disabled = pending;
             button.setAttribute('aria-disabled', pending ? 'true' : 'false');
         });
