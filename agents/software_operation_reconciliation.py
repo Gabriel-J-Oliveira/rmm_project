@@ -13,7 +13,7 @@ from config.authz import has_homologated_operations_access
 from .audit import create_audit_event
 from .models import (
     AgentJob, AgentMachine, AuditEvent, InventorySnapshot, SoftwareOperationReconciliation,
-    SoftwarePackageOperation,
+    SoftwarePackageOperation, SoftwarePackageRecord,
 )
 from .software_execution_profiles import versions_equivalent
 
@@ -147,12 +147,15 @@ def reconcile_software_operation(operator, operation_id):
     """Record an idempotent operator decision only from a complete post-job inventory."""
     if not has_homologated_operations_access(operator):
         raise PermissionDenied('software_operation_reconciliation_forbidden')
-    operation = (SoftwarePackageOperation.objects.select_for_update()
-                 .select_related('job', 'package', 'endpoint').filter(pk=operation_id).first())
+    operation = SoftwarePackageOperation.objects.select_for_update().filter(pk=operation_id).first()
     if operation is None or operation.job_id is None:
         raise SoftwareReconciliationBlocked('software_operation_not_found')
-    if (operation.package.sha256 != operation.artifact_sha256
-            or operation.package.artifact_revision != operation.artifact_revision):
+    package = SoftwarePackageRecord.objects.select_for_update().filter(pk=operation.package_id).first()
+    if package is None:
+        raise SoftwareReconciliationBlocked('software_operation_not_found')
+    operation.package = package
+    if (package.sha256 != operation.artifact_sha256
+            or package.artifact_revision != operation.artifact_revision):
         raise SoftwareReconciliationBlocked('software_operation_artifact_binding_changed')
     job = AgentJob.objects.select_for_update().select_related('endpoint').get(pk=operation.job_id)
     endpoint = AgentMachine.objects.select_for_update().filter(pk=operation.endpoint_uuid_snapshot).first()
