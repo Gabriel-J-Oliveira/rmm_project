@@ -35,9 +35,13 @@ internal static class SoftwareMsiV2Tests
             "MSI profile digest differs from the backend's canonical JSON contract.");
         Check(SoftwareInstallation.Capabilities(new AgentConfig()).Count() == 0,
             "MSI capabilities were advertised without a local trust policy.");
+        Check(!SoftwareInstallation.ProfileSchemaCapabilities(new AgentConfig()).Any(),
+            "Schema-3 capability was advertised without a usable operation policy.");
         AgentConfig ready = ReadyConfig(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
         Check(SoftwareInstallation.Capabilities(ready).SequenceEqual(SoftwareInstallation.OperationCapabilities),
             "MSI capabilities are not gated by the local executor policy.");
+        Check(SoftwareInstallation.ProfileSchemaCapabilities(ready).SequenceEqual(new[] { "software_operation_profile:3" }),
+            "Schema-3 capability was not advertised for an authorized MSI operation policy.");
         ready.SoftwareMsiTrustedPublisherSha256 = new() { "not-a-thumbprint" };
         Check(!SoftwareInstallation.Capabilities(ready).Any(), "Invalid publisher pin opened MSI capabilities.");
     }

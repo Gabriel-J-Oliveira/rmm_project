@@ -16,6 +16,8 @@ internal static class SoftwareExeV2Tests
         Check(defaults.SoftwareMsiOperationsEnabled && defaults.SoftwareExeOperationsEnabled &&
             SoftwareInstallation.ExeCapabilities(defaults).Count() == 0,
             "Default executor readiness must not announce capabilities without publisher trust.");
+        Check(!SoftwareInstallation.ProfileSchemaCapabilities(defaults).Any(),
+            "Schema-3 capability was announced without a trusted software operation policy.");
         AgentConfig capabilityConfig = new()
         {
             SoftwareMsiOperationsEnabled = false,
@@ -26,6 +28,9 @@ internal static class SoftwareExeV2Tests
         Check(SoftwareInstallation.ExeCapabilities(capabilityConfig).SequenceEqual(SoftwareInstallation.ExeOperationCapabilities)
             && !SoftwareInstallation.Capabilities(capabilityConfig).Any(),
             "EXE capability gate is not independent from MSI or did not require its local policy.");
+        Check(SoftwareInstallation.ProfileSchemaCapabilities(capabilityConfig)
+                .SequenceEqual(new[] { "software_operation_profile:3" }),
+            "Schema-3 capability was not advertised for an authorized EXE operation policy.");
         AgentConfig missingPublisherPin = new() { SoftwareExeOperationsEnabled = true };
         missingPublisherPin.AllowedJobTypes.Add("install_software");
         Check(!SoftwareInstallation.ExeCapabilities(missingPublisherPin).Any(),
@@ -37,6 +42,7 @@ internal static class SoftwareExeV2Tests
         await ExistingExpectedVersionIsNotReexecuted();
         await NumericVersionsCompareWithoutChangingReportedValues();
         await VersionlessInstallUsesPresenceEvidenceAndVersionlessUpdateFailsClosed();
+        await Schema3AllChecksMapToOrderedEvidenceRecords();
         await UncertainResultBlocksASecondRequest();
         await ExplicitUninstallerIsCopiedAndPublisherChecked();
         FileDetectionDistinguishesAbsentFromInaccessible();
@@ -250,6 +256,115 @@ internal static class SoftwareExeV2Tests
         finally { Directory.Delete(root, recursive: true); }
     }
 
+    private static async Task Schema3AllChecksMapToOrderedEvidenceRecords()
+    {
+        string root = NewRoot();
+        try
+        {
+            byte[] artifact = "synthetic schema3 package"u8.ToArray();
+            AgentConfig config = ReadyConfig(root);
+            const string fileIdentity = @"%ProgramFiles%\Vendor\App\app.exe";
+            const string serviceIdentity = "VendorService";
+            Guid msiProduct = Guid.NewGuid();
+            object detection = new
+            {
+                mode = "all",
+                checks = new object[]
+                {
+                    new { method = "registry_value", hive = "HKLM", view = "registry64", key = @"SOFTWARE\Vendor\Product", value_name = "DisplayVersion" },
+                    new { method = "file_version", path = fileIdentity, version_field = "file_version" },
+                    new { method = "msi_product_code", product_code = msiProduct.ToString("B").ToUpperInvariant() },
+                    new { method = "windows_service", service_name = serviceIdentity, expected_status = "running" },
+                },
+            };
+            AgentJobRequest job = Job("install", Guid.NewGuid(), artifact, "6.7.2", out JsonElement profile,
+                detectionOverride: detection, profileSchema: 3);
+            ExeTransport transport = new(job, config, artifact, profile);
+            bool installed = false;
+            SoftwareInstallation executor = new(authentic: (_, _) => true,
+                detectExe: check =>
+                {
+                    string method = check.GetProperty("method").GetString()!;
+                    string identity = method switch
+                    {
+                        "registry_value" => RegistryIdentity,
+                        "file_version" => fileIdentity,
+                        "windows_service" => serviceIdentity,
+                        _ => "",
+                    };
+                    return method == "windows_service"
+                        ? new(installed, "", installed ? "running" : "absent", identity)
+                        : new(installed, method == "file_version" ? "6.7.2" : "6.7.2.0",
+                            installed ? "present" : "absent", identity);
+                },
+                detect: _ => installed ? (true, "6.7.2.0") : (false, ""),
+                runExe: (_, _, _) => { installed = true; return Task.FromResult(0); });
+            JobExecutionResult result = await executor.ExecuteV2Async(config, job, transport,
+                DateTimeOffset.UtcNow, CancellationToken.None, CancellationToken.None);
+            using JsonDocument data = JsonDocument.Parse(JsonSerializer.Serialize(result.Result));
+            JsonElement output = data.RootElement;
+            JsonElement evidence = output.GetProperty("evidence");
+            string[] expectedMethods = ["registry_value", "file_version", "msi_product_code", "windows_service"];
+            string[] expectedIdentities =
+            [RegistryIdentity, fileIdentity, msiProduct.ToString("B").ToUpperInvariant(), serviceIdentity];
+            Check(result.Status == "completed" && output.GetProperty("schema_version").GetInt32() == 2
+                && evidence.ValueKind == JsonValueKind.Array && evidence.GetArrayLength() == expectedMethods.Length,
+                "Schema-3 result changed the outer operation envelope or did not return one evidence item per check: "
+                + JsonSerializer.Serialize(result.Result));
+            for (int index = 0; index < expectedMethods.Length; index++)
+            {
+                JsonElement item = evidence[index];
+                string[] keys = item.EnumerateObject().Select(property => property.Name).OrderBy(name => name, StringComparer.Ordinal).ToArray();
+                Check(keys.SequenceEqual(new[] { "identity", "installed", "method", "state", "version" }),
+                    "Schema-3 evidence record did not have the exact contract fields.");
+                Check(item.GetProperty("method").GetString() == expectedMethods[index]
+                    && item.GetProperty("identity").GetString() == expectedIdentities[index]
+                    && item.GetProperty("state").GetString() == "present"
+                    && item.GetProperty("installed").GetBoolean(),
+                    "Schema-3 result evidence did not map to its profile check in order.");
+            }
+            Check(evidence[0].GetProperty("version").GetString() == "6.7.2.0"
+                && evidence[1].GetProperty("version").GetString() == "6.7.2"
+                && evidence[2].GetProperty("version").GetString() == "6.7.2.0"
+                && evidence[3].GetProperty("version").ValueKind == JsonValueKind.Null,
+                "Schema-3 result did not preserve original version strings and optional absence.");
+
+            IReadOnlyList<SoftwareCheckEvidence> matching = SoftwareInstallation.EvaluateSchema3Checks(
+                profile.GetProperty("detection"), check =>
+                {
+                    string method = check.GetProperty("method").GetString()!;
+                    string identity = method switch
+                    {
+                        "registry_value" => RegistryIdentity,
+                        "file_version" => fileIdentity,
+                        "windows_service" => serviceIdentity,
+                        _ => "",
+                    };
+                    return method == "windows_service" ? new(true, "", "running", identity)
+                        : new(true, method == "file_version" ? "6.7.2" : "6.7.2.0", "present", identity);
+                }, _ => (true, "6.7.2.0"));
+            Check(SoftwareInstallation.Schema3EvidenceMatchesTarget(matching, "update", "6.7.2",
+                    profile.GetProperty("detection")),
+                "All-check target validation rejected equivalent version evidence.");
+            SoftwareCheckEvidence[] mismatched = matching.Select((item, index) => index == 1
+                ? item with { Version = "6.7.3" } : item).ToArray();
+            Check(!SoftwareInstallation.Schema3EvidenceMatchesTarget(mismatched, "update", "6.7.2",
+                    profile.GetProperty("detection")),
+                "A conflicting version in one configured check was ignored.");
+            SoftwareCheckEvidence[] unknown = matching.Select((item, index) => index == 2
+                ? item with { Installed = null, State = "unknown" } : item).ToArray();
+            Check(!SoftwareInstallation.Schema3EvidenceMatchesTarget(unknown, "install", "6.7.2",
+                    profile.GetProperty("detection")),
+                "An indeterminate check was treated as target proof.");
+            SoftwareCheckEvidence[] absent = matching.Select(item => item with
+                { Installed = false, State = "absent", Version = null, ServiceState = "absent" }).ToArray();
+            Check(SoftwareInstallation.Schema3EvidenceMatchesTarget(absent, "uninstall", "6.7.2",
+                    profile.GetProperty("detection")),
+                "An all-absent check set did not prove the uninstall target state.");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     private static async Task UncertainResultBlocksASecondRequest()
     {
         string root = NewRoot();
@@ -431,18 +546,18 @@ internal static class SoftwareExeV2Tests
     }
 
     private static AgentJobRequest Job(string operation, Guid package, byte[] artifact, string expectedVersion,
-        out JsonElement profileElement)
+        out JsonElement profileElement, object? detectionOverride = null, int profileSchema = 2)
     {
         Dictionary<string, object?> profile = new()
         {
-            ["schema_version"] = 2,
+            ["schema_version"] = profileSchema,
             ["install"] = operation == "install" ? Operation("exe", new[] { "/vendor switch", "argument with spaces" }, 1800, new[] { 0, 3010 }, new[] { 3010 }) : null,
             ["update"] = operation == "update" ? Operation("vendor_exe", new[] { "/upgrade" }, 120, new[] { 0 }, Array.Empty<int>()) : null,
             ["uninstall"] = operation == "uninstall" ? Operation("vendor_exe", new[] { "/remove", "product" }, 120, new[] { 0 }, Array.Empty<int>(),
                 @"%ProgramFiles%\Vendor\App\uninstall.exe") : null,
-            ["detection"] = operation == "uninstall"
+            ["detection"] = detectionOverride ?? (operation == "uninstall"
                 ? new { method = "registry_value", hive = "HKLM", view = "registry64", key = @"SOFTWARE\Vendor\Product", value_name = "DisplayVersion" }
-                : new { method = "registry_value", hive = "HKLM", view = "registry64", key = @"SOFTWARE\Vendor\Product", value_name = "DisplayVersion" },
+                : new { method = "registry_value", hive = "HKLM", view = "registry64", key = @"SOFTWARE\Vendor\Product", value_name = "DisplayVersion" }),
             ["expected_version"] = expectedVersion,
             ["reboot_behavior"] = "defer_to_policy",
         };
