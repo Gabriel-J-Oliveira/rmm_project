@@ -15,6 +15,7 @@ namespace NightOwl.Agent.Windows.Jobs;
 public interface ISoftwareOperationTransport
 {
     Task<JsonElement> GetProfileAsync(AgentConfig config, string jobId, CancellationToken ct);
+    Task<JsonElement> GetReconciliationAsync(AgentConfig config, string operationId, CancellationToken ct);
     Task<(long Size, string Sha256)> DownloadArtifactAsync(AgentConfig config, string jobId, string sha256,
         int revision, long expectedSize, long maximumBytes, string destination, CancellationToken ct);
 }
@@ -413,7 +414,7 @@ internal sealed class SoftwareInstallation
             string stagingRoot = Path.Combine(stateRoot, "software-operation-staging");
             Directory.CreateDirectory(stagingRoot);
             EnsureNoReparsePath(stagingRoot);
-            EnsureNoUnresolvedExeJournal(stagingRoot, envelope.PackageUuid);
+            await EnsureNoUnresolvedExeJournalAsync(config, transport, stagingRoot, envelope.PackageUuid, ct);
             string directory = Path.Combine(stagingRoot, Guid.Parse(job.Id).ToString("D"));
             if (Directory.Exists(directory) || File.Exists(directory))
                 throw new SoftwareOperationException("SOFTWARE_OPERATION_RECOVERY_REQUIRES_REVIEW");
@@ -1300,7 +1301,8 @@ internal sealed class SoftwareInstallation
             artifact_revision = envelope.ArtifactRevision, profile_revision = envelope.ProfileRevision,
             profile_sha256 = envelope.ProfileSha256, state, updated_at = DateTimeOffset.UtcNow }));
 
-    private static void EnsureNoUnresolvedExeJournal(string stagingRoot, string packageUuid)
+    private static async Task EnsureNoUnresolvedExeJournalAsync(AgentConfig config,
+        ISoftwareOperationTransport transport, string stagingRoot, string packageUuid, CancellationToken ct)
     {
         IEnumerable<string> candidateDirectories = Directory.EnumerateDirectories(stagingRoot).Take(513).ToArray();
         if (candidateDirectories.Count() > 512) throw new SoftwareOperationException("SOFTWARE_OPERATION_RECOVERY_REQUIRES_REVIEW");
@@ -1317,12 +1319,48 @@ internal sealed class SoftwareInstallation
             {
                 using JsonDocument document = JsonDocument.Parse(File.ReadAllBytes(journal));
                 JsonElement root = document.RootElement;
-                if (root.GetProperty("package_uuid").GetString() == packageUuid
-                    && root.GetProperty("state").GetString() != "verified")
+                if (root.GetProperty("package_uuid").GetString() != packageUuid) continue;
+                string state = root.GetProperty("state").GetString() ?? "";
+                if (state == "verified") continue;
+                if (state != "process_started")
+                    throw new SoftwareOperationException("SOFTWARE_OPERATION_RECOVERY_REQUIRES_REVIEW");
+                string journalOperationId = root.GetProperty("operation_id").GetString() ?? "";
+                string journalJobId = root.GetProperty("job_id").GetString() ?? "";
+                string journalOperation = root.GetProperty("operation").GetString() ?? "";
+                JsonElement response = await transport.GetReconciliationAsync(config, journalOperationId, ct);
+                if (!HasAuditedReconciliation(response, journalOperationId, journalJobId, packageUuid,
+                        journalOperation, config.MachineId))
                     throw new SoftwareOperationException("SOFTWARE_OPERATION_RECOVERY_REQUIRES_REVIEW");
             }
+            catch (OperationCanceledException) { throw; }
             catch (SoftwareOperationException) { throw; }
             catch (Exception) { throw new SoftwareOperationException("SOFTWARE_OPERATION_RECOVERY_REQUIRES_REVIEW"); }
+        }
+    }
+
+    internal static bool HasAuditedReconciliation(JsonElement response, string operationId, string jobId,
+        string packageUuid, string operation, string machineId)
+    {
+        try
+        {
+            if (response.GetProperty("operation_id").GetString() != operationId
+                || response.GetProperty("job_id").GetString() != jobId
+                || response.GetProperty("package_id").GetString() != packageUuid
+                || response.GetProperty("operation").GetString() != operation
+                || !string.Equals(response.GetProperty("machine_id").GetString(), machineId, StringComparison.OrdinalIgnoreCase))
+                return false;
+            JsonElement reconciliation = response.GetProperty("reconciliation");
+            if (reconciliation.ValueKind != JsonValueKind.Object
+                || !Guid.TryParse(reconciliation.GetProperty("id").GetString(), out _))
+                return false;
+            string outcome = reconciliation.GetProperty("outcome").GetString() ?? "";
+            if (outcome is not ("target_state_reached" or "target_state_not_reached")) return false;
+            string digest = reconciliation.GetProperty("evidence_sha256").GetString() ?? "";
+            return Regex.IsMatch(digest, "^[0-9a-f]{64}$");
+        }
+        catch (Exception error) when (error is KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            return false;
         }
     }
 

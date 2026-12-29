@@ -24,6 +24,7 @@ from .script_library import (ApprovedScriptBatchExecuteView, ApprovedScriptCatal
                              ApprovedScriptEndpointsView, ApprovedScriptHistoryView)
 from .service_manager import ServiceManagerAvailabilityView, ServiceManagerJobView, ServiceManagerActionView
 from .software_operation_views import (AgentSoftwareOperationArtifactView,
+                                       AgentSoftwareOperationReconciliationView,
                                        AgentSoftwareOperationProfileView,
                                        software_operation_reconcile)
 from .printer_inventory import PrinterInventoryView
@@ -94,6 +95,8 @@ urlpatterns = [
          AgentSoftwareOperationArtifactView.as_view(), name='agent-software-operation-artifact'),
     path('software-operations/jobs/<uuid:job_id>/profile/',
          AgentSoftwareOperationProfileView.as_view(), name='agent-software-operation-profile'),
+    path('software-operations/operations/<uuid:operation_id>/reconciliation/',
+         AgentSoftwareOperationReconciliationView.as_view(), name='agent-software-operation-reconciliation'),
     path('software-operations/<uuid:operation_id>/reconcile/',
          software_operation_reconcile, name='software-operation-reconcile'),
 ]
