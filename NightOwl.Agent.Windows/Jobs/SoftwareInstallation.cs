@@ -319,6 +319,8 @@ internal sealed class SoftwareInstallation
         bool preserveForRecovery = false;
         bool processMayHaveStarted = false;
         string? trustedSignerPin = null;
+        ExeDetectionEvidence? verificationEvidence = null;
+        string? verificationMethod = null;
         try
         {
             if (!config.SoftwareExeOperationsEnabled
@@ -418,6 +420,8 @@ internal sealed class SoftwareInstallation
 
             phase = "verification";
             ExeDetectionEvidence after = _detectExe(body.GetProperty("detection"));
+            verificationEvidence = after;
+            verificationMethod = body.GetProperty("detection").GetProperty("method").GetString();
             bool verified;
             if (envelope.Operation == "uninstall")
                 verified = after.Installed == false && after.State == "absent" && after.Version.Length == 0;
@@ -444,7 +448,7 @@ internal sealed class SoftwareInstallation
         catch (SoftwareOperationException error)
         {
             preserveForRecovery = processMayHaveStarted;
-            return BuildFailureResult(job, started, watch, envelope, error.Code, phase, exitCode, "exe");
+            return BuildFailureResult(job, started, watch, envelope, error.Code, phase, exitCode, "exe", verificationEvidence, verificationMethod);
         }
         catch (Exception)
         {
@@ -810,14 +814,18 @@ internal sealed class SoftwareInstallation
     }
 
     private static JobExecutionResult BuildFailureResult(AgentJobRequest job, DateTimeOffset started, Stopwatch watch,
-        SoftwareOperationEnvelope? envelope, string error, string phase, int exitCode, string packageType = "msi")
+        SoftwareOperationEnvelope? envelope, string error, string phase, int exitCode, string packageType = "msi",
+        ExeDetectionEvidence? verificationEvidence = null, string? verificationMethod = null)
     {
         watch.Stop();
         object output;
         if (envelope is null) output = new { type = "install_software", error_code = error, phase };
         else
         {
-            object evidence = packageType == "exe"
+            object evidence = verificationEvidence is not null && verificationMethod is not null
+                ? new { method = verificationMethod, identity = verificationEvidence.Identity, state = verificationEvidence.State,
+                    version = verificationEvidence.Version, installed = verificationEvidence.Installed }
+                : packageType == "exe"
                 ? new { method = "exe", identity = "", state = "unknown", version = "", installed = false }
                 : new { method = "msi_product_code", product_code = "", version = "", installed = false };
             output = new Dictionary<string, object?>
@@ -834,7 +842,7 @@ internal sealed class SoftwareInstallation
         return new JobExecutionResult { JobId = job.Id, Status = error switch
             { "SOFTWARE_OPERATION_INTERRUPTED" => "interrupted", "SOFTWARE_OPERATION_TIMEOUT" => "timed_out", _ => "failed" },
             StartedAt = started, FinishedAt = DateTimeOffset.UtcNow, DurationSeconds = Math.Round(watch.Elapsed.TotalSeconds, 3),
-            ExitCode = exitCode == 0 ? 1 : exitCode, Result = output, Stdout = "", Stderr = "", ErrorMessage = "" };
+            ExitCode = exitCode, Result = output, Stdout = "", Stderr = "", ErrorMessage = "" };
     }
 
     private static string Quote(string value) => "\"" + value.Replace("\"", "\\\"") + "\"";
