@@ -2948,7 +2948,8 @@
         let softwareExit = null;
         if (softwareOutput) {
             if (["profile", "download", "signature", "precondition", "uninstall_signature"].includes(softwareOutput.phase)) softwareExit = "Falha antes da execução; sem código do instalador";
-            else if (["verification", "verified"].includes(softwareOutput.phase) || ["SOFTWARE_EXE_EXIT_NOT_ACCEPTED", "SOFTWARE_MSI_EXIT_FAILED"].includes(softwareOutput.error_code)) softwareExit = String(softwareOutput.exit_code) + (softwareOutput.phase === "verification" ? " — verificação posterior não confirmada" : "");
+            else if (softwareOutput.phase === "verification" || ["SOFTWARE_EXE_EXIT_NOT_ACCEPTED", "SOFTWARE_MSI_EXIT_FAILED"].includes(softwareOutput.error_code)) softwareExit = String(softwareOutput.exit_code) + (softwareOutput.phase === "verification" ? " — verificação posterior não confirmada" : "");
+            else if (softwareOutput.phase === "verified") softwareExit = "Código informado pelo agente: " + softwareOutput.exit_code + " — execução ou estado já atendido não distinguido";
             else softwareExit = "Retorno do instalador não comprovado";
         }
         const versionRelevant = ["update_agent", "agent_offline_recovery", "recover_agent"].indexOf(jobTypeName) >= 0;

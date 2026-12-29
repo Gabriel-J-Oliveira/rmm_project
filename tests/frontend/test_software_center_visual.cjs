@@ -507,7 +507,7 @@ function encodeMsiTableStreamName(name) {
                 const resultText = await manualForm.locator('[data-operation-result]').innerText();
                 if (operation === 'install') assert.match(resultText, /Falha antes da execução do instalador; não há código de saída/);
                 if (operation === 'update') assert.match(resultText, /Código de saída do instalador: 0 · verificação posterior não confirmada/);
-                if (operation === 'uninstall') assert.match(resultText, /Código de saída do instalador: 0/);
+                if (operation === 'uninstall') assert.match(resultText, /Código informado pelo agente: 0 · o contrato não distingue execução de estado já atendido/);
                 await manualForm.locator('[data-operation-new]').waitFor();
                 if (operation !== 'uninstall') await manualForm.locator('[data-operation-new]').click();
             }

@@ -636,8 +636,10 @@
             var exit = document.createElement('p');
             if (['profile', 'download', 'signature', 'precondition', 'uninstall_signature'].indexOf(output.phase) >= 0) {
                 exit.textContent = 'Falha antes da execução do instalador; não há código de saída do processo.';
-            } else if (output.phase === 'verification' || output.phase === 'verified' || output.error_code === 'SOFTWARE_EXE_EXIT_NOT_ACCEPTED' || output.error_code === 'SOFTWARE_MSI_EXIT_FAILED') {
+            } else if (output.phase === 'verification' || output.error_code === 'SOFTWARE_EXE_EXIT_NOT_ACCEPTED' || output.error_code === 'SOFTWARE_MSI_EXIT_FAILED') {
                 exit.textContent = 'Código de saída do instalador: ' + output.exit_code + (output.phase === 'verification' ? ' · verificação posterior não confirmada.' : '');
+            } else if (output.phase === 'verified') {
+                exit.textContent = 'Código informado pelo agente: ' + output.exit_code + ' · o contrato não distingue execução de estado já atendido.';
             } else {
                 exit.textContent = 'Execução interrompida ou sem retorno comprovado do instalador.';
             }
