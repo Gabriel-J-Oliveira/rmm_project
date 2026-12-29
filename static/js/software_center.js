@@ -654,6 +654,7 @@
             if (detailSection) detailSection.insertAdjacentHTML('afterend', packageAnalysisSection(pkg));
             drawer.dataset.packageId = pkg.id;
             drawer.dataset.packageRevision = String(pkg.revision);
+            syncPackageMutationControls();
         }).catch(function (error) {
             showDrawer('Cadastro de instalador', 'Não foi possível abrir', '', '<p class="software-data-state" data-state="error">' + esc(error.message) + '</p>');
         });
@@ -1002,6 +1003,15 @@
     function setPackageMutationPending(pending) {
         if (pending) drawer.dataset.packageMutationPending = 'true';
         else delete drawer.dataset.packageMutationPending;
+        syncPackageMutationControls();
+    }
+
+    function syncPackageMutationControls() {
+        var pending = drawer.dataset.packageMutationPending === 'true';
+        drawer.querySelectorAll('[data-use-profile-suggestions]').forEach(function (button) {
+            button.disabled = pending;
+            button.setAttribute('aria-disabled', pending ? 'true' : 'false');
+        });
     }
 
     function handlePackageForm(event) {

@@ -216,6 +216,11 @@ function encodeMsiTableStreamName(name) {
         await drawer.locator('[data-package-action="approve-profile"]').click();
         assert.equal((await profileApprovalResponse).status(), 200);
         await drawer.locator('[data-profile-state="approved"]').waitFor();
+        await page.waitForFunction(() => {
+            const current = document.querySelector('[data-software-drawer]');
+            const button = current && current.querySelector('[data-use-profile-suggestions]');
+            return current && current.dataset.packageMutationPending !== 'true' && button && !button.disabled;
+        });
         assert.equal(await drawer.getByRole('button', {name: /Instalar|Atualizar|Desinstalar/}).count(), 0, 'Package details remain read-only; manual operations live in the separately authorized operation panel');
         await page.screenshot({path: path.join(out, 'software-profile-desktop.png'), fullPage: true});
         await drawer.locator('input[name="file"]').setInputFiles({name: 'e2e-package.exe', mimeType: 'application/octet-stream', buffer: (() => {
