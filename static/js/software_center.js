@@ -393,7 +393,7 @@
         })};
         var expectedMethods = pkg.package_type === 'msi'
             ? {install:'msi', update:'msi_upgrade', uninstall:'msi_product_code'}
-            : {install:'exe', update:'exe', uninstall:'exe'};
+            : {install:'exe', update:'vendor_exe', uninstall:'vendor_exe'};
         var savedOperations = ['install', 'update', 'uninstall'];
         profile.incompatible_saved_methods = false;
         savedOperations.forEach(function (operation) {
