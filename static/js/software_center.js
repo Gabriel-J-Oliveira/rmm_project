@@ -855,6 +855,12 @@
         var endpointSelect = form.querySelector('[data-operation-endpoint]');
         var endpointQuery = form.querySelector('[data-operation-endpoint-query]');
         var searchButton = form.querySelector('[data-operation-endpoint-search]');
+        var pageParams = new URLSearchParams(window.location.search);
+        var requestedOperation = pageParams.get('operation');
+        var requestedPackageId = pageParams.get('package_id');
+        if (['install', 'update', 'uninstall'].indexOf(requestedOperation) >= 0) {
+            form.querySelector('[data-operation-kind]').value = requestedOperation;
+        }
         function searchEndpoints() {
             var url = root.dataset.softwareOperationEndpointsUrl + '?q=' + encodeURIComponent(endpointQuery.value || '') + '&page=1';
             requestJson(url).then(function (payload) {
@@ -917,6 +923,10 @@
                 endpointSelect.innerHTML = '<option value="">Selecione um endpoint</option><option value="' + esc(endpoint.id) + '">' + esc(endpoint.hostname) + ' · ' + esc(endpoint.machine_id) + ' · ' + esc(endpoint.status) + '</option>';
                 endpointSelect.value = endpoint.id;
                 refreshManualOperationPackages();
+                if (requestedPackageId && Array.isArray(operationOptions.items) && operationOptions.items.some(function (item) { return item.id === requestedPackageId && item.operations && item.operations[form.querySelector('[data-operation-kind]').value] && item.operations[form.querySelector('[data-operation-kind]').value].available; })) {
+                    form.querySelector('[data-operation-package]').value = requestedPackageId;
+                    refreshManualOperationPackages();
+                }
             });
         } else searchEndpoints();
     }
@@ -1391,7 +1401,7 @@
         if (requestedButton) requestedButton.click();
     }
     var requestedPackage = new URLSearchParams(window.location.search).get('package_id');
-    if (requestedPackage) {
+    if (requestedPackage && requestedTab !== 'operations') {
         var uploadTab = root.querySelector('[data-software-tab="uploads"]');
         if (uploadTab) uploadTab.click();
         loadPackages().then(function () { return showPackageDetails(requestedPackage); });

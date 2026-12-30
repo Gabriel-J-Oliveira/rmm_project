@@ -1,0 +1,31 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const root = path.resolve(__dirname, '..', '..');
+const endpoint = fs.readFileSync(path.join(root, 'static/js/endpoint_detail.js'), 'utf8');
+const center = fs.readFileSync(path.join(root, 'static/js/software_center.js'), 'utf8');
+const template = fs.readFileSync(path.join(root, 'templates/dashboard/endpoint_detail.html'), 'utf8');
+const css = fs.readFileSync(path.join(root, 'static/css/endpoint_installed_software.css'), 'utf8');
+
+assert.match(endpoint, /estimatedSizeKb/);
+assert.match(endpoint, /kilobytes === null \|\| kilobytes === undefined/);
+assert.match(endpoint, /data-select-software/);
+assert.match(endpoint, /data-software-operation="uninstall"/);
+assert.match(endpoint, /data-software-reconcile/);
+assert.match(endpoint, /operationInfo\.target \|\| management\.target/);
+assert.match(endpoint, /endpointUuid:endpointUuid, machineId:machineId, target:target, requestId:requestId/);
+assert.match(endpoint, /if \(String\(detail\.id \|\| endpointUuid\) !== endpointUuid\)/,
+  'the operation uses the exact endpoint UUID represented in the confirmation');
+assert.match(endpoint, /window\.confirm\(confirmation\)/);
+assert.match(endpoint, /Comandos de desinstalação coletados do inventário não serão executados/);
+assert.doesNotMatch(endpoint, /uninstall_string\s*\|\|/);
+assert.match(endpoint, /endpoint_job_conflict/);
+assert.match(endpoint, /inventory_stale/);
+assert.match(center, /requestedOperation = pageParams\.get\('operation'\)/);
+assert.match(center, /requestedPackageId = pageParams\.get\('package_id'\)/);
+assert.match(center, /requestedTab !== 'operations'/, 'package details must not hijack a library update operation link');
+assert.match(template, /endpoint_installed_software\.css/);
+assert.match(template, /endpoint_detail\.js' %\}\?v=rc49-8-availability-1&sw06b=1/);
+assert.match(css, /@media\(max-width:650px\)/);
+assert.match(css, /\.endpoint-installed-software__details/);
+console.log('PASS endpoint installed-software UI contract: inventory-only targets, exact endpoint identity, confirmation, blocked unsupported API, operation history, update deep-link, responsive scoped styles');

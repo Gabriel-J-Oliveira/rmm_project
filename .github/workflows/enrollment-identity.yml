@@ -66,6 +66,8 @@ jobs:
       - name: Manual update channel UI contract
         run: |
           node --check static/js/endpoint_detail.js
+          node tests/frontend/test_endpoint_installed_software_ui.cjs
+          node --check tests/frontend/test_endpoint_installed_software_e2e.cjs
           node tests/frontend/test_chrome_cdp_client.cjs
           node tests/frontend/test_endpoint_detail_jobs_static.js
           node --check static/js/install_batch_client.js
@@ -100,6 +102,7 @@ jobs:
           python manage.py test agents dashboard.test_remote_install_enrollment
           dashboard.test_agent_install_workflow dashboard.test_noc_operations
           dashboard.test_noc_notifications dashboard.test_software_center
+          dashboard.test_endpoint_installed_software
           config.test_runtime_environment
           config.test_operational_continuity
           --exclude-tag windows_e2e --noinput --verbosity 1
@@ -316,6 +319,13 @@ jobs:
         with:
           name: software-center-browser-screenshots
           path: ${{ runner.temp }}/nightowl-software-center/*.png
+          if-no-files-found: warn
+      - name: Upload endpoint installed-software desktop and mobile screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: endpoint-installed-software-desktop-mobile
+          path: ${{ runner.temp }}/nightowl-endpoint-installed-software/*.png
           if-no-files-found: warn
 
   windows-bootstrap:

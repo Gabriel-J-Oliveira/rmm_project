@@ -1,0 +1,24 @@
+.endpoint-installed-software__layout{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(270px,.85fr);gap:1rem;align-items:start}
+.endpoint-installed-software__list{min-width:0}
+.endpoint-installed-software__row.is-selected{background:color-mix(in srgb,var(--accent,#8b5cf6) 12%,transparent)}
+.endpoint-installed-software__select{border:0;background:transparent;color:var(--text-primary,#f4f3f8);font:inherit;text-align:left;cursor:pointer;padding:.15rem 0;max-width:100%}
+.endpoint-installed-software__select:hover,.endpoint-installed-software__select:focus-visible{color:var(--accent,#a78bfa);text-decoration:underline}
+.endpoint-installed-software__details{position:sticky;top:1rem;min-width:0;padding:1rem;border:1px solid var(--border-color,#34313f);border-radius:14px;background:var(--surface-raised,#191720);display:grid;gap:.9rem}
+.endpoint-installed-software__details--empty{min-height:180px;align-content:center;justify-items:start;color:var(--text-secondary,#aaa6b5)}
+.endpoint-installed-software__detail-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:.7rem}
+.endpoint-installed-software__detail-heading span,.endpoint-installed-software__muted,.endpoint-installed-software__identity,.endpoint-installed-software__count{color:var(--text-secondary,#aaa6b5);font-size:.82rem;line-height:1.5}
+.endpoint-installed-software__detail-heading h3{margin:.2rem 0 0;color:var(--text-primary,#f4f3f8);overflow-wrap:anywhere}
+.endpoint-installed-software__close,.endpoint-installed-software__secondary{border:1px solid var(--border-color,#45414f);border-radius:8px;background:transparent;color:var(--text-primary,#f4f3f8);padding:.45rem .65rem;cursor:pointer}
+.endpoint-installed-software__facts{margin:0;display:grid;grid-template-columns:1fr 1fr;gap:.65rem}
+.endpoint-installed-software__facts div{min-width:0}.endpoint-installed-software__facts dt{font-size:.75rem;color:var(--text-secondary,#aaa6b5)}.endpoint-installed-software__facts dd{margin:.15rem 0 0;overflow-wrap:anywhere;color:var(--text-primary,#f4f3f8)}
+.endpoint-installed-software__actions,.endpoint-installed-software__history-section{border-top:1px solid var(--border-color,#34313f);padding-top:.75rem}
+.endpoint-installed-software__actions h4,.endpoint-installed-software__history-section h4{margin:.1rem 0 .65rem;color:var(--text-primary,#f4f3f8)}
+.endpoint-installed-software__action-row{display:flex;flex-wrap:wrap;gap:.5rem}
+.endpoint-installed-software__action{display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--border-color,#514b5d);border-radius:9px;padding:.55rem .7rem;background:var(--surface,#211e29);color:var(--text-primary,#f4f3f8);font:inherit;text-decoration:none;cursor:pointer}
+.endpoint-installed-software__action--danger{border-color:color-mix(in srgb,#ef6b79 45%,var(--border-color,#514b5d));color:#ffb0b7}
+.endpoint-installed-software__action:disabled{opacity:.55;cursor:not-allowed}
+.endpoint-installed-software__result{min-height:1.25rem;margin:.5rem 0 0;color:var(--text-secondary,#aaa6b5)}
+.endpoint-installed-software__history{margin:0;padding-left:1.2rem;display:grid;gap:.75rem}.endpoint-installed-software__history li>div{display:flex;justify-content:space-between;gap:.5rem}.endpoint-installed-software__history small,.endpoint-installed-software__history p{color:var(--text-secondary,#aaa6b5);font-size:.8rem}.endpoint-installed-software__reconciliation{border-left:2px solid var(--accent,#8b5cf6);padding-left:.55rem}
+.endpoint-installed-software__identity{overflow-wrap:anywhere}
+@media(max-width:1050px){.endpoint-installed-software__layout{grid-template-columns:1fr}.endpoint-installed-software__details{position:static}}
+@media(max-width:650px){.endpoint-installed-software__facts{grid-template-columns:1fr 1fr}.endpoint-installed-software .software-header{align-items:stretch;flex-direction:column}.endpoint-installed-software .software-search{width:100%}.endpoint-installed-software .software-table{min-width:650px}}

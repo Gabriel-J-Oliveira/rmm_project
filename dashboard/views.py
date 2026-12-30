@@ -675,6 +675,13 @@ def build_software_rows(installed_software):
             chip_category = 'admin'
         elif 'microsoft' in software_text(software):
             chip_category = 'microsoft'
+        estimated_size_kb = software.get('estimated_size_kb', software.get('estimated_size'))
+        try:
+            estimated_size_kb = int(estimated_size_kb) if estimated_size_kb not in (None, '') else None
+        except (TypeError, ValueError, OverflowError):
+            estimated_size_kb = None
+        if estimated_size_kb is not None and estimated_size_kb < 0:
+            estimated_size_kb = None
         rows.append({
             'name': software.get('display_name') or software.get('name') or '',
             'version': software.get('display_version') or software.get('version') or '',
@@ -684,10 +691,10 @@ def build_software_rows(installed_software):
             'risk_level': classification['risk_level'],
             'risk_label': classification['risk_label'],
             'installed_at': software.get('install_date') or software.get('installed_at') or '',
+            'estimated_size_kb': estimated_size_kb,
             'architecture': software.get('architecture') or '',
             'source': software.get('source') or software.get('registry_hive') or '',
             'install_location': software.get('install_location') or '',
-            'uninstall_string': software.get('uninstall_string') or '',
         })
     return rows
 
@@ -2932,6 +2939,7 @@ def build_endpoint_detail_payload(endpoint, snapshot, health, endpoint_attention
                 'risk': row['risk_level'],
                 'installedAt': row.get('installed_at') or '',
                 'installedAtRaw': row.get('installed_at') or '',
+                'estimatedSizeKb': row.get('estimated_size_kb'),
                 'architecture': row.get('architecture') or '',
                 'source': row.get('source') or '',
                 'installLocation': row.get('install_location') or '',
