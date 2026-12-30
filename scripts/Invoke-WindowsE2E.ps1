@@ -110,6 +110,25 @@ try {
         if ($printerOperationsImagesFound.Count -ne 2) { throw 'Printer operations browser E2E did not produce both desktop/mobile screenshots' }
         Copy-Item -LiteralPath $printerOperationsImagesFound.FullName -Destination $printerOperationsTarget -Force
 
+        # The installed-software endpoint UI uses synthetic inventory and must
+        # not create an AgentJob while the Codex1 operation contract is pending.
+        $installedSoftwareWork = Join-Path $work 'installed-software-artifacts'
+        $env:NIGHTOWL_E2E_ARTIFACT_DIR = $installedSoftwareWork
+        $installedSoftwareArguments = @('manage.py', 'test',
+            'dashboard.test_endpoint_installed_software.EndpointInstalledSoftwareBrowserTests.test_inventory_search_details_and_mobile_layout_without_dispatch',
+            '--testrunner', 'agents.ci_runner.WindowsBrowserE2ERunner', '--noinput', '--verbosity', '2')
+        $installedSoftwareProcess = Start-Process -FilePath $python -ArgumentList $installedSoftwareArguments -Credential $credential -LoadUserProfile `
+            -WorkingDirectory $env:GITHUB_WORKSPACE -RedirectStandardOutput $out -RedirectStandardError $err -Wait -PassThru
+        Get-Content $out
+        Get-Content $err
+        if ($installedSoftwareProcess.ExitCode -ne 0) { throw "Installed software browser E2E failed with exit code $($installedSoftwareProcess.ExitCode)" }
+        $installedSoftwareImages = Join-Path $installedSoftwareWork 'endpoint-installed-software'
+        $installedSoftwareTarget = Join-Path $env:RUNNER_TEMP 'nightowl-endpoint-installed-software'
+        New-Item -ItemType Directory -Path $installedSoftwareTarget -Force | Out-Null
+        $installedSoftwareImagesFound = @(Get-ChildItem -LiteralPath $installedSoftwareImages -Filter '*.png' -File -ErrorAction Stop)
+        if ($installedSoftwareImagesFound.Count -ne 3) { throw 'Installed software browser E2E did not produce all desktop/mobile screenshots' }
+        Copy-Item -LiteralPath $installedSoftwareImagesFound.FullName -Destination $installedSoftwareTarget -Force
+
         $e2eExitCode = 0
     } else {
         $arguments = @('manage.py', 'test', 'agents', '--tag', 'windows_e2e', '--testrunner',

@@ -25,6 +25,8 @@
     let softwareSearch = "";
     let softwareCategory = "all";
     let softwareRisk = "all";
+    let selectedSoftwareIndex = -1;
+    let selectedSoftwareKey = "";
     let activityCategory = "all";
     let reloadTimer = null;
     let lastPollingAt = 0;
@@ -1198,23 +1200,120 @@
         ];
     }
 
+    function estimatedSoftwareSize(kilobytes) {
+        if (kilobytes === null || kilobytes === undefined || kilobytes === "") return "Não informado";
+        const value = Number(kilobytes);
+        if (!Number.isFinite(value) || value < 0) return "Não informado";
+        if (value === 0) return "0 KB";
+        return value >= 1024 ? (value / 1024).toLocaleString("pt-BR", { maximumFractionDigits: 1 }) + " MB" : Math.round(value) + " KB";
+    }
+
+    function softwareOperationLabel(operation) {
+        return ({install:"Instalação", update:"Atualização", uninstall:"Desinstalação", reconcile:"Reconciliação"})[String(operation || "").toLowerCase()] || operation || "Operação";
+    }
+
+    function softwareOperationStatusLabel(entry) {
+        if (entry.status_label) return String(entry.status_label);
+        const state = String(entry.status || "").toLowerCase();
+        return ({queued:"Na fila", sent:"Enviado", running:"Em execução", completed:"Concluído", succeeded:"Concluído",
+            failed:"Falhou", canceled:"Cancelado", cancelled:"Cancelado", expired:"Expirado", inconclusive:"Inconclusivo",
+            reconciliation_required:"Reconciliação necessária"})[state] || state || "Resultado não informado";
+    }
+
+    function softwareOperationReason(operation) {
+        const value = asObject(operation);
+        if (value.reason_label) return String(value.reason_label);
+        const reasons = {
+            endpoint_offline: "Endpoint offline ou sem heartbeat recente.",
+            endpoint_identity_invalid: "Identidade do endpoint exige revisão.",
+            endpoint_job_conflict: "Há outro job ativo neste endpoint.",
+            inventory_stale: "O inventário está desatualizado; atualize antes de operar.",
+            inventory_item_ambiguous: "Este item não possui identidade única no inventário.",
+            agent_capability_unconfirmed: "O agente não confirmou a capability necessária.",
+            operation_not_configured: "A operação não está configurada para este item.",
+            authorization_required: "Seu perfil não autoriza esta operação.",
+            api_unavailable: "O executor por inventário ainda não está conectado nesta tela."
+        };
+        return reasons[value.reason] || value.reason || "A API não confirmou a disponibilidade desta operação.";
+    }
+
+    function softwareSelectionKey(item) {
+        const management = asObject(item && item.management);
+        const target = management.target || item && item.inventory_item_id;
+        if (target) return "target:" + JSON.stringify(target);
+        return "facts:" + JSON.stringify([item && item.name, item && item.publisher, item && item.version,
+            item && item.architecture, item && item.source, item && item.installedAt, item && item.installLocation]);
+    }
+
+    function exactEndpointMachineId(detail) {
+        const rawEndpoint = asObject(realEndpointPayload && realEndpointPayload.endpoint);
+        return String(rawEndpoint.machine_id || (detail && detail.machineId) || "");
+    }
+
+    function installedSoftwareDetails(item, index, detail) {
+        const management = asObject(item.management);
+        const operations = asObject(management.operations || item.operations);
+        const uninstall = asObject(operations.uninstall);
+        const update = asObject(operations.update);
+        const provider = window.NightOwlInstalledSoftwareOperations;
+        const canRequest = Boolean(provider && typeof provider.request === "function" && typeof provider.watch === "function");
+        const endpointId = String(root.dataset.endpointId || detail.id || "");
+        const endpointName = String(detail.hostname || root.dataset.endpoint || "Endpoint");
+        const machineId = String(detail.agent && detail.agent.machineId || "");
+        const uninstallReady = uninstall.available === true && canRequest;
+        const updatePackageId = update.package_id || update.packageId || "";
+        const updateReady = update.available === true && Boolean(updatePackageId);
+        const history = Array.isArray(management.history || item.operationHistory) ? (management.history || item.operationHistory) : [];
+        const historyMarkup = history.length ? '<ol class="endpoint-installed-software__history">' + history.map(function (entry) {
+            entry = asObject(entry);
+            const reconciliation = asObject(entry.reconciliation);
+            const state = softwareOperationStatusLabel(entry);
+            const jobId = entry.job_id || entry.jobId || "";
+            const unresolved = entry.reconciliation_required === true || entry.reconciliationRequired === true;
+            const completed = entry.success === true || ["completed", "succeeded"].includes(String(entry.status || "").toLowerCase());
+            const failed = entry.success === false || ["failed", "expired"].includes(String(entry.status || "").toLowerCase());
+            return '<li><div><strong>' + escapeHtml(entry.operation_label || softwareOperationLabel(entry.operation)) + '</strong><span class="software-badge ' + (completed ? 'risk-low' : unresolved || !failed ? 'risk-medium' : 'risk-high') + '">' + escapeHtml(state) + '</span></div>' +
+                '<small>' + escapeHtml(formatDate(entry.finished_at || entry.updated_at || entry.created_at)) + (jobId ? ' · Job ' + escapeHtml(jobId) : '') + '</small>' +
+                (entry.result_label || entry.error_message || entry.error_code ? '<p>' + escapeHtml(entry.result_label || entry.error_message || entry.error_code) + '</p>' : '') +
+                (reconciliation.outcome ? '<p class="endpoint-installed-software__reconciliation">Reconciliação: ' + escapeHtml(reconciliation.outcome_label || reconciliation.outcome) + (reconciliation.created_at ? ' · ' + escapeHtml(formatDate(reconciliation.created_at)) : '') + '</p>' : '') +
+                (unresolved && entry.operation_id && provider && typeof provider.reconcile === "function" ? '<button type="button" class="endpoint-installed-software__secondary" data-software-reconcile="' + escapeHtml(entry.operation_id) + '" data-software-index="' + index + '">Reconciliar com inventário atual</button>' : '') + '</li>';
+        }).join("") + '</ol>' : '<p class="endpoint-installed-software__muted">Nenhuma operação registrada para este item.</p>';
+        const updateLink = updateReady ? '<a class="endpoint-installed-software__action" data-software-library-update href="/software/?tab=operations&amp;endpoint_id=' + encodeURIComponent(endpointId) + '&amp;package_id=' + encodeURIComponent(updatePackageId) + '&amp;operation=update">Atualizar pela biblioteca: ' + escapeHtml(update.package_name || update.packageName || "pacote compatível") + '</a>' : '<button class="endpoint-installed-software__action" type="button" disabled title="' + escapeHtml(softwareOperationReason(update)) + '">Atualizar pela biblioteca</button>';
+        const blockedReason = !canRequest ? softwareOperationReason({reason:"api_unavailable"}) : softwareOperationReason(uninstall);
+        return '<aside class="endpoint-installed-software__details" aria-label="Detalhes e operações do software selecionado">' +
+            '<div class="endpoint-installed-software__detail-heading"><div><span>Software selecionado</span><h3>' + escapeHtml(item.name || "Programa sem nome") + '</h3></div><button type="button" class="endpoint-installed-software__close" data-software-clear aria-label="Fechar detalhes">Fechar</button></div>' +
+            '<dl class="endpoint-installed-software__facts"><div><dt>Fabricante</dt><dd>' + escapeHtml(item.publisher || "Não informado") + '</dd></div><div><dt>Versão</dt><dd>' + escapeHtml(item.version || "Sem versão informada") + '</dd></div><div><dt>Tamanho estimado</dt><dd>' + escapeHtml(estimatedSoftwareSize(item.estimatedSizeKb)) + '</dd></div><div><dt>Data de instalação</dt><dd>' + escapeHtml(item.installedAt ? formatDate(item.installedAt) : "Não informada") + '</dd></div><div><dt>Arquitetura</dt><dd>' + escapeHtml(item.architecture || "Não informada") + '</dd></div><div><dt>Origem</dt><dd>' + escapeHtml(item.source || "Não informada") + '</dd></div></dl>' +
+            '<section class="endpoint-installed-software__actions"><h4>Operações</h4><div class="endpoint-installed-software__action-row">' +
+            '<button type="button" class="endpoint-installed-software__action endpoint-installed-software__action--danger" data-software-operation="uninstall" data-software-index="' + index + '"' + (uninstallReady ? '' : ' disabled title="' + escapeHtml(blockedReason) + '"') + '>Desinstalar deste endpoint</button>' + updateLink + '</div>' +
+            '<p class="endpoint-installed-software__muted">' + escapeHtml(uninstallReady ? "A elegibilidade e a identidade serão revalidadas pelo servidor antes do despacho." : blockedReason) + '</p>' +
+            '<p data-software-operation-result class="endpoint-installed-software__result" role="status" aria-live="polite"></p></section>' +
+            '<section class="endpoint-installed-software__history-section"><h4>Histórico de operações</h4>' + historyMarkup + '</section>' +
+            '<small class="endpoint-installed-software__identity">Confirmação vinculada a ' + escapeHtml(endpointName) + ' · UUID ' + escapeHtml(endpointId) + (machineId ? ' · Machine ID ' + escapeHtml(machineId) : '') + '</small></aside>';
+    }
+
     function renderSoftware(detail) {
         if (detail.collectionState && !detail.collectionState.software) {
-            return '<section class="panel endpoint-dense-card software-panel">' + emptyState("Inventario de software ainda nao coletado", "Assim que a rotina de software enviar dados, esta aba sera preenchida.", "package") + "</section>";
+            return '<section class="panel endpoint-dense-card software-panel">' + emptyState("Inventário de software ainda não coletado", "O painel mostrará os programas após o agente enviar uma coleta completa.", "package") + "</section>";
         }
         const items = detail.software || [];
         const term = softwareSearch.toLowerCase();
-        const filtered = items.filter(function (item) {
-            const text = [item.name, item.category, item.risk, item.version, item.publisher, item.architecture, item.source].join(" ").toLowerCase();
+        const filtered = items.map(function (item, index) { return { item:item, index:index }; }).filter(function (entry) {
+            const item = entry.item;
+            const text = [item.name, item.version, item.publisher, item.architecture, item.source].join(" ").toLowerCase();
             if (term && text.indexOf(term) < 0) return false;
             if (softwareCategory !== "all" && item.category !== softwareCategory) return false;
             if (softwareRisk !== "all" && item.risk !== softwareRisk) return false;
             return true;
         });
         const counters = softwareCounters(items);
-        return '<section class="panel endpoint-dense-card software-panel">' +
-            '<div class="panel-header software-header"><div><h2><span class="section-icon">' + icon("package") + '</span>Softwares</h2><p>Programas detectados pelo inventario real deste endpoint.</p></div>' +
-            '<label class="software-search"><span>Buscar</span><input data-software-search type="search" value="' + escapeHtml(softwareSearch) + '" placeholder="Nome, versao ou fabricante"></label></div>' +
+        selectedSoftwareIndex = selectedSoftwareKey ? items.findIndex(function (item) {
+            return softwareSelectionKey(item) === selectedSoftwareKey;
+        }) : -1;
+        if (selectedSoftwareIndex < 0) selectedSoftwareKey = "";
+        const selected = selectedSoftwareIndex >= 0 ? items[selectedSoftwareIndex] : null;
+        return '<section class="panel endpoint-dense-card software-panel endpoint-installed-software">' +
+            '<div class="panel-header software-header"><div><h2><span class="section-icon">' + icon("package") + '</span>Softwares instalados</h2><p>Inventário real reportado pelo endpoint.</p></div>' +
+            '<label class="software-search"><span>Pesquisar programas</span><input data-software-search type="search" value="' + escapeHtml(softwareSearch) + '" placeholder="Nome, fabricante ou versão" autocomplete="off"></label></div>' +
             '<div class="endpoint-inline-metrics">' + counters.map(function (counter) { return '<div><span>' + escapeHtml(counter.label) + '</span><strong>' + counter.value + '</strong></div>'; }).join("") + '</div>' +
             '<div class="software-chip-row" role="group" aria-label="Categorias">' + ["all", "microsoft", "security", "remote", "admin", "other"].map(function (cat) {
                 return '<button class="software-chip ' + (softwareCategory === cat ? "active" : "") + '" type="button" data-software-category="' + cat + '">' + escapeHtml(cat === "all" ? "Todos" : cat) + "</button>";
@@ -1222,9 +1321,14 @@
             '<div class="software-chip-row" role="group" aria-label="Risco">' + ["all", "low", "medium", "high"].map(function (risk) {
                 return '<button class="software-chip ' + (softwareRisk === risk ? "active" : "") + '" type="button" data-software-risk="' + risk + '">' + escapeHtml(risk === "all" ? "Todos os riscos" : risk) + "</button>";
             }).join("") + '</div>' +
-            (filtered.length ? '<div class="table-wrap software-table-wrap"><table class="endpoint-table software-table"><thead><tr><th>Nome</th><th>Categoria</th><th>Risco</th><th>Versao</th><th>Fabricante</th><th>Arquitetura</th><th>Origem</th><th>Instalado em</th><th>Acoes futuras</th></tr></thead><tbody>' + filtered.map(function (software) {
-                return '<tr><td><strong>' + escapeHtml(software.name) + '</strong></td><td><span class="software-badge category-' + escapeHtml(software.category) + '">' + escapeHtml(software.category) + '</span></td><td><span class="software-badge risk-' + escapeHtml(software.risk) + '">' + escapeHtml(software.risk) + '</span></td><td class="mono">' + escapeHtml(software.version || "-") + '</td><td>' + escapeHtml(software.publisher || "-") + '</td><td>' + escapeHtml(software.architecture || "-") + '</td><td class="mono">' + escapeHtml(software.source || "-") + '</td><td>' + escapeHtml(formatDate(software.installedAt)) + '</td><td class="software-actions">Somente leitura</td></tr>';
-            }).join("") + "</tbody></table></div>" : emptyState("Nenhum software no filtro", "Ajuste busca, categoria ou risco.", "package")) + "</section>";
+            '<div class="endpoint-installed-software__layout">' +
+            (filtered.length ? '<div class="endpoint-installed-software__list"><div class="table-wrap software-table-wrap"><table class="endpoint-table software-table"><thead><tr><th>Programa</th><th>Fabricante</th><th>Versão</th><th>Tamanho estimado</th><th>Instalado em</th></tr></thead><tbody>' + filtered.map(function (entry) {
+                const software = entry.item;
+                const active = selectedSoftwareIndex === entry.index;
+                return '<tr class="endpoint-installed-software__row ' + (active ? 'is-selected' : '') + '"><td><button type="button" class="endpoint-installed-software__select" data-select-software="' + entry.index + '" aria-pressed="' + (active ? 'true' : 'false') + '"><strong>' + escapeHtml(software.name || "Programa sem nome") + '</strong></button></td><td>' + escapeHtml(software.publisher || "Não informado") + '</td><td class="mono">' + escapeHtml(software.version || "Sem versão") + '</td><td>' + escapeHtml(estimatedSoftwareSize(software.estimatedSizeKb)) + '</td><td>' + escapeHtml(software.installedAt ? formatDate(software.installedAt) : "Não informada") + '</td></tr>';
+            }).join("") + '</tbody></table></div><p class="endpoint-installed-software__count">' + filtered.length + ' de ' + items.length + ' programa(s)</p></div>' : emptyState("Nenhum programa corresponde à pesquisa", "Limpe ou ajuste a pesquisa para consultar este inventário.", "package")) +
+            (selected ? installedSoftwareDetails(selected, selectedSoftwareIndex, detail) : '<aside class="endpoint-installed-software__details endpoint-installed-software__details--empty"><i data-lucide="mouse-pointer-click"></i><strong>Selecione um programa</strong><span>Os detalhes e a disponibilidade das operações aparecerão aqui.</span></aside>') +
+            '</div></section>';
     }
 
     function renderSecurity(detail) {
@@ -3173,9 +3277,92 @@
             return;
         }
 
+        const softwareSelect = event.target.closest("[data-select-software]");
+        if (softwareSelect) {
+            selectedSoftwareIndex = Number(softwareSelect.dataset.selectSoftware);
+            selectedSoftwareKey = softwareSelectionKey((endpointDetail && endpointDetail.software || [])[selectedSoftwareIndex]);
+            renderActivePanel();
+            activateTab(activeTab);
+            const selectedButton = root.querySelector('[data-select-software="' + selectedSoftwareIndex + '"]');
+            if (selectedButton) selectedButton.focus();
+            return;
+        }
+
+        if (event.target.closest("[data-software-clear]")) {
+            selectedSoftwareIndex = -1;
+            selectedSoftwareKey = "";
+            renderActivePanel();
+            activateTab(activeTab);
+            return;
+        }
+
+        const softwareReconcile = event.target.closest("[data-software-reconcile]");
+        if (softwareReconcile) {
+            const provider = window.NightOwlInstalledSoftwareOperations;
+            const detail = endpointDetail || {};
+            const endpointUuid = String(root.dataset.endpointId || detail.id || "");
+            const machineId = exactEndpointMachineId(detail.agent);
+            if (!provider || typeof provider.reconcile !== "function" || !endpointUuid) {
+                showToast("Reconciliação indisponível: o serviço de operações por inventário ainda não foi integrado.");
+                return;
+            }
+            const operationId = softwareReconcile.dataset.softwareReconcile;
+            if (!operationId || !window.confirm("Reconciliar o resultado desta operação usando o inventário atual de " + (detail.hostname || "este endpoint") + "?\n\nUUID: " + endpointUuid + "\nMachine ID: " + (machineId || "não informado") + "\n\nA reconciliação é somente leitura.")) return;
+            softwareReconcile.disabled = true;
+            Promise.resolve(provider.reconcile({endpointUuid:endpointUuid, machineId:machineId, operationId:operationId}))
+                .then(function () { return reloadEndpoint(false); })
+                .then(function () { showToast("Reconciliação registrada. Consulte o histórico da operação."); })
+                .catch(function (error) { softwareReconcile.disabled = false; showToast(error.message || "Não foi possível reconciliar a operação."); });
+            return;
+        }
+
+        const softwareOperation = event.target.closest("[data-software-operation]");
+        if (softwareOperation) {
+            const detail = endpointDetail || {};
+            const endpointUuid = String(root.dataset.endpointId || detail.id || "");
+            const machineId = exactEndpointMachineId(detail.agent);
+            const provider = window.NightOwlInstalledSoftwareOperations;
+            const item = (detail.software || [])[Number(softwareOperation.dataset.softwareIndex)];
+            const management = asObject(item && item.management);
+            const operation = String(softwareOperation.dataset.softwareOperation || "");
+            const operationInfo = asObject(asObject(management.operations || (item && item.operations))[operation]);
+            if (!item || !endpointUuid || operationInfo.available !== true || !provider || typeof provider.request !== "function" || typeof provider.watch !== "function") {
+                showToast("Operação indisponível: o servidor ainda não fornece autorização e despacho para este item do inventário.");
+                return;
+            }
+            if (String(detail.id || endpointUuid) !== endpointUuid) {
+                showToast("A identidade do endpoint mudou. Atualize a tela antes de solicitar a operação.");
+                return;
+            }
+            const target = operationInfo.target || management.target || null;
+            if (!target) {
+                showToast("O servidor não forneceu uma referência inequívoca do item instalado.");
+                return;
+            }
+            const confirmation = "Desinstalar “" + (item.name || "programa sem nome") + "” de “" + (detail.hostname || "endpoint") + "”?\n\nUUID: " + endpointUuid + "\nMachine ID: " + (machineId || "não informado") + "\nVersão inventariada: " + (item.version || "não informada") + "\n\nO NightOwl enviará somente a referência tipada do item. Comandos de desinstalação coletados do inventário não serão executados.";
+            if (!window.confirm(confirmation)) return;
+            const requestId = window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : "sw-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+            softwareOperation.disabled = true;
+            const resultNode = root.querySelector("[data-software-operation-result]");
+            if (resultNode) resultNode.textContent = "Solicitando confirmação do servidor…";
+            Promise.resolve(provider.request({operation:operation, endpointUuid:endpointUuid, machineId:machineId, target:target, requestId:requestId}))
+                .then(function (result) {
+                    if (!result || !result.job_id) throw new Error("O servidor não confirmou um job persistido.");
+                    if (resultNode) resultNode.textContent = "Job " + result.job_id + " · " + (result.status_label || result.status || "aguardando agente");
+                    return Promise.resolve(provider.watch({endpointUuid:endpointUuid, jobId:result.job_id, onUpdate:function (state) {
+                        if (resultNode) resultNode.textContent = "Job " + result.job_id + " · " + (state.status_label || state.status || "em acompanhamento") + (state.result_label ? " · " + state.result_label : "");
+                    }})).then(function () { return reloadEndpoint(false); });
+                })
+                .then(function () { showToast("Solicitação registrada; o resultado será confirmado pelo job e pelo inventário atualizado."); })
+                .catch(function (error) { softwareOperation.disabled = false; if (resultNode) resultNode.textContent = error.message || "A solicitação não foi confirmada."; });
+            return;
+        }
+
         const softwareCat = event.target.closest("[data-software-category]");
         if (softwareCat) {
             softwareCategory = softwareCat.dataset.softwareCategory || "all";
+            selectedSoftwareIndex = -1;
+            selectedSoftwareKey = "";
             renderActivePanel();
             activateTab(activeTab);
             return;
@@ -3184,6 +3371,8 @@
         const softwareRiskButton = event.target.closest("[data-software-risk]");
         if (softwareRiskButton) {
             softwareRisk = softwareRiskButton.dataset.softwareRisk || "all";
+            selectedSoftwareIndex = -1;
+            selectedSoftwareKey = "";
             renderActivePanel();
             activateTab(activeTab);
             return;
@@ -3239,6 +3428,8 @@
         const input = event.target.closest("[data-software-search]");
         if (!input) return;
         softwareSearch = input.value || "";
+        selectedSoftwareIndex = -1;
+        selectedSoftwareKey = "";
         renderActivePanel();
         activateTab(activeTab);
         const next = root.querySelector("[data-software-search]");
